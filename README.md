@@ -19,6 +19,9 @@ This repository is source only. Build it as described under "Building", then:
 2. `series-x.cmd` starts the game; it sees an Xbox Series X.
    `series-s.cmd` the same, as an Xbox Series S.
    Either keeps the intro video with `-Intro`: `series-x.cmd -Intro`.
+   `series-s-debug.cmd` is `series-s.cmd` with crash diagnostics on (the
+   GPU's breadcrumbs and every barrier in `logs\play.log`): slower, for a
+   log to send with a crash.
 
 Or use the launcher, `target\release\bandaid-launcher.exe` (built with
 `cargo build --release -p bandaid-launcher`): a window drawn like the in-game
