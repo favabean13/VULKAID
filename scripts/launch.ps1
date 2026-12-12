@@ -1,12 +1,13 @@
 # Starts the game with bandaid (target\release\bandaid.exe, built as README.md says), in its window,
 # and waits for it to end. Started by series-x.cmd (the game sees an Xbox Series X) and series-s.cmd
-# (which passes -SeriesS); both hand on -Intro, which keeps the game's intro video.
+# (which passes -SeriesS); both hand on -Intro, which keeps the game's intro video. series-s-debug.cmd
+# passes -Diagnostics too: crash diagnostics on (the GPU's breadcrumbs, every barrier in the log).
 #
 # The game's program is read from game-dir.txt (configure.cmd writes it), the rest from options.ini,
 # both in this folder, at each launch. The log is logs\play.log here (written anew at each launch).
 # The shader cache and the game's saves and settings go where options.ini says: by default larp's
 # own folders (%LOCALAPPDATA%\larp\cache and \data), so a cache larp made is used as it is.
-param([switch]$Intro, [switch]$SeriesS)
+param([switch]$Intro, [switch]$SeriesS, [switch]$Diagnostics)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $PSScriptRoot
 # A release keeps bandaid.exe beside this script (bin\); a source tree builds it into target\release.
@@ -123,6 +124,12 @@ $switches = [ordered]@{
     LARP_COPY_SLABS = '1'; LARP_ONE_MAKER = '1'; LARP_BUFFER_AHEAD = '1'; LARP_PLANE_COMPOSITE = '1'; LARP_HEAP_COPY_COMPACT = '1'
 }
 foreach ($k in $switches.Keys) { Set-Item "env:$k" $switches[$k] }
+# -Diagnostics: how far each GPU job ran when the device is lost, and each barrier ahead of its call.
+if ($Diagnostics) {
+    $env:LARP_VK_BREADCRUMBS = '1'
+    $env:LARP_VK_BARRIER_LOG = '1'
+    Write-Host 'diagnostics: on (LARP_VK_BREADCRUMBS, LARP_VK_BARRIER_LOG); the game runs slower'
+}
 # A folder given relative (as libs\dlss in a release) is under this folder, wherever bandaid is started from.
 foreach ($k in 'cache_dir', 'data_dir', 'dlss_dir', 'fsr_dir') {
     if ($opt[$k] -notin 'default', 'none' -and -not [IO.Path]::IsPathRooted($opt[$k])) { $opt[$k] = Join-Path $here $opt[$k] }
