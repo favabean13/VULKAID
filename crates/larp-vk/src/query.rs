@@ -66,6 +66,93 @@ impl Device {
     pub fn timestamp_frequency(&self) -> u64 {
         (1e9 / f64::from(self.props.limits.timestamp_period.max(f32::MIN_POSITIVE))) as u64
     }
+
+    /// `GetClockCalibration`: the card's timestamp clock (in the ticks of
+    /// [`Device::timestamp_frequency`]) and the CPU's (`QueryPerformanceCounter`'s ticks on
+    /// Windows, `CLOCK_MONOTONIC`'s nanoseconds elsewhere), read together. None where the
+    /// device has no calibrated timestamps of both.
+    pub fn clock_calibration(&self) -> Option<(u64, u64)> {
+        let clock = self.clock.as_ref()?;
+        let infos = [
+            vk::CalibratedTimestampInfoKHR::default().time_domain(vk::TimeDomainKHR::DEVICE),
+            vk::CalibratedTimestampInfoKHR::default().time_domain(clock.host),
+        ];
+        let (mut stamps, mut deviation) = ([0u64; 2], 0u64);
+        // SAFETY: the device's function, two infos and two places.
+        let r = unsafe {
+            (clock.get)(
+                self.raw.handle(),
+                2,
+                infos.as_ptr(),
+                stamps.as_mut_ptr(),
+                &mut deviation,
+            )
+        };
+        (r == vk::Result::SUCCESS).then_some((stamps[0], stamps[1]))
+    }
+}
+
+/// `vkGetCalibratedTimestampsKHR` (or `EXT`'s), and the CPU's clock it reads beside the card's.
+pub(crate) struct Clock {
+    get: vk::PFN_vkGetCalibratedTimestampsKHR,
+    host: vk::TimeDomainKHR,
+}
+
+impl Clock {
+    /// The CPU clock D3D12 calibrates against.
+    const HOST: vk::TimeDomainKHR = if cfg!(windows) {
+        vk::TimeDomainKHR::QUERY_PERFORMANCE_COUNTER
+    } else {
+        vk::TimeDomainKHR::CLOCK_MONOTONIC
+    };
+
+    /// Where `extension` (`VK_KHR_calibrated_timestamps` or `EXT`'s) is enabled on `device` and
+    /// calibrates the card's clock with [`Clock::HOST`].
+    pub(crate) fn load(
+        entry: &ash::Entry,
+        instance: &ash::Instance,
+        physical: vk::PhysicalDevice,
+        device: &ash::Device,
+        extension: &std::ffi::CStr,
+    ) -> Option<Self> {
+        let khr = extension == ash::khr::calibrated_timestamps::NAME;
+        let (domains, get) = if khr {
+            (
+                c"vkGetPhysicalDeviceCalibrateableTimeDomainsKHR",
+                c"vkGetCalibratedTimestampsKHR",
+            )
+        } else {
+            (
+                c"vkGetPhysicalDeviceCalibrateableTimeDomainsEXT",
+                c"vkGetCalibratedTimestampsEXT",
+            )
+        };
+        // SAFETY: the functions by their names, of the types the extensions give them.
+        unsafe {
+            let domains: vk::PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsKHR =
+                std::mem::transmute(
+                    entry.get_instance_proc_addr(instance.handle(), domains.as_ptr())?,
+                );
+            let get: vk::PFN_vkGetCalibratedTimestampsKHR =
+                std::mem::transmute(instance.get_device_proc_addr(device.handle(), get.as_ptr())?);
+            let mut count = 0;
+            if domains(physical, &mut count, std::ptr::null_mut()) != vk::Result::SUCCESS {
+                return None;
+            }
+            let mut list = vec![vk::TimeDomainKHR::DEVICE; count as usize];
+            let r = domains(physical, &mut count, list.as_mut_ptr());
+            if !matches!(r, vk::Result::SUCCESS | vk::Result::INCOMPLETE) {
+                return None;
+            }
+            list.truncate(count as usize);
+            (list.contains(&vk::TimeDomainKHR::DEVICE) && list.contains(&Self::HOST)).then_some(
+                Self {
+                    get,
+                    host: Self::HOST,
+                },
+            )
+        }
+    }
 }
 
 impl List {

@@ -230,9 +230,21 @@ impl ID3D12CommandQueue {
         Ok(self.0.device.vk.timestamp_frequency())
     }
 
-    /// Not offered: Vulkan's calibrated timestamps are not asked of the device.
-    pub unsafe fn GetClockCalibration(&self, _gpu: *mut u64, _cpu: *mut u64) -> Result<()> {
-        Err(fail("no clock calibration"))
+    /// The card's timestamp clock and `QueryPerformanceCounter` read together (Vulkan's
+    /// calibrated timestamps); fails where the device has none.
+    pub unsafe fn GetClockCalibration(&self, gpu: *mut u64, cpu: *mut u64) -> Result<()> {
+        let (card, ours) = self
+            .0
+            .device
+            .vk
+            .clock_calibration()
+            .ok_or_else(|| fail("no calibrated timestamps"))?;
+        // SAFETY: the caller's places.
+        unsafe {
+            gpu.write(card);
+            cpu.write(ours);
+        }
+        Ok(())
     }
 
     pub unsafe fn SetMarker(

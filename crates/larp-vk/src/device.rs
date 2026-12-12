@@ -217,6 +217,8 @@ pub struct Device {
     pub(crate) marker: Option<ash::khr::synchronization2::Device>,
     /// `vkGetDeviceFaultInfoEXT`, where the device has it.
     pub(crate) fault: Option<ash::ext::device_fault::Device>,
+    /// Calibrated timestamps ([`Device::clock_calibration`]), where the device has them.
+    pub(crate) clock: Option<crate::query::Clock>,
     /// `minAccelerationStructureScratchOffsetAlignment` (1 without ray queries).
     pub(crate) scratch_align: u64,
     pub caps: Caps,
@@ -324,6 +326,8 @@ struct Optional {
     marker: bool,
     fault: bool,
     memory_budget: bool,
+    /// `VK_KHR_calibrated_timestamps`, else `EXT`'s.
+    calibrated: Option<&'static CStr>,
 }
 
 impl Optional {
@@ -349,6 +353,12 @@ impl Optional {
             marker: has(ash::amd::buffer_marker::NAME),
             fault: has(ash::ext::device_fault::NAME),
             memory_budget: has(ash::ext::memory_budget::NAME),
+            calibrated: [
+                ash::khr::calibrated_timestamps::NAME,
+                ash::ext::calibrated_timestamps::NAME,
+            ]
+            .into_iter()
+            .find(|n| has(n)),
         }
     }
 
@@ -393,6 +403,7 @@ impl Optional {
         add(self.marker, &[ash::amd::buffer_marker::NAME]);
         add(self.fault, &[ash::ext::device_fault::NAME]);
         add(self.memory_budget, &[ash::ext::memory_budget::NAME]);
+        add(self.calibrated.is_some(), self.calibrated.as_slice());
         add(
             self.swapchain && self.hdr_metadata,
             &[ash::ext::hdr_metadata::NAME],
@@ -793,6 +804,13 @@ impl Device {
                 let fault = caps
                     .device_fault
                     .then(|| ash::ext::device_fault::Device::new(&instance, &raw));
+                let clock = [
+                    ash::khr::calibrated_timestamps::NAME,
+                    ash::ext::calibrated_timestamps::NAME,
+                ]
+                .into_iter()
+                .find(|n| device_extensions.iter().any(|e| e.as_c_str() == *n))
+                .and_then(|n| crate::query::Clock::load(&entry, &instance, physical, &raw, n));
                 let scratch_align = if caps.ray_query {
                     let mut a = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
                     let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut a);
@@ -821,6 +839,7 @@ impl Device {
                     accel,
                     marker,
                     fault,
+                    clock,
                     scratch_align,
                     caps,
                     props,

@@ -267,7 +267,9 @@ fn queries_count_samples_and_stamp_times() {
     l.draw(3, 1, 0, 0);
     l.end_query(&occlusion, 0);
     l.resolve_queries(&occlusion, 0, 1, &results, 40);
+    let before = d.clock_calibration();
     let (d, _) = s.finish();
+    let after = d.clock_calibration();
     let r: Vec<u64> = read(&results)
         .chunks_exact(2)
         .map(|w| u64::from(w[0]) | (u64::from(w[1]) << 32))
@@ -282,6 +284,19 @@ fn queries_count_samples_and_stamp_times() {
         r[4]
     );
     assert_eq!(r[5], 28, "the query used again");
+    // The card's clock read with the CPU's, around the list: its timestamps between.
+    match (before, after) {
+        (Some((card0, cpu0)), Some((card1, cpu1))) => {
+            assert!(cpu1 > cpu0, "the CPU's clock {cpu0} then {cpu1}");
+            assert!(
+                card0 <= r[3] && r[4] <= card1,
+                "timestamps {} and {} outside the calibrations {card0} and {card1}",
+                r[3],
+                r[4]
+            );
+        }
+        _ => eprintln!("no calibrated timestamps"),
+    }
     common::no_validation_errors(&d);
 }
 

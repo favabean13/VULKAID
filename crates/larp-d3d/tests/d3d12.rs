@@ -205,6 +205,12 @@ fn compute_through_d3d12() {
         })
     }
     .unwrap();
+    // The card's clock and the CPU's, read together, where the device calibrates them.
+    let (mut card, mut cpu) = (0, 0);
+    if unsafe { queue.GetClockCalibration(&mut card, &mut cpu) }.is_ok() {
+        assert!(card != 0 && cpu != 0);
+        assert!(unsafe { queue.GetTimestampFrequency() }.unwrap() > 0);
+    }
     let allocator: ID3D12CommandAllocator =
         unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
     let list: ID3D12GraphicsCommandList =

@@ -180,6 +180,8 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
   - samplers from D3D12 descriptions (each made once and kept by the device: comparison, minimum
     and maximum, anisotropy, standard and custom border colors), typed buffer views, occlusion and
     timestamp query heaps resolved into buffers (reset after each resolve, as D3D12's need not be),
+    the card's clock calibrated against `QueryPerformanceCounter` (`GetClockCalibration`, from
+    `VK_KHR_calibrated_timestamps` or `EXT`'s: the overlay's and Tracy's card timings),
     and `ExecuteIndirect` of draws, indexed draws, mesh and compute dispatches with or without a
     count buffer (a dispatch count, which Vulkan lacks, through `larp-spirv`'s
     `vk.count_dispatch`);
