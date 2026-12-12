@@ -8,8 +8,8 @@
 mod common;
 
 use larp_vk::{
-    Barrier, Blend, DepthStencil, GraphicsDesc, ImageView, Pipeline, State, StencilFace,
-    TargetBlend, VertexInput, ViewUse, Viewport, format, vk,
+    Barrier, Blend, Buffer, DepthStencil, Footprint, GraphicsDesc, HeapKind, ImageView, Pipeline,
+    Rasterizer, State, StencilFace, TargetBlend, VertexInput, ViewUse, Viewport, format, vk,
 };
 
 use common::target::*;
@@ -135,6 +135,101 @@ fn depth_and_stencil_tests_keep_what_is_nearer_and_marked() {
     drop(dsv);
     drop(ds);
     common::no_validation_errors(&d);
+}
+
+/// The depth a flat triangle at 0.25 leaves in a target of DXGI format `dxgi` with a constant
+/// bias of `bias`, read back as written (`None` where the device lacks the format or exact
+/// bias).
+fn biased_depth(dxgi: u32, bias: i32) -> Option<u32> {
+    let mut s = setup()?;
+    if !s.d.caps.depth_bias_exact {
+        eprintln!("skipped: no exact depth bias");
+        return None;
+    }
+    let ds_format = format::depth(&s.d, dxgi)?;
+    let ds = image(&s.d, ds_format, true);
+    let dsv = ImageView::whole(&ds, 0, ViewUse::Depth).unwrap();
+    let back = Buffer::committed(&s.d, HeapKind::Readback, 256 * u64::from(SIZE)).unwrap();
+    let targets = [s.target.desc.format];
+    let pipeline = Pipeline::graphics(
+        &s.d,
+        &s.root,
+        &GraphicsDesc {
+            vertex: Some(triangle_vs()),
+            pixel: Some(color_ps()),
+            targets: &targets,
+            depth_format: ds_format,
+            rasterizer: Rasterizer {
+                depth_bias: bias,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let user = ring(&s.d, &[([1.0, 0.0, 0.0, 1.0], 0.25)]);
+    let barrier = |before, after| Barrier::Image {
+        image: &ds,
+        before,
+        after,
+        mips: None,
+        layers: None,
+    };
+    s.list
+        .barrier(&[barrier(State::Undefined, State::DepthWrite)]);
+    s.list.clear_depth(&dsv, Some(1.0), None, &[]);
+    s.list.set_targets(&[Some(&s.rtv)], Some((&dsv, false)));
+    s.whole_viewport();
+    s.list.bind(&pipeline, &s.heaps);
+    s.list.set_root(&user, 0, &[], &[], &[]).unwrap();
+    s.list.draw(3, 1, 0, 0);
+    s.list
+        .barrier(&[barrier(State::DepthWrite, State::CopySource)]);
+    let footprint = Footprint {
+        offset: 0,
+        row_pitch: 256,
+        width: SIZE,
+        height: SIZE,
+        depth: 1,
+        slice_height: 0,
+    };
+    let depth = vk::ImageAspectFlags::DEPTH;
+    s.list
+        .copy_image_to_buffer(
+            &back,
+            footprint,
+            &ds,
+            (0, 0, depth),
+            vk::Offset3D::default(),
+        )
+        .unwrap();
+    let (d, texels) = s.finish();
+    assert_eq!(at(&texels, 0, 0), RED, "\n{}", picture(&texels));
+    // SAFETY: the copy is done and nothing else maps the buffer.
+    let bytes = unsafe { back.mapped() }.unwrap();
+    let texel = if ds_format == vk::Format::D16_UNORM {
+        u32::from(u16::from_le_bytes([bytes[0], bytes[1]]))
+    } else {
+        u32::from_le_bytes(bytes[..4].try_into().unwrap())
+    };
+    drop(dsv);
+    drop(ds);
+    common::no_validation_errors(&d);
+    Some(texel)
+}
+
+#[test]
+fn constant_depth_bias_is_counted_in_the_formats_least_step() {
+    // D32: 0.25's exponent is -2, so a step is 2^-25 and 64 of them 2^-19.
+    if let Some(t) = biased_depth(40, 64) {
+        let want = 0.25f32 + 2f32.powi(-19);
+        assert_eq!(f32::from_bits(t), want, "{} for {want}", f32::from_bits(t));
+    }
+    // D16: a step is 2^-16.
+    if let Some(t) = biased_depth(55, 300) {
+        let want = ((0.25 + 300.0 / 65536.0) * 65535.0f64).round() as u32;
+        assert_eq!(t, want);
+    }
 }
 
 #[test]

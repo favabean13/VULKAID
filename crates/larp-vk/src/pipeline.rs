@@ -499,6 +499,17 @@ impl Pipeline {
         if caps.depth_clip {
             raster = raster.push_next(&mut clip);
         }
+        // D3D12's constant bias is in the depth format's least step (2^-24 for D24, 2^(e-23)
+        // for D32), exactly; Vulkan leaves a fixed-point format's step and the scaling to the
+        // driver unless asked.
+        let mut exact = vk::DepthBiasRepresentationInfoEXT::default()
+            .depth_bias_representation(
+                vk::DepthBiasRepresentationEXT::LEAST_REPRESENTABLE_VALUE_FORMAT,
+            )
+            .depth_bias_exact(true);
+        if biased && caps.depth_bias_exact {
+            raster = raster.push_next(&mut exact);
+        }
         if r.conservative {
             if caps.conservative {
                 raster = raster.push_next(&mut conservative);

@@ -36,6 +36,10 @@ pub struct Caps {
     /// `VK_EXT_depth_clip_enable`: depth clipping apart from clamping, as D3D12 has it. Without
     /// it a pipeline without depth clipping clamps instead (`depthClamp`).
     pub depth_clip: bool,
+    /// `VK_EXT_depth_bias_control` with `depthBiasExact`: a pipeline's constant depth bias is
+    /// counted in its depth format's least step and added as is, as D3D12 has it. Without it the
+    /// driver's step for fixed-point formats and its scaling stand.
+    pub depth_bias_exact: bool,
     /// `VK_EXT_vertex_attribute_divisor`: instance data stepped by more than one instance, or
     /// by none (`InstanceDataStepRate`).
     pub instance_step_rate: bool,
@@ -298,6 +302,7 @@ struct Features {
     bary: vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR<'static>,
     interlock: vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT<'static>,
     depth_clip: vk::PhysicalDeviceDepthClipEnableFeaturesEXT<'static>,
+    bias: vk::PhysicalDeviceDepthBiasControlFeaturesEXT<'static>,
     divisor: vk::PhysicalDeviceVertexAttributeDivisorFeaturesEXT<'static>,
     maintenance5: vk::PhysicalDeviceMaintenance5FeaturesKHR<'static>,
     border: vk::PhysicalDeviceCustomBorderColorFeaturesEXT<'static>,
@@ -315,6 +320,7 @@ struct Optional {
     stencil_export: bool,
     interlock: bool,
     depth_clip: bool,
+    bias: bool,
     divisor: bool,
     conservative: bool,
     border: bool,
@@ -345,6 +351,7 @@ impl Optional {
             stencil_export: has(ash::ext::shader_stencil_export::NAME),
             interlock: has(ash::ext::fragment_shader_interlock::NAME),
             depth_clip: has(ash::ext::depth_clip_enable::NAME),
+            bias: has(ash::ext::depth_bias_control::NAME),
             divisor: has(ash::ext::vertex_attribute_divisor::NAME),
             conservative: has(ash::ext::conservative_rasterization::NAME),
             border: has(ash::ext::custom_border_color::NAME),
@@ -395,6 +402,7 @@ impl Optional {
         );
         add(self.interlock, &[ash::ext::fragment_shader_interlock::NAME]);
         add(self.depth_clip, &[ash::ext::depth_clip_enable::NAME]);
+        add(self.bias, &[ash::ext::depth_bias_control::NAME]);
         add(self.divisor, &[ash::ext::vertex_attribute_divisor::NAME]);
         add(
             self.conservative,
@@ -433,6 +441,7 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
     let mut bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
     let mut interlock = vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT::default();
     let mut depth_clip = vk::PhysicalDeviceDepthClipEnableFeaturesEXT::default();
+    let mut bias = vk::PhysicalDeviceDepthBiasControlFeaturesEXT::default();
     let mut divisor = vk::PhysicalDeviceVertexAttributeDivisorFeaturesEXT::default();
     let mut maintenance5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
     let mut border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
@@ -462,6 +471,9 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
         }
         if opt.depth_clip {
             f2 = f2.push_next(&mut depth_clip);
+        }
+        if opt.bias {
+            f2 = f2.push_next(&mut bias);
         }
         if opt.divisor {
             f2 = f2.push_next(&mut divisor);
@@ -498,6 +510,7 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
     f.bary = unlinked(bary, |t| t.p_next = null);
     f.interlock = unlinked(interlock, |t| t.p_next = null);
     f.depth_clip = unlinked(depth_clip, |t| t.p_next = null);
+    f.bias = unlinked(bias, |t| t.p_next = null);
     f.divisor = unlinked(divisor, |t| t.p_next = null);
     f.maintenance5 = unlinked(maintenance5, |t| t.p_next = null);
     f.border = unlinked(border, |t| t.p_next = null);
@@ -994,6 +1007,9 @@ impl Device {
                     && f.interlock.fragment_shader_pixel_interlock == vk::TRUE,
                 depth_bounds: f.core.depth_bounds == vk::TRUE,
                 depth_clip: opt.depth_clip && f.depth_clip.depth_clip_enable == vk::TRUE,
+                depth_bias_exact: opt.bias
+                    && f.bias.depth_bias_control == vk::TRUE
+                    && f.bias.depth_bias_exact == vk::TRUE,
                 instance_step_rate: opt.divisor
                     && f.divisor.vertex_attribute_instance_rate_divisor == vk::TRUE
                     && f.divisor.vertex_attribute_instance_rate_zero_divisor == vk::TRUE,
@@ -1089,6 +1105,10 @@ impl Device {
             (f.mesh, f.ray_query, f.accel, f.int64_image);
         let (mut bary, mut interlock) = (f.bary, f.interlock);
         let (mut depth_clip, mut divisor) = (f.depth_clip, f.divisor);
+        let mut bias = f.bias;
+        // (only the format's own representation is asked for)
+        bias.least_representable_value_force_unorm_representation = vk::FALSE;
+        bias.float_representation = vk::FALSE;
         let (mut maintenance5, mut border, mut fault) = (f.maintenance5, f.border, f.fault);
         let mut present_id = f.present_id;
         // (the vendor's binary dump is for its own tools)
@@ -1128,6 +1148,9 @@ impl Device {
         }
         if opt.depth_clip {
             f2 = f2.push_next(&mut depth_clip);
+        }
+        if opt.bias {
+            f2 = f2.push_next(&mut bias);
         }
         if opt.divisor {
             f2 = f2.push_next(&mut divisor);

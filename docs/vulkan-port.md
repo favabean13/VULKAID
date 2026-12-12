@@ -43,6 +43,10 @@ lacks some of it (64-bit image atomics) and would need fallbacks. Buffer views a
 on 16 bytes (D3D12's rule for raw views, which `larp-gpu` keeps): a driver whose
 `minStorageBufferOffsetAlignment` is more than 16 (Intel's Windows driver, 64) is warned of when the
 device opens, as such views would read from the wrong place (NVIDIA's is 16, AMD's 4).
+Where the driver has `VK_EXT_depth_bias_control` with `depthBiasExact`, a pipeline's constant
+depth bias is counted in its depth format's least step and added as is, as D3D12 has it (shadow
+maps biased as on the console's PC version); without it the driver's own step stands. *Checked:*
+D32 and D16 targets read back on lavapipe.
 
 ## The host side, D3D12 → Vulkan
 
