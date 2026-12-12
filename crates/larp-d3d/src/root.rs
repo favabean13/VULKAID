@@ -1118,7 +1118,7 @@ impl ID3D12Device {
         blob: &[u8],
     ) -> Result<T> {
         self.0.alive()?;
-        ID3D12RootSignature(Arc::new(Signature::new(&self.0, blob)?)).cast()
+        ID3D12RootSignature(Arc::new(Signature::new(&self.0.lent(), blob)?).into()).cast()
     }
 }
 

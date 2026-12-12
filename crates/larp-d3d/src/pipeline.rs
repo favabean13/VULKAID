@@ -485,8 +485,8 @@ impl ID3D12Device {
         self.0.alive()?;
         // SAFETY: the caller's description.
         let d = unsafe { pdesc.as_ref() }.ok_or_else(|| invalid("no description"))?;
-        let state = compute(&self.0, (*d.pRootSignature).clone(), spirv(&d.CS)?)?;
-        ID3D12PipelineState(Arc::new(state)).cast()
+        let state = compute(&self.0.lent(), (*d.pRootSignature).clone(), spirv(&d.CS)?)?;
+        ID3D12PipelineState(Arc::new(state).into()).cast()
     }
 
     pub unsafe fn CreateGraphicsPipelineState<T: Interface>(
@@ -497,8 +497,8 @@ impl ID3D12Device {
         // SAFETY: the caller's description.
         let d = unsafe { pdesc.as_ref() }.ok_or_else(|| invalid("no description"))?;
         // SAFETY: as above.
-        let state = unsafe { Graphics::from_desc(d) }?.make(&self.0)?;
-        ID3D12PipelineState(Arc::new(state)).cast()
+        let state = unsafe { Graphics::from_desc(d) }?.make(&self.0.lent())?;
+        ID3D12PipelineState(Arc::new(state).into()).cast()
     }
 
     pub unsafe fn CreatePipelineState<T: Interface>(
@@ -511,11 +511,11 @@ impl ID3D12Device {
         // SAFETY: as above.
         let (g, cs) = unsafe { stream(d) }?;
         let state = if cs.is_some() {
-            compute(&self.0, g.root, cs)?
+            compute(&self.0.lent(), g.root, cs)?
         } else {
-            g.make(&self.0)?
+            g.make(&self.0.lent())?
         };
-        ID3D12PipelineState(Arc::new(state)).cast()
+        ID3D12PipelineState(Arc::new(state).into()).cast()
     }
 }
 

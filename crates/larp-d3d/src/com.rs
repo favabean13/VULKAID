@@ -1,6 +1,6 @@
 //! The objects, named as the `windows` crate names D3D12's and DXGI's interfaces: each a counted
-//! reference (`Arc`) to this crate's object, so cloning one is `AddRef` and dropping it
-//! `Release`. Every version of an interface is the one type (`ID3D12Device10` is
+//! reference ([`Shared`], an `Arc` held by its object's address) to this crate's object, so
+//! cloning one is `AddRef` and dropping it `Release`. Every version of an interface is the one type (`ID3D12Device10` is
 //! `ID3D12Device`), as this crate's objects have every version's methods, so `cast` between
 //! versions always succeeds.
 
@@ -11,6 +11,108 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use crate::own::*;
+
+/// A counted reference to a `T` of an `Arc`, held as the `T`'s address (`Arc::into_raw`'s), as a
+/// COM pointer is: an interface's bits are its `as_raw`, so a structure the caller fills with
+/// either (`pResource` copied from an interface or set to its `as_raw`) names the object alike.
+/// An `Arc` itself points at its counts, 16 bytes before: read as one, an `as_raw` named garbage
+/// (a texture barrier's image of no format and 3,003,241,936 layers, which NVIDIA's driver
+/// crashed on).
+#[repr(transparent)]
+pub struct Shared<T>(std::ptr::NonNull<T>);
+
+// SAFETY: an `Arc<T>`'s, which these are.
+unsafe impl<T: Send + Sync> Send for Shared<T> {}
+// SAFETY: an `Arc<T>`'s, which these are.
+unsafe impl<T: Send + Sync> Sync for Shared<T> {}
+
+impl<T> Shared<T> {
+    pub fn new(arc: Arc<T>) -> Self {
+        // SAFETY: `into_raw` is never null.
+        Self(unsafe { std::ptr::NonNull::new_unchecked(Arc::into_raw(arc).cast_mut()) })
+    }
+
+    /// Another `Arc` of the object.
+    pub fn arc(&self) -> Arc<T> {
+        // SAFETY: the object is an `Arc`'s, alive while `self` is.
+        unsafe {
+            Arc::increment_strong_count(self.0.as_ptr());
+            Arc::from_raw(self.0.as_ptr())
+        }
+    }
+
+    /// The `Arc` this is, lent (where an `&Arc<T>` is asked for).
+    pub(crate) fn lent(&self) -> std::mem::ManuallyDrop<Arc<T>> {
+        // SAFETY: as `arc`, without a count taken (and none given back: not dropped).
+        std::mem::ManuallyDrop::new(unsafe { Arc::from_raw(self.0.as_ptr()) })
+    }
+
+    pub fn as_ptr(this: &Self) -> *const T {
+        this.0.as_ptr()
+    }
+
+    pub fn strong_count(this: &Self) -> usize {
+        Arc::strong_count(&this.lent())
+    }
+
+    pub fn ptr_eq(a: &Self, b: &Self) -> bool {
+        a.0 == b.0
+    }
+
+    pub fn downgrade(this: &Self) -> std::sync::Weak<T> {
+        Arc::downgrade(&this.lent())
+    }
+
+    /// The reference `raw` (an `into_raw`, or an `as_raw` with a count given up) holds.
+    ///
+    /// # Safety
+    /// As `Arc::from_raw`.
+    pub unsafe fn from_raw(raw: *const T) -> Self {
+        // SAFETY: the caller's.
+        Self(unsafe { std::ptr::NonNull::new_unchecked(raw.cast_mut()) })
+    }
+
+    pub fn into_raw(this: Self) -> *const T {
+        let raw = this.0.as_ptr();
+        std::mem::forget(this);
+        raw
+    }
+}
+
+impl<T> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        // SAFETY: the object is an `Arc`'s, alive.
+        unsafe { Arc::increment_strong_count(self.0.as_ptr()) };
+        Self(self.0)
+    }
+}
+
+impl<T> Drop for Shared<T> {
+    fn drop(&mut self) {
+        // SAFETY: this reference's count, given back once.
+        unsafe { Arc::decrement_strong_count(self.0.as_ptr()) };
+    }
+}
+
+impl<T> std::ops::Deref for Shared<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        // SAFETY: alive while `self` is.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl<T: Default> Default for Shared<T> {
+    fn default() -> Self {
+        Self::new(Arc::default())
+    }
+}
+
+impl<T> From<Arc<T>> for Shared<T> {
+    fn from(arc: Arc<T>) -> Self {
+        Self::new(arc)
+    }
+}
 
 /// What `windows::core::Interface` gives the objects this crate's users call: `cast` to
 /// another interface of the same object, and the object's address (`as_raw`), which names it
@@ -281,13 +383,13 @@ macro_rules! objects {
 
             fn as_raw(&self) -> *mut c_void {
                 match self {
-                    $(Object::$variant(o) => Arc::as_ptr(&o.0) as *mut c_void,)*
+                    $(Object::$variant(o) => Shared::as_ptr(&o.0) as *mut c_void,)*
                 }
             }
 
             fn references(&self) -> u32 {
                 match self {
-                    $(Object::$variant(o) => Arc::strong_count(&o.0) as u32,)*
+                    $(Object::$variant(o) => Shared::strong_count(&o.0) as u32,)*
                 }
             }
         }
@@ -295,13 +397,13 @@ macro_rules! objects {
         $(
             #[repr(transparent)]
             #[derive(Clone)]
-            pub struct $name(pub(crate) Arc<$inner>);
+            pub struct $name(pub(crate) Shared<$inner>);
 
             $(pub type $alias = $name;)*
 
             impl PartialEq for $name {
                 fn eq(&self, other: &Self) -> bool {
-                    Arc::ptr_eq(&self.0, &other.0)
+                    Shared::ptr_eq(&self.0, &other.0)
                 }
             }
 
@@ -309,13 +411,13 @@ macro_rules! objects {
 
             impl std::hash::Hash for $name {
                 fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
-                    (Arc::as_ptr(&self.0) as usize).hash(h)
+                    (Shared::as_ptr(&self.0) as usize).hash(h)
                 }
             }
 
             impl fmt::Debug for $name {
                 fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                    write!(f, concat!(stringify!($name), "({:p})"), Arc::as_ptr(&self.0))
+                    write!(f, concat!(stringify!($name), "({:p})"), Shared::as_ptr(&self.0))
                 }
             }
 
@@ -331,26 +433,26 @@ macro_rules! objects {
                     }
                 }
                 fn as_raw(&self) -> *mut c_void {
-                    Arc::as_ptr(&self.0) as *mut c_void
+                    Shared::as_ptr(&self.0) as *mut c_void
                 }
                 fn references(&self) -> u32 {
-                    Arc::strong_count(&self.0) as u32
+                    Shared::strong_count(&self.0) as u32
                 }
             }
 
             impl From<Arc<$inner>> for $name {
                 fn from(inner: Arc<$inner>) -> Self {
-                    Self(inner)
+                    Self(Shared::new(inner))
                 }
             }
 
             impl Raw for $name {
                 unsafe fn from_raw(raw: *mut c_void) -> Self {
                     // SAFETY: the caller's: an `into_raw` (or `as_raw` with a count given up).
-                    Self(unsafe { Arc::from_raw(raw.cast::<$inner>()) })
+                    Self(unsafe { Shared::from_raw(raw.cast::<$inner>()) })
                 }
                 fn into_raw(self) -> *mut c_void {
-                    Arc::into_raw(self.0) as *mut c_void
+                    Shared::into_raw(self.0) as *mut c_void
                 }
             }
 
@@ -387,7 +489,7 @@ macro_rules! objects {
                     // SAFETY: the caller's: an `Arc`'s object, alive.
                     unsafe {
                         Arc::increment_strong_count(raw);
-                        Self(Arc::from_raw(raw))
+                        Self(Shared::from_raw(raw))
                     }
                 }
             }
@@ -530,5 +632,35 @@ impl AsWide for &String {
 impl AsWide for &HSTRING {
     fn to_string_lossy(&self) -> String {
         self.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_interfaces_bits_are_its_address() {
+        let blob = ID3DBlob::new(b"bits");
+        // (a structure's field copied from the interface, as callers fill `pResource`)
+        let bits: *mut c_void = unsafe { std::mem::transmute_copy(&blob) };
+        assert_eq!(bits, blob.as_raw());
+        // (and one set to `as_raw`, read as the interface)
+        let field: std::mem::ManuallyDrop<Option<ID3DBlob>> =
+            unsafe { std::mem::transmute_copy(&blob.as_raw()) };
+        assert_eq!(field.as_ref(), Some(&blob));
+        assert_eq!(unsafe { field.as_ref().unwrap().GetBufferSize() }, 4);
+        assert_eq!(blob.references(), 1);
+        let again = blob.clone();
+        assert_eq!(blob.references(), 2);
+        drop(again);
+        assert_eq!(blob.references(), 1);
+        let raw = blob.clone().into_raw();
+        assert_eq!(raw, blob.as_raw());
+        drop(unsafe { ID3DBlob::from_raw(raw) });
+        assert_eq!(blob.references(), 1);
+        let weak = Shared::downgrade(&blob.0);
+        drop(blob);
+        assert!(weak.upgrade().is_none());
     }
 }

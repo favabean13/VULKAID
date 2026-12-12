@@ -39,11 +39,14 @@ impl ID3D12Device {
         let vk = self
             .0
             .check(larp_vk::QueryHeap::new(&self.0.vk, kind, d.Count.max(1)))?;
-        let heap = ID3D12QueryHeap(Arc::new(Heap {
-            common: Common::default(),
-            device: self.0.clone(),
-            vk,
-        }));
+        let heap = ID3D12QueryHeap(
+            Arc::new(Heap {
+                common: Common::default(),
+                device: self.0.arc(),
+                vk,
+            })
+            .into(),
+        );
         // SAFETY: the caller's place.
         unsafe { put(result__, heap) }
     }

@@ -336,6 +336,12 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     has (`larp_vk::list::queue_masks`): the title names graphics stages there, which Vulkan
     forbids and NVIDIA's driver crashed on. Buffers and images are shared by every queue family
     (`CONCURRENT`), as D3D12 shares resources between queues with no ownership transfers.
+  - An interface's bits are its object's address (`larp_d3d::Shared`, an `Arc` held by the
+    address `Arc::into_raw` gives), as a COM pointer's are: the layer fills `pResource` of
+    barriers and copy locations both by copying an interface and with its `as_raw`, and an
+    `Arc` read from an `as_raw` named the object 16 bytes off (the texture barriers' discarded
+    images were garbage, which NVIDIA's driver crashed on in `vkCmdPipelineBarrier2`, and texture
+    copies read their resources wrong).
   - The view heap's limit on NVIDIA: one descriptor set takes about 1,048,576 views (on D3D12,
     NVIDIA's driver capped shader-visible heaps at 1,000,000 as well, `PORTABLE_VIEWS`), so the
     title's 1,245,184 slots are cut to 606,782 and the rest read null, as they were there.

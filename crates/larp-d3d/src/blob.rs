@@ -35,11 +35,14 @@ impl ID3DBlob {
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), words.as_mut_ptr().cast(), bytes.len())
         };
-        Self(Arc::new(Blob {
-            common: Common::default(),
-            words,
-            len: bytes.len(),
-        }))
+        Self(
+            Arc::new(Blob {
+                common: Common::default(),
+                words,
+                len: bytes.len(),
+            })
+            .into(),
+        )
     }
 
     pub unsafe fn GetBufferPointer(&self) -> *mut c_void {

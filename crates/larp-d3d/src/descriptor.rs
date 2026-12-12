@@ -436,7 +436,7 @@ impl Resource {
 }
 
 /// The resource of a parameter, as a resource.
-fn resource_of<P: Param<ID3D12Resource>>(p: &P) -> Option<&Arc<Resource>> {
+fn resource_of<P: Param<ID3D12Resource>>(p: &P) -> Option<&Shared<Resource>> {
     p.param().map(|r| &r.0)
 }
 
@@ -502,7 +502,7 @@ impl ID3D12Device {
         };
         let mut heap = Arc::new(Heap {
             common: Common::default(),
-            device: self.0.clone(),
+            device: self.0.arc(),
             desc,
             slots: Box::new([]),
             vk,
@@ -516,7 +516,7 @@ impl ID3D12Device {
             })
             .collect();
         Arc::get_mut(&mut heap).expect("just made").slots = slots;
-        ID3D12DescriptorHeap(heap).cast()
+        ID3D12DescriptorHeap(heap.into()).cast()
     }
 
     pub unsafe fn GetDescriptorHandleIncrementSize(
@@ -606,7 +606,7 @@ impl ID3D12Device {
 
     fn srv(
         &self,
-        r: Option<&Arc<Resource>>,
+        r: Option<&Shared<Resource>>,
         desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>,
     ) -> Result<Desc> {
         if let Some(d) = desc
@@ -787,7 +787,7 @@ impl ID3D12Device {
 
     fn uav(
         &self,
-        r: Option<&Arc<Resource>>,
+        r: Option<&Shared<Resource>>,
         desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>,
     ) -> Result<Desc> {
         let Some(r) = r else {

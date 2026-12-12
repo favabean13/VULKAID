@@ -44,11 +44,14 @@ impl ID3D12Device {
             10 => larp_vk::Indirect::Mesh,
             t => return Err(invalid(format!("indirect argument type {t}"))),
         };
-        let signature = ID3D12CommandSignature(Arc::new(Signature {
-            common: Common::default(),
-            kind,
-            stride: d.ByteStride.max(kind.bytes()),
-        }));
+        let signature = ID3D12CommandSignature(
+            Arc::new(Signature {
+                common: Common::default(),
+                kind,
+                stride: d.ByteStride.max(kind.bytes()),
+            })
+            .into(),
+        );
         // SAFETY: the caller's place.
         unsafe { put(result__, signature) }
     }

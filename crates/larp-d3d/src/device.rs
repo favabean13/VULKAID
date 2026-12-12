@@ -334,7 +334,7 @@ pub(crate) unsafe fn give_device<T: Interface>(
     device: &Arc<Device>,
     out: *mut Option<T>,
 ) -> Result<()> {
-    let d = ID3D12Device(device.clone()).cast::<T>()?;
+    let d = ID3D12Device(device.clone().into()).cast::<T>()?;
     if let Some(out) = unsafe { out.as_mut() } {
         *out = Some(d);
     }
@@ -367,7 +367,7 @@ pub fn make_device(vk: Arc<larp_vk::Device>) -> Result<ID3D12Device> {
         queues: Mutex::default(),
         retired: Mutex::default(),
         vk,
-    })))
+    }).into()))
 }
 
 /// Bytes of one texel (of one block) of `format`'s plane `plane`, and the block's width.
@@ -420,7 +420,7 @@ impl ID3D12Device {
     pub fn buffer_at(&self, address: u64) -> Option<(ID3D12Resource, u64)> {
         self.0
             .buffer_at(address)
-            .map(|(r, o)| (ID3D12Resource(r), o))
+            .map(|(r, o)| (ID3D12Resource(r.into()), o))
     }
 
     /// Not D3D12's: a texture of `desc` in `COMMON` placed in a piece of a heap of the device's
@@ -435,11 +435,11 @@ impl ID3D12Device {
         // SAFETY: the caller's description.
         let desc = desc1(unsafe { desc.as_ref() }.ok_or_else(|| invalid("no description"))?);
         let done = std::cell::Cell::new(None);
-        let r = resource::make(&self.0, &desc, Place::Pooled(grow, &done))?;
+        let r = resource::make(&self.0.lent(), &desc, Place::Pooled(grow, &done))?;
         let how = done
             .get()
             .ok_or_else(|| invalid("a pooled resource that is no texture"))?;
-        Ok((ID3D12Resource(r), how))
+        Ok((ID3D12Resource(r.into()), how))
     }
 
     /// Not D3D12's: the bytes of the texture pools' heaps and of their pieces taken; `None`
@@ -638,9 +638,9 @@ impl ID3D12Device {
     ) -> Result<()> {
         // SAFETY: the caller's descriptions.
         let (heap, desc) = unsafe { (&*heap, desc1(&*desc)) };
-        let r = resource::make(&self.0, &desc, Place::Committed(heap, flags))?;
+        let r = resource::make(&self.0.lent(), &desc, Place::Committed(heap, flags))?;
         // SAFETY: the caller's place.
-        unsafe { put(out, ID3D12Resource(r)) }
+        unsafe { put(out, ID3D12Resource(r.into())) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -660,9 +660,9 @@ impl ID3D12Device {
     ) -> Result<()> {
         // SAFETY: the caller's descriptions.
         let (heap, desc) = unsafe { (&*heap, &*desc) };
-        let r = resource::make(&self.0, desc, Place::Committed(heap, flags))?;
+        let r = resource::make(&self.0.lent(), desc, Place::Committed(heap, flags))?;
         // SAFETY: the caller's place.
-        unsafe { put(out, ID3D12Resource(r)) }
+        unsafe { put(out, ID3D12Resource(r.into())) }
     }
 
     pub unsafe fn CreatePlacedResource<P: Param<ID3D12Heap>, T: Interface>(
@@ -679,9 +679,9 @@ impl ID3D12Device {
             .ok_or_else(|| invalid("CreatePlacedResource without a heap"))?;
         // SAFETY: the caller's description.
         let desc = desc1(unsafe { &*desc });
-        let r = resource::make(&self.0, &desc, Place::Placed(heap, offset))?;
+        let r = resource::make(&self.0.lent(), &desc, Place::Placed(heap, offset))?;
         // SAFETY: the caller's place.
-        unsafe { put(out, ID3D12Resource(r)) }
+        unsafe { put(out, ID3D12Resource(r.into())) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -700,9 +700,9 @@ impl ID3D12Device {
             .ok_or_else(|| invalid("CreatePlacedResource2 without a heap"))?;
         // SAFETY: the caller's description.
         let desc = unsafe { &*desc };
-        let r = resource::make(&self.0, desc, Place::Placed(heap, offset))?;
+        let r = resource::make(&self.0.lent(), desc, Place::Placed(heap, offset))?;
         // SAFETY: the caller's place.
-        unsafe { put(out, ID3D12Resource(r)) }
+        unsafe { put(out, ID3D12Resource(r.into())) }
     }
 
     pub unsafe fn CreateReservedResource<T: Interface>(
@@ -714,9 +714,9 @@ impl ID3D12Device {
     ) -> Result<()> {
         // SAFETY: the caller's description.
         let desc = desc1(unsafe { &*desc });
-        let r = resource::make(&self.0, &desc, Place::Reserved)?;
+        let r = resource::make(&self.0.lent(), &desc, Place::Reserved)?;
         // SAFETY: the caller's place.
-        unsafe { put(out, ID3D12Resource(r)) }
+        unsafe { put(out, ID3D12Resource(r.into())) }
     }
 
     pub unsafe fn CreateHeap<T: Interface>(
@@ -736,7 +736,7 @@ impl ID3D12Device {
         if desc.Alignment == 0 {
             desc.Alignment = 65536;
         }
-        let heap = ID3D12Heap(Arc::new(resource::Heap::new(&self.0, desc, heap, None)));
+        let heap = ID3D12Heap(Arc::new(resource::Heap::new(&self.0.lent(), desc, heap, None)).into());
         // SAFETY: the caller's place.
         unsafe { put(out, heap) }
     }
@@ -766,11 +766,11 @@ impl ID3D12Device {
             Flags: D3D12_HEAP_FLAG_SHARED | D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER,
         };
         ID3D12Heap(Arc::new(resource::Heap::new(
-            &self.0,
+            &self.0.lent(),
             desc,
             heap,
             Some(view),
-        )))
+        )).into())
         .cast()
     }
 

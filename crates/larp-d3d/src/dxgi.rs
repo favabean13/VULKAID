@@ -91,17 +91,23 @@ fn factory<T: Interface>() -> Result<T> {
         .iter()
         .cloned()
         .map(|info| {
-            IDXGIAdapter(Arc::new(Adapter {
-                common: Common::default(),
-                luid: luid_of(info.luid),
-                info,
-            }))
+            IDXGIAdapter(
+                Arc::new(Adapter {
+                    common: Common::default(),
+                    luid: luid_of(info.luid),
+                    info,
+                })
+                .into(),
+            )
         })
         .collect();
-    IDXGIFactory(Arc::new(Factory {
-        common: Common::default(),
-        adapters,
-    }))
+    IDXGIFactory(
+        Arc::new(Factory {
+            common: Common::default(),
+            adapters,
+        })
+        .into(),
+    )
     .cast()
 }
 
@@ -293,10 +299,13 @@ impl IDXGIAdapter {
             .filter(|m| m.luid == self.0.luid)
             .nth(index as usize)
             .ok_or_else(not_found)?;
-        Ok(IDXGIOutput(Arc::new(Output {
-            common: Common::default(),
-            monitor,
-        })))
+        Ok(IDXGIOutput(
+            Arc::new(Output {
+                common: Common::default(),
+                monitor,
+            })
+            .into(),
+        ))
     }
 }
 
@@ -624,7 +633,7 @@ fn make_buffers(device: &Arc<Device>, desc: &DXGI_SWAP_CHAIN_DESC1) -> Result<Ve
                 &texture,
                 Place::Committed(&props, D3D12_HEAP_FLAG_NONE),
             )?;
-            let r = ID3D12Resource(r);
+            let r = ID3D12Resource(r.into());
             r.0.named(&format!("swap chain buffer {i}"));
             Ok(r)
         })
@@ -679,7 +688,7 @@ impl SwapChain {
             chain: Mutex::new(chain),
         });
         latency::made(&made);
-        Ok(IDXGISwapChain(made))
+        Ok(IDXGISwapChain(made.into()))
     }
 
     fn chain(&self) -> std::sync::MutexGuard<'_, Chain> {
@@ -880,7 +889,7 @@ impl IDXGISwapChain {
     }
 
     pub unsafe fn GetDevice<T: Interface>(&self) -> Result<T> {
-        ID3D12Device(self.0.queue.0.device.clone()).cast()
+        ID3D12Device(self.0.queue.0.device.clone().into()).cast()
     }
 
     /// HDR10 (ST 2084 over BT.2020) or not; the other color spaces are shown as sRGB.

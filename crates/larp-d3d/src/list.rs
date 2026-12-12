@@ -308,7 +308,7 @@ impl Rec {
             } else {
                 Bound::Graphics
             },
-            Arc::as_ptr(state) as usize,
+            Shared::as_ptr(state) as usize,
         );
         let (view_set, sampler_set) = (self.view_set, self.sampler_set);
         if self.bound != want {
@@ -533,42 +533,48 @@ impl ID3D12Device {
     ) -> Result<T> {
         self.0.alive()?;
         queue_kind(ty)?;
-        ID3D12CommandAllocator(Arc::new(Allocator {
-            common: Common::default(),
-            _device: self.0.clone(),
-            pool: Mutex::new(Pool {
-                free: Vec::new(),
-                used: Vec::new(),
-                ring: Some(Ring::default()),
-            }),
-        }))
+        ID3D12CommandAllocator(
+            Arc::new(Allocator {
+                common: Common::default(),
+                _device: self.0.arc(),
+                pool: Mutex::new(Pool {
+                    free: Vec::new(),
+                    used: Vec::new(),
+                    ring: Some(Ring::default()),
+                }),
+            })
+            .into(),
+        )
         .cast()
     }
 
     fn new_list(&self, ty: D3D12_COMMAND_LIST_TYPE) -> Result<ID3D12GraphicsCommandList> {
         let kind = queue_kind(ty)?;
         let layouts = &self.0.layouts;
-        Ok(ID3D12GraphicsCommandList(Arc::new(List {
-            common: Common::default(),
-            device: self.0.clone(),
-            kind,
-            ty,
-            rec: Mutex::new(Rec {
-                vk: None,
-                allocator: None,
-                ring: Ring::default(),
-                open: false,
-                view_set: layouts.view_set,
-                sampler_set: layouts.sampler_set,
-                gfx: Bind::default(),
-                cmp: Bind::default(),
-                gfx_pso: None,
-                cmp_pso: None,
-                bound: (Bound::None, 0),
-                pushes: Vec::new(),
-                last_buffer: None,
-            }),
-        })))
+        Ok(ID3D12GraphicsCommandList(
+            Arc::new(List {
+                common: Common::default(),
+                device: self.0.arc(),
+                kind,
+                ty,
+                rec: Mutex::new(Rec {
+                    vk: None,
+                    allocator: None,
+                    ring: Ring::default(),
+                    open: false,
+                    view_set: layouts.view_set,
+                    sampler_set: layouts.sampler_set,
+                    gfx: Bind::default(),
+                    cmp: Bind::default(),
+                    gfx_pso: None,
+                    cmp_pso: None,
+                    bound: (Bound::None, 0),
+                    pushes: Vec::new(),
+                    last_buffer: None,
+                }),
+            })
+            .into(),
+        ))
     }
 
     pub unsafe fn CreateCommandList<
@@ -698,7 +704,7 @@ impl ID3D12CommandAllocator {
 }
 
 /// A resource parameter's object.
-fn res<P: Param<ID3D12Resource>>(p: &P) -> Result<&Arc<Resource>> {
+fn res<P: Param<ID3D12Resource>>(p: &P) -> Result<&Shared<Resource>> {
     p.param()
         .map(|r| &r.0)
         .ok_or_else(|| invalid("no resource"))
@@ -1924,9 +1930,9 @@ impl ID3D12GraphicsCommandList {
 fn resolve(
     rec: &mut Rec,
     device: &Device,
-    to: &Arc<Resource>,
+    to: &Shared<Resource>,
     to_sub: u32,
-    from: &Arc<Resource>,
+    from: &Shared<Resource>,
     from_sub: u32,
     format: DXGI_FORMAT,
     region: Option<vk::Rect2D>,

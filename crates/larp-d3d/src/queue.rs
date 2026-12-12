@@ -165,7 +165,7 @@ impl ID3D12Device {
         let timeline = self.0.check(larp_vk::Fence::new(&self.0.vk, 0))?;
         let queue = Arc::new(Queue {
             common: Common::default(),
-            device: self.0.clone(),
+            device: self.0.arc(),
             desc,
             kind,
             vk: self.0.vk.queue(kind).clone(),
@@ -182,7 +182,7 @@ impl ID3D12Device {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(Arc::downgrade(&queue));
-        ID3D12CommandQueue(queue).cast()
+        ID3D12CommandQueue(queue.into()).cast()
     }
 
     pub unsafe fn CreateFence<T: Interface>(
@@ -192,11 +192,14 @@ impl ID3D12Device {
     ) -> Result<T> {
         self.0.alive()?;
         let vk = self.0.check(larp_vk::Fence::new(&self.0.vk, initial))?;
-        ID3D12Fence(Arc::new(Fence {
-            common: Common::default(),
-            device: self.0.clone(),
-            vk,
-        }))
+        ID3D12Fence(
+            Arc::new(Fence {
+                common: Common::default(),
+                device: self.0.arc(),
+                vk,
+            })
+            .into(),
+        )
         .cast()
     }
 }
