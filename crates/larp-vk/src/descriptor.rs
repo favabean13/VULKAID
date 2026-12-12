@@ -284,7 +284,7 @@ impl DescriptorHeaps {
     /// Null views in slots `from..from + n`.
     pub fn null_views(&self, from: u32, n: u32) {
         const CHUNK: u32 = 4096;
-        let nulls = vec![vk::DescriptorImageInfo::default(); CHUNK as usize];
+        let nulls = vec![vk::DescriptorImageInfo::default(); n.min(CHUNK) as usize];
         let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut at = from;
         while at < from + n {
