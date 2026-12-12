@@ -255,7 +255,11 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
 
     *Checked* by readback under validation: depth to color and back, BC1 blocks to 8-byte
     texels, four-sample edges resolved both ways, and a heap's tile remapped elsewhere in a
-    reserved buffer bringing its bytes.
+    reserved buffer bringing its bytes. Copies between buffers and textures keep D3D12's
+    footprints: a box of a volume's rows steps from slice to slice by the footprint's height
+    (`Footprint::slice_height`), and the small mips of block-compressed textures, whose
+    footprints are whole blocks, copy only as far as the mip reaches (Vulkan refuses more): a
+    BC1 mip chain to, between and from textures, and rows of a volume both ways.
   - mesh pipelines link a pixel program's inputs to the mesh program's per-primitive outputs by
     name (`link.rs`): each moves to the output's `Location` and is decorated `PerPrimitiveEXT`,
     as D3D12's links by semantic. *Checked:* two triangles colored per primitive; with the link
@@ -286,6 +290,13 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     back buffers are textures blitted into the acquired image at `Present`. *Checked* on
     lavapipe under validation: a compute dispatch with root constants, root views and a table,
     and a draw with an input layout, a clear and a copy back (`cargo test -p larp-d3d`).
+    Typed buffer views are kept by their buffer once made; those no descriptor slot holds are
+    retired whenever a buffer's views double (a ring viewed at ever new places would keep them
+    all), destroyed once every queue has run what was sent before (the layer writes heap slots
+    while programs read them), and lists hold the views they push until they are reset
+    (*checked:* 2,000 views into one slot keep fewer than 512). Fence events wait in one thread
+    a device, which also waits for a timeline each new event signals, so an event asked for
+    during a wait is looked at at once.
   - `larp-gpu` and the `larp` program build for Windows against it (no D3D12MA, no `D3DCompile`):
     the layer's shaders are `larp-spirv`'s modules, textures are pooled by `larp-vk`'s
     `TextureHeaps`, and buffer views take 64-bit offsets as they are.
