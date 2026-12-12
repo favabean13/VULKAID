@@ -623,3 +623,24 @@ fn typed_views_no_slot_holds_are_retired() {
         "validation errors (printed above)"
     );
 }
+
+#[test]
+fn shader_visible_heaps_past_the_devices_limit_are_refused() {
+    let Some(device) = device() else { return };
+    let make = |n: u32| unsafe {
+        device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: n,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        })
+    };
+    // larp-gpu's probe: 2^21 views where the host takes them, else 1,000,000 (D3D12's least
+    // for tier 1 and 2, and what lavapipe and NVIDIA's Vulkan both take).
+    if make(1 << 21).is_ok() {
+        eprintln!("this device takes 2^21 views in one heap");
+    }
+    assert!(make(u32::MAX).is_err());
+    let heap = make(1_000_000).unwrap();
+    assert_eq!(unsafe { heap.GetDesc() }.NumDescriptors, 1_000_000);
+}

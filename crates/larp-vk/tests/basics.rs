@@ -109,8 +109,16 @@ fn the_view_heap_takes_views_copies_and_nulls() {
         DescriptorHeaps::most_views(&d),
         DescriptorHeaps::most_samplers(&d)
     );
-    let heaps = DescriptorHeaps::new(&d, 100_000, 2048).unwrap();
-    assert_eq!(heaps.views, 100_000.min(DescriptorHeaps::most_views(&d)));
+    // A heap past the device's limit is refused, not cut short: its slots past the set's end
+    // would be written out of bounds (NVIDIA's driver faulted at larp-gpu's 2^21-view probe).
+    let most = DescriptorHeaps::most_views(&d);
+    if let Some(over) = most.checked_add(1) {
+        assert!(DescriptorHeaps::new(&d, over, 16).is_err());
+    }
+    let views = 100_000.min(most);
+    let heaps =
+        DescriptorHeaps::new(&d, views, 2048.min(DescriptorHeaps::most_samplers(&d))).unwrap();
+    assert_eq!(heaps.views, views);
     let buffer = Buffer::committed(&d, HeapKind::Default, 1 << 16).unwrap();
     for slot in 0..64 {
         heaps.write_view(

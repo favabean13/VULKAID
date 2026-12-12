@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use ash::vk;
 
 use crate::device::Device;
-use crate::error::{Result, vk_err};
+use crate::error::{Error, Result, vk_err};
 
 /// The kinds of view a view heap slot may hold (and ray-tracing structures, where the device
 /// has ray queries).
@@ -72,12 +72,20 @@ pub struct DescriptorHeaps {
 }
 
 impl DescriptorHeaps {
-    /// A view heap of `views` slots and a sampler heap of `samplers` (each at most what the
-    /// device allows in one set updated after binding).
+    /// A view heap of `views` slots and a sampler heap of `samplers`. More than the device
+    /// allows in one set updated after binding ([`Self::most_views`], [`Self::most_samplers`])
+    /// is refused, as D3D12 refuses a shader-visible heap past its limit: callers size their
+    /// heaps by what is made (`larp-gpu` asks for 2^21 views, then for 1,000,000).
     pub fn new(device: &Arc<Device>, views: u32, samplers: u32) -> Result<Self> {
         let (most_views, most_samplers) = (Self::most_views(device), Self::most_samplers(device));
-        let views = views.min(most_views).max(1);
-        let samplers = samplers.min(most_samplers).max(1);
+        if views > most_views || samplers > most_samplers {
+            return Err(Error::Other(format!(
+                "a descriptor heap of {views} views and {samplers} samplers: the device takes \
+                 {most_views} and {most_samplers}"
+            )));
+        }
+        let views = views.max(1);
+        let samplers = samplers.max(1);
         let lists =
             [vk::MutableDescriptorTypeListEXT::default().descriptor_types(view_types(device))];
         let flags = [vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
