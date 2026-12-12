@@ -79,6 +79,47 @@ pub struct Heap {
 unsafe impl Send for Heap {}
 unsafe impl Sync for Heap {}
 
+/// The memory type of a heap of `kind`, among `types`: one that buffers (`buffer_bits`) and
+/// images (`image_bits`) can both use where there is one of the kind's, else one buffers can (as
+/// D3D12's upload and readback heaps, which hold buffers alone: NVIDIA's images cannot use the
+/// memory the CPU sees). Upload and readback heaps take memory of the system's before the card's
+/// memory the CPU maps (resizable BAR, which is the card's and small on some), and a card upload
+/// heap the system's where the card has none the CPU maps.
+pub(crate) fn choose(
+    types: &[vk::MemoryType],
+    buffer_bits: u32,
+    image_bits: u32,
+    kind: HeapKind,
+) -> Option<u32> {
+    use vk::MemoryPropertyFlags as F;
+    let avoid = match kind {
+        HeapKind::Upload | HeapKind::Readback => F::DEVICE_LOCAL,
+        HeapKind::Default | HeapKind::CardUpload => F::empty(),
+    };
+    let find = |bits: u32, want: F, avoid: F| {
+        (0..types.len() as u32).find(|&i| {
+            let f = types[i as usize].property_flags;
+            bits >> i & 1 != 0 && f.contains(want) && !f.intersects(avoid)
+        })
+    };
+    let both = buffer_bits & image_bits;
+    let fallback: &[F] = if kind == HeapKind::CardUpload {
+        HeapKind::Upload.flags()
+    } else {
+        &[]
+    };
+    kind.flags().iter().chain(fallback).find_map(|&want| {
+        [
+            (both, avoid),
+            (buffer_bits, avoid),
+            (both, F::empty()),
+            (buffer_bits, F::empty()),
+        ]
+        .into_iter()
+        .find_map(|(bits, a)| find(bits, want, a))
+    })
+}
+
 /// Every use a D3D12 buffer may be put to.
 pub(crate) fn buffer_usage(device: &Device) -> vk::BufferUsageFlags {
     use vk::BufferUsageFlags as U;
@@ -138,17 +179,10 @@ impl Heap {
                 .raw
                 .get_device_image_memory_requirements(&info, &mut req)
         };
-        let both = buffer_bits & req.memory_requirements.memory_type_bits;
-        let bits = if both != 0 { both } else { buffer_bits };
-        let memory_type = kind
-            .flags()
-            .iter()
-            .find_map(|&f| device.memory_type(bits, f))
-            .or_else(|| {
-                (kind == HeapKind::CardUpload)
-                    .then(|| device.memory_type(bits, HeapKind::Upload.flags()[0]))
-                    .flatten()
-            })
+        let image_bits = req.memory_requirements.memory_type_bits;
+        let memory = &device.memory;
+        let types = &memory.memory_types[..memory.memory_type_count as usize];
+        let memory_type = choose(types, buffer_bits, image_bits, kind)
             .ok_or_else(|| Error::Other(format!("no memory type for a {kind:?} heap")))?;
         let mut flags =
             vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
@@ -477,5 +511,61 @@ impl Image {
 impl Drop for Image {
     fn drop(&mut self) {
         unsafe { self.heap.device.raw.destroy_image(self.raw, None) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vk::MemoryPropertyFlags as F;
+
+    fn types(flags: &[F]) -> Vec<vk::MemoryType> {
+        flags
+            .iter()
+            .map(|&property_flags| vk::MemoryType {
+                property_flags,
+                heap_index: 0,
+            })
+            .collect()
+    }
+
+    const HV: F = F::from_raw(F::HOST_VISIBLE.as_raw() | F::HOST_COHERENT.as_raw());
+    const CACHED: F = F::from_raw(HV.as_raw() | F::HOST_CACHED.as_raw());
+    const BAR: F = F::from_raw(HV.as_raw() | F::DEVICE_LOCAL.as_raw());
+
+    #[test]
+    fn nvidia_heaps_take_the_systems_memory_where_images_cannot_go() {
+        // An RTX card on Windows: optimal images in card memory alone.
+        let t = types(&[F::empty(), F::DEVICE_LOCAL, HV, CACHED, BAR]);
+        let (buffers, images) = (0b11111, 0b00011);
+        let pick = |kind| choose(&t, buffers, images, kind);
+        assert_eq!(pick(HeapKind::Default), Some(1));
+        assert_eq!(pick(HeapKind::Upload), Some(2));
+        assert_eq!(pick(HeapKind::Readback), Some(3));
+        assert_eq!(pick(HeapKind::CardUpload), Some(4));
+        // Without resizable BAR, card uploads go to the system's memory.
+        let t = types(&[F::empty(), F::DEVICE_LOCAL, HV, CACHED]);
+        assert_eq!(choose(&t, 0b1111, 0b0011, HeapKind::CardUpload), Some(2));
+    }
+
+    #[test]
+    fn shared_memory_devices_keep_uploads_out_of_the_cards_part() {
+        // An APU: the carve-out the CPU maps is listed among the visible types.
+        let t = types(&[F::DEVICE_LOCAL, BAR, HV, CACHED]);
+        let (buffers, images) = (0b1111, 0b1111);
+        assert_eq!(choose(&t, buffers, images, HeapKind::Upload), Some(2));
+        assert_eq!(choose(&t, buffers, images, HeapKind::Readback), Some(3));
+        assert_eq!(choose(&t, buffers, images, HeapKind::CardUpload), Some(1));
+        // A software device: one type for everything.
+        let one = F::from_raw(BAR.as_raw() | F::HOST_CACHED.as_raw());
+        let t = types(&[one]);
+        for kind in [
+            HeapKind::Default,
+            HeapKind::Upload,
+            HeapKind::Readback,
+            HeapKind::CardUpload,
+        ] {
+            assert_eq!(choose(&t, 1, 1, kind), Some(0), "{kind:?}");
+        }
     }
 }
