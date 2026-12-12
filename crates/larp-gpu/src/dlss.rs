@@ -829,8 +829,6 @@ pub fn prepare() -> Result<String, String> {
             handles.instance,
             handles.physical,
             handles.device,
-            handles.get_instance_proc_addr,
-            handles.get_device_proc_addr,
             NGX_VERSION_API,
             (info as *const CommonInfo).cast(),
         )

@@ -54,8 +54,11 @@ pub mod ngx {
     pub const SHUTDOWN: &std::ffi::CStr = c"NVSDK_NGX_VULKAN_Shutdown1";
     pub const REQUIRED_EXTENSIONS: &std::ffi::CStr = c"NVSDK_NGX_VULKAN_RequiredExtensions";
 
-    /// `NVSDK_NGX_VULKAN_Init_ProjectID`: the D3D12 one's arguments with the device's handles
-    /// in place of the device ([`Handles`]).
+    /// `NVSDK_NGX_VULKAN_Init_ProjectID` as the core (`_nvngx.dll`) exports it: the D3D12
+    /// export's arguments with the device's handles in place of the device ([`Handles`]), the
+    /// version before the information block. It takes no `vkGet*ProcAddr` (the SDK header's
+    /// wrapper does, and leaves them out of this call): NGX finds them through the system's
+    /// loader, which made the device.
     pub type Init = unsafe extern "C" fn(
         project: *const c_char,
         engine: i32,
@@ -64,8 +67,6 @@ pub mod ngx {
         instance: vk::Instance,
         physical: vk::PhysicalDevice,
         device: vk::Device,
-        get_instance_proc_addr: vk::PFN_vkGetInstanceProcAddr,
-        get_device_proc_addr: vk::PFN_vkGetDeviceProcAddr,
         version: u32,
         info: *const c_void,
     ) -> u32;
