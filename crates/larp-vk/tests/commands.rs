@@ -127,6 +127,7 @@ fn samplers_are_made_once_and_sample_through_the_heap() {
                 width: 2,
                 height: 1,
                 depth: 1,
+                slice_height: 0,
             },
         )
         .unwrap();

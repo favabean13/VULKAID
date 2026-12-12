@@ -396,6 +396,7 @@ impl Ui {
                 width,
                 height,
                 depth: 1,
+                slice_height: 0,
             },
         )?;
         list.barrier(&[Barrier::Image {

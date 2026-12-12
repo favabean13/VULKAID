@@ -1635,6 +1635,7 @@ impl ID3D12GraphicsCommandList {
                             width: w,
                             height: h,
                             depth: d.max(1),
+                            slice_height: f.Footprint.Height,
                         };
                         device.check(l.copy_buffer_to_image(
                             tt,
@@ -1665,6 +1666,7 @@ impl ID3D12GraphicsCommandList {
                             width: w,
                             height: h,
                             depth: d.max(1),
+                            slice_height: f.Footprint.Height,
                         };
                         device.check(l.copy_image_to_buffer(
                             tb,

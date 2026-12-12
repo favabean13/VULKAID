@@ -231,6 +231,9 @@ pub struct Footprint {
     pub width: u32,
     pub height: u32,
     pub depth: u32,
+    /// Texel rows from one depth slice to the next (D3D12's footprint height) where a copy of
+    /// a box within the footprint copies fewer; 0: `height`.
+    pub slice_height: u32,
 }
 
 /// A view a rendering pass draws into.
@@ -1440,7 +1443,8 @@ impl List {
         self.end_pass();
         let region = copy_region(from, footprint, (mip, layer, aspect), at)?;
         let block = crate::format::texel(from.desc().format, aspect).map_or(1, |t| t.1);
-        let rows = footprint.height.div_ceil(block) * footprint.depth.max(1);
+        let slice = footprint.slice_height.max(footprint.height).div_ceil(block);
+        let rows = slice * (footprint.depth.max(1) - 1) + footprint.height.div_ceil(block);
         let bytes = u64::from(footprint.row_pitch) * u64::from(rows);
         self.transfer_write(Written::buffer(to, footprint.offset, bytes));
         unsafe {
@@ -1516,7 +1520,7 @@ fn copy_region(
     Ok(vk::BufferImageCopy {
         buffer_offset: f.offset,
         buffer_row_length: f.row_pitch / bytes * block,
-        buffer_image_height: f.height.div_ceil(block) * block,
+        buffer_image_height: f.slice_height.max(f.height).div_ceil(block) * block,
         image_subresource: vk::ImageSubresourceLayers {
             aspect_mask: aspect,
             mip_level: mip,

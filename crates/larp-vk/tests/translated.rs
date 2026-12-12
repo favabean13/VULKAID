@@ -374,6 +374,7 @@ fn translated_samples_take_offsets_known_at_run_time() {
                     width,
                     height: 1,
                     depth: 1,
+                    slice_height: 0,
                 };
                 let at = vk::Offset3D::default();
                 list.copy_buffer_to_image(
@@ -542,6 +543,7 @@ fn translated_image_atomics_add() {
             width: 4,
             height: 1,
             depth: 1,
+            slice_height: 0,
         };
         list.copy_buffer_to_image(
             &texture,

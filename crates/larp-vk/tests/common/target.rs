@@ -157,6 +157,7 @@ impl Setup {
                 width: SIZE,
                 height: SIZE,
                 depth: 1,
+                slice_height: 0,
             },
             &self.target,
             (0, 0, vk::ImageAspectFlags::COLOR),

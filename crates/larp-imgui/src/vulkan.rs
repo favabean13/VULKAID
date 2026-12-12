@@ -319,6 +319,7 @@ fn draw_preview(
         width,
         height,
         depth: 1,
+        slice_height: 0,
     };
     let whole = (0, 0, vk::ImageAspectFlags::COLOR);
     let mut list = List::new(device, QueueKind::Graphics)?;

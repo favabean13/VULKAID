@@ -60,6 +60,7 @@ fn footprint(offset: u64, size: u32, texel: u32) -> Footprint {
         width: size,
         height: size,
         depth: 1,
+        slice_height: 0,
     }
 }
 
@@ -130,6 +131,90 @@ fn a_region_lands_at_its_offset_and_nothing_else_moves() {
                 0
             };
             assert_eq!(got[(y * 8 + x) as usize], want, "({x}, {y})");
+        }
+    }
+    common::no_validation_errors(&d);
+}
+
+/// A box of a volume's rows to and from a footprint of the whole volume: slices lie the
+/// footprint's height apart, not the box's.
+#[test]
+fn boxes_of_volumes_keep_the_footprints_slices() {
+    let Some(d) = common::device() else { return };
+    let r32 = format::resource(42).unwrap();
+    let volume = || {
+        Image::committed(
+            &d,
+            ImageDesc {
+                dim: vk::ImageType::TYPE_3D,
+                format: r32,
+                width: 4,
+                height: 4,
+                depth_or_layers: 2,
+                mips: 1,
+                samples: vk::SampleCountFlags::TYPE_1,
+                render_target: false,
+                depth_stencil: false,
+                unordered_access: false,
+                shader_resource: true,
+            },
+        )
+        .unwrap()
+    };
+    let (from, to) = (volume(), volume());
+    let whole = Footprint {
+        depth: 2,
+        ..footprint(0, 4, 4)
+    };
+    // Rows 1 and 2 of both slices.
+    let rows = Footprint {
+        offset: 16,
+        height: 2,
+        slice_height: 4,
+        ..whole
+    };
+    let source: Vec<u8> = (0..32u32).flat_map(|i| (0x100 + i).to_le_bytes()).collect();
+    let up = upload(&d, &[source, vec![0; 128]].concat());
+    let back = Buffer::committed(&d, HeapKind::Readback, 256).unwrap();
+    let at_row_1 = vk::Offset3D { x: 0, y: 1, z: 0 };
+    let mut list = List::new(&d, QueueKind::Graphics).unwrap();
+    list.begin().unwrap();
+    transition(&mut list, &from, State::Undefined, State::CopyDest);
+    transition(&mut list, &to, State::Undefined, State::CopyDest);
+    list.copy_buffer_to_image(&from, (0, 0, COLOR), vk::Offset3D::default(), &up, whole)
+        .unwrap();
+    // Zeros everywhere in `to`, then the box from the footprint.
+    let zeros = Footprint {
+        offset: 128,
+        ..whole
+    };
+    list.copy_buffer_to_image(&to, (0, 0, COLOR), vk::Offset3D::default(), &up, zeros)
+        .unwrap();
+    list.copy_buffer_to_image(&to, (0, 0, COLOR), at_row_1, &up, rows)
+        .unwrap();
+    transition(&mut list, &from, State::CopyDest, State::CopySource);
+    transition(&mut list, &to, State::CopyDest, State::CopySource);
+    list.copy_image_to_buffer(&back, whole, &to, (0, 0, COLOR), vk::Offset3D::default())
+        .unwrap();
+    // The box out of `from`, into the second half's footprint of the whole volume.
+    let back_rows = Footprint {
+        offset: 128 + 16,
+        ..rows
+    };
+    list.copy_image_to_buffer(&back, back_rows, &from, (0, 0, COLOR), at_row_1)
+        .unwrap();
+    run(&d, &mut list);
+    let got = words(&back);
+    for z in 0..2 {
+        for y in 0..4 {
+            for x in 0..4 {
+                let i = z * 16 + y * 4 + x;
+                let want = if (1..3).contains(&y) { 0x100 + i } else { 0 };
+                assert_eq!(got[i as usize], want, "uploaded ({x}, {y}, {z})");
+                if (1..3).contains(&y) {
+                    assert_eq!(got[32 + i as usize], 0x100 + i, "read back ({x}, {y}, {z})");
+                }
+            }
         }
     }
     common::no_validation_errors(&d);
@@ -254,6 +339,7 @@ fn compressed_blocks_copy_to_texels_of_their_size() {
         width: 8,
         height: 8,
         depth: 1,
+        slice_height: 0,
     };
     let origin = vk::Offset3D::default();
     list.copy_buffer_to_image(&from, (0, 0, COLOR), origin, &up, blocks_fp)

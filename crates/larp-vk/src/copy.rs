@@ -190,6 +190,7 @@ impl List {
             width: extent.width,
             height: extent.height,
             depth: extent.depth,
+            slice_height: 0,
         };
         self.copy_image_to_buffer(&buffer, footprint, from, from_sub, from_offset)?;
         let between = [vk::BufferMemoryBarrier2::default()

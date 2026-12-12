@@ -121,6 +121,7 @@ fn textures_sharing_a_heap_keep_their_own_texels() {
         width: n,
         height: n,
         depth: 1,
+        slice_height: 0,
     };
     let all = (0, 0, vk::ImageAspectFlags::COLOR);
     for (i, t) in textures.iter().enumerate() {

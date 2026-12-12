@@ -105,6 +105,7 @@ fn samples_are_averaged_in_the_format_the_resolve_names() {
             width: SIZE,
             height: SIZE,
             depth: 1,
+            slice_height: 0,
         };
         list.copy_image_to_buffer(
             &back,

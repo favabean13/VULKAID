@@ -94,6 +94,7 @@ fn frames_are_cleared_read_and_presented_across_a_resize() {
                 width: extent.width,
                 height: extent.height,
                 depth: 1,
+                slice_height: 0,
             },
             back,
             (0, 0, vk::ImageAspectFlags::COLOR),
