@@ -29,6 +29,10 @@ pub trait Interface: Clone + Sized {
     }
     /// The object's address.
     fn as_raw(&self) -> *mut c_void;
+    /// How many references are held on the object, as `AddRef` then `Release` would answer:
+    /// interfaces of it alive, none of them this crate's own (lists and views hold no
+    /// references to what they name, as on D3D12).
+    fn references(&self) -> u32;
 }
 
 /// The objects made from their addresses and given as them (`as_raw`'s address with its
@@ -280,6 +284,12 @@ macro_rules! objects {
                     $(Object::$variant(o) => Arc::as_ptr(&o.0) as *mut c_void,)*
                 }
             }
+
+            fn references(&self) -> u32 {
+                match self {
+                    $(Object::$variant(o) => Arc::strong_count(&o.0) as u32,)*
+                }
+            }
         }
 
         $(
@@ -322,6 +332,9 @@ macro_rules! objects {
                 }
                 fn as_raw(&self) -> *mut c_void {
                     Arc::as_ptr(&self.0) as *mut c_void
+                }
+                fn references(&self) -> u32 {
+                    Arc::strong_count(&self.0) as u32
                 }
             }
 
@@ -456,6 +469,10 @@ impl Interface for ID3D12Object {
     }
     fn as_raw(&self) -> *mut c_void {
         self.0.as_raw()
+    }
+    fn references(&self) -> u32 {
+        // (less the one this `Object` holds)
+        self.0.references() - 1
     }
 }
 

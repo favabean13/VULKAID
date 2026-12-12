@@ -905,16 +905,8 @@ mod host_ram_floor_tests {
 /// with one is held by its owner alone: no descriptor slot keeps it
 /// (`HostHeap::kept`) and no list (`HostList::keep`).
 pub(crate) fn references(object: &impl Interface) -> u32 {
-    type Method = unsafe extern "system" fn(*mut std::ffi::c_void) -> u32;
-    let raw = object.as_raw();
-    // SAFETY: a live COM object, whose first three methods are those of
-    // `IUnknown` (query, add a reference, release one); the pair leaves the
-    // count as it was, and the release returns it. The first is not called.
-    unsafe {
-        let methods = *raw.cast::<*const [Method; 3]>();
-        ((*methods)[1])(raw);
-        ((*methods)[2])(raw)
-    }
+    // (`larp-d3d`'s objects are no COM objects: their count is their own)
+    object.references()
 }
 
 /// Once a second, before a submission starts: lets go of what nothing

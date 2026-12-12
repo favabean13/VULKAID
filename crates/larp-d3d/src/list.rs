@@ -201,7 +201,7 @@ pub(crate) struct Rec {
     pushes: Vec<(u32, vk::DescriptorType, Pushed)>,
     /// The buffer the last address lookup found: its start, end and resource (most lookups of a
     /// draw are of one buffer).
-    last_buffer: Option<(u64, u64, Arc<Resource>)>,
+    last_buffer: Option<(u64, u64, std::sync::Weak<Resource>)>,
 }
 
 // SAFETY: the list's objects are used under its lock.
@@ -271,15 +271,18 @@ impl Rec {
 
     /// The buffer at address `va`, and the offset there.
     fn buffer_at(&mut self, device: &Device, va: u64) -> Option<(Arc<Resource>, u64)> {
+        // (held weakly: a list holds no reference to what it names, as on D3D12, where the
+        // layer counts a buffer's references to know nothing else has it)
         if let Some((start, end, r)) = &self.last_buffer
             && (*start..*end).contains(&va)
+            && let Some(r) = r.upgrade()
         {
-            return Some((r.clone(), va - start));
+            return Some((r, va - start));
         }
         let (r, offset) = device.buffer_at(va)?;
         let start = va - offset;
         let end = start + r.buffer().map_or(0, |b| b.size);
-        self.last_buffer = Some((start, end, r.clone()));
+        self.last_buffer = Some((start, end, Arc::downgrade(&r)));
         Some((r, offset))
     }
 

@@ -513,6 +513,13 @@ fn draw_through_d3d12() {
             }]),
         );
         list.DrawInstanced(6, 1, 0, 0);
+        // A list holds no reference to the buffers it reads (as on D3D12, where larp-gpu counts
+        // a buffer's references to know nothing but its owner has it); a clone is one.
+        assert_eq!(vertices.references(), 1);
+        let held = vertices.clone();
+        assert_eq!(vertices.references(), 2);
+        assert_eq!(ID3D12Object(held.object()).references(), 2);
+        drop(held);
         list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
