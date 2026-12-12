@@ -224,12 +224,39 @@ pub fn removed(message: impl AsRef<str>) -> Error {
 /// A larp-vk error as D3D12 would answer: out of memory as `E_OUTOFMEMORY`, a lost device as
 /// `DXGI_ERROR_DEVICE_REMOVED`, the rest `E_FAIL`.
 pub fn vk(e: larp_vk::Error) -> Error {
+    use larp_vk::vk::Result as R;
+    let result = match &e {
+        larp_vk::Error::Vk { result, .. } => Some(*result),
+        _ => None,
+    };
     let text = e.to_string();
-    if text.contains("OUT_OF_DEVICE_MEMORY") || text.contains("OUT_OF_HOST_MEMORY") {
-        out_of_memory(text)
-    } else if text.contains("DEVICE_LOST") {
-        removed(text)
-    } else {
-        fail(text)
+    // (by the result: its text is the driver's description, which names no code)
+    match result {
+        Some(R::ERROR_OUT_OF_DEVICE_MEMORY | R::ERROR_OUT_OF_HOST_MEMORY) => out_of_memory(text),
+        Some(R::ERROR_DEVICE_LOST) => removed(text),
+        _ if text.contains("OUT_OF_DEVICE_MEMORY") || text.contains("OUT_OF_HOST_MEMORY") => {
+            out_of_memory(text)
+        }
+        _ if text.contains("DEVICE_LOST") => removed(text),
+        _ => fail(text),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_vulkan_device_is_a_removed_d3d12_one() {
+        let lost = larp_vk::Error::Vk {
+            what: "vkQueueSubmit2",
+            result: larp_vk::vk::Result::ERROR_DEVICE_LOST,
+        };
+        assert_eq!(vk(lost).code(), HRESULT(0x887A_0005_u32 as i32));
+        let memory = larp_vk::Error::Vk {
+            what: "vkAllocateMemory",
+            result: larp_vk::vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+        };
+        assert_ne!(vk(memory).code(), HRESULT(0x887A_0005_u32 as i32));
     }
 }

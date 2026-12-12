@@ -122,8 +122,21 @@ impl Device {
     pub(crate) fn remove(&self, why: &str) {
         let mut r = self.removed.lock().unwrap_or_else(|e| e.into_inner());
         if r.is_none() {
-            tracing::error!(why, "the Vulkan device is lost: D3D12's device is removed");
-            *r = Some(why.to_owned());
+            // (what the driver tells of the fault: its description, the faulting addresses)
+            let fault = self.vk.fault_report();
+            tracing::error!(
+                why,
+                fault = fault.as_deref().unwrap_or("none (no VK_EXT_device_fault report)"),
+                "the Vulkan device is lost: D3D12's device is removed"
+            );
+            // (with breadcrumbs on: the lists the loss caught, and how far each ran)
+            for (i, b) in self.vk.lost_lists().iter().enumerate() {
+                tracing::error!("device lost: list {i} in flight: {b}");
+            }
+            *r = Some(match fault {
+                Some(f) => format!("{why}; fault: {f}"),
+                None => why.to_owned(),
+            });
         }
     }
 

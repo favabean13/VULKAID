@@ -251,6 +251,8 @@ pub struct Device {
     pub(crate) labels: Option<ash::ext::debug_utils::Device>,
     /// Validation messages of error severity so far (with validation on).
     validation_errors: Box<AtomicU32>,
+    /// Every list's breadcrumbs, with breadcrumbs on ([`Device::lost_lists`]).
+    pub(crate) crumb_lists: Mutex<Vec<std::sync::Weak<crate::breadcrumbs::Shared>>>,
 }
 
 /// A device opened ([`Device::open`]).
@@ -905,6 +907,7 @@ impl Device {
                     debug,
                     labels,
                     validation_errors,
+                    crumb_lists: Mutex::default(),
                 }))
             }
             Err(e) => {

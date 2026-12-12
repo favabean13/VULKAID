@@ -11,6 +11,7 @@
 //! the fault, such as the address (`VK_EXT_device_fault`, [`Device::fault_report`]).
 
 use std::fmt;
+use std::sync::{Arc, Mutex};
 
 use ash::vk;
 
@@ -19,34 +20,20 @@ use crate::list::List;
 use crate::memory::{Buffer, HeapKind};
 
 /// A list's marks: the last command begun at byte 0 of `buffer`, the last ended at byte 4 (each
-/// numbered from 1), and what each command was.
+/// numbered from 1), and what each command was. The device keeps every list's
+/// ([`Device::lost_lists`]).
 pub(crate) struct Crumbs {
-    buffer: Buffer,
-    ops: Vec<&'static str>,
+    shared: Arc<Shared>,
 }
 
-impl Crumbs {
-    pub fn new(device: &std::sync::Arc<Device>) -> crate::Result<Self> {
-        let buffer = Buffer::committed(device, HeapKind::Upload, 256)?;
-        let crumbs = Self {
-            buffer,
-            ops: Vec::new(),
-        };
-        crumbs.clear();
-        Ok(crumbs)
-    }
+pub(crate) struct Shared {
+    buffer: Buffer,
+    ops: Mutex<Vec<&'static str>>,
+}
 
-    /// Recording begins again (the list's last submission has finished).
-    pub fn reset(&mut self) {
-        self.ops.clear();
-        self.clear();
-    }
-
-    fn clear(&self) {
-        // SAFETY: no submission of the list runs, and nothing else maps the buffer.
-        if let Some(m) = unsafe { self.buffer.mapped() } {
-            m[..8].fill(0);
-        }
+impl Shared {
+    fn ops(&self) -> std::sync::MutexGuard<'_, Vec<&'static str>> {
+        self.ops.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn marks(&self) -> (u32, u32) {
@@ -56,6 +43,47 @@ impl Crumbs {
         };
         let word = |at: usize| unsafe { std::ptr::read_volatile(m.as_ptr().add(at).cast::<u32>()) };
         (word(0), word(4))
+    }
+
+    fn breadcrumbs(&self) -> Breadcrumbs {
+        let (begun, ended) = self.marks();
+        let ops = self.ops().clone();
+        let n = ops.len() as u32;
+        Breadcrumbs {
+            ops,
+            begun: begun.min(n),
+            ended: ended.min(n),
+        }
+    }
+}
+
+impl Crumbs {
+    pub fn new(device: &Arc<Device>) -> crate::Result<Self> {
+        let buffer = Buffer::committed(device, HeapKind::Upload, 256)?;
+        let crumbs = Self {
+            shared: Arc::new(Shared {
+                buffer,
+                ops: Mutex::new(Vec::new()),
+            }),
+        };
+        crumbs.clear();
+        let mut lists = device.crumb_lists.lock().unwrap_or_else(|e| e.into_inner());
+        lists.retain(|l| l.strong_count() != 0);
+        lists.push(Arc::downgrade(&crumbs.shared));
+        Ok(crumbs)
+    }
+
+    /// Recording begins again (the list's last submission has finished).
+    pub fn reset(&mut self) {
+        self.shared.ops().clear();
+        self.clear();
+    }
+
+    fn clear(&self) {
+        // SAFETY: no submission of the list runs, and nothing else maps the buffer.
+        if let Some(m) = unsafe { self.shared.buffer.mapped() } {
+            m[..8].fill(0);
+        }
     }
 }
 
@@ -111,9 +139,12 @@ impl List {
     /// Marks the start of command `what` (and the end of the one before).
     pub(crate) fn crumb(&mut self, what: &'static str) {
         let Some(c) = &mut self.crumbs else { return };
-        c.ops.push(what);
-        let n = c.ops.len() as u32;
-        let buffer = c.buffer.raw;
+        let n = {
+            let mut ops = c.shared.ops();
+            ops.push(what);
+            ops.len() as u32
+        };
+        let buffer = c.shared.buffer.raw;
         if let Some(marker) = &self.device.marker {
             let write = marker.fp().cmd_write_buffer_marker2_amd;
             unsafe {
@@ -135,7 +166,7 @@ impl List {
     /// The end of the last command, as the list closes.
     pub(crate) fn last_crumb(&mut self) {
         let Some(c) = &self.crumbs else { return };
-        let (buffer, n) = (c.buffer.raw, c.ops.len() as u32);
+        let (buffer, n) = (c.shared.buffer.raw, c.shared.ops().len() as u32);
         if let Some(marker) = &self.device.marker {
             let write = marker.fp().cmd_write_buffer_marker2_amd;
             unsafe {
@@ -174,18 +205,28 @@ impl List {
     /// How far the list's last submission ran (with breadcrumbs on): read after a loss of the
     /// device, for each list that was in flight.
     pub fn breadcrumbs(&self) -> Option<Breadcrumbs> {
-        let c = self.crumbs.as_ref()?;
-        let (begun, ended) = c.marks();
-        let n = c.ops.len() as u32;
-        Some(Breadcrumbs {
-            ops: c.ops.clone(),
-            begun: begun.min(n),
-            ended: ended.min(n),
-        })
+        Some(self.crumbs.as_ref()?.shared.breadcrumbs())
     }
 }
 
 impl Device {
+    /// With breadcrumbs on, after a loss of the device: the breadcrumbs of every list whose
+    /// commands had begun and not all ended (those the loss caught running).
+    pub fn lost_lists(&self) -> Vec<Breadcrumbs> {
+        let lists: Vec<_> = self
+            .crumb_lists
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .collect();
+        lists
+            .iter()
+            .map(|l| l.breadcrumbs())
+            .filter(|b| b.begun != 0 && !b.complete())
+            .collect()
+    }
+
     /// What the driver tells of the device's loss (`VK_EXT_device_fault`): its description, the
     /// addresses of the fault with what was done there, and vendor codes. `None` where the
     /// device has no such report or gives none.

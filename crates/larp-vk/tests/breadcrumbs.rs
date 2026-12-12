@@ -60,11 +60,14 @@ fn a_list_held_back_has_begun_nothing_and_one_that_ran_has_ended_everything() {
     );
     assert_eq!((held.begun, held.ended), (0, 0));
     assert_eq!(held.to_string(), "none of 3 commands begun");
+    // (a list held at its gate has begun nothing: no list the loss of the device would catch)
+    assert!(d.lost_lists().is_empty());
     gate.signal(1).unwrap();
     assert!(done.wait(1, Some(Duration::from_secs(10))).unwrap());
     let ran = list.breadcrumbs().unwrap();
     assert!(ran.complete(), "{ran}");
     assert_eq!(ran.to_string(), "all 3 commands ended");
+    assert!(d.lost_lists().is_empty());
     // nothing was lost: no fault to report
     assert_eq!(d.fault_report(), None);
     // a list begun again starts counting again
