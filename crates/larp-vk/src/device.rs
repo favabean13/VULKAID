@@ -782,6 +782,17 @@ impl Device {
                 spare,
                 device_extensions,
             }) => {
+                // Raw buffer views and root views begin on 16 bytes, as D3D12's raw views must
+                // (`larp-gpu` aligns them down and the programs add the rest): a device that
+                // asks more of storage buffers' offsets reads them from elsewhere.
+                let align = props.limits.min_storage_buffer_offset_alignment;
+                if align > 16 {
+                    tracing::warn!(
+                        align,
+                        "the device's storage buffers begin on {align} bytes, buffer views on 16: \
+                         programs may read buffers wrongly"
+                    );
+                }
                 caps.color_spaces = color_spaces && caps.swapchain;
                 caps.debug_labels = labels;
                 // (mappings go to the graphics queue, as `larp-gpu` sends them)

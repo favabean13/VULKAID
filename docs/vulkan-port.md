@@ -39,7 +39,10 @@ sparse binding and residency (reserved resources), `VK_EXT_shader_demote_to_help
 storage images without format.
 
 That is any current NVIDIA (RTX 20 and later) or AMD (RX 6000 and later) driver on Windows; Intel Arc
-lacks some of it (64-bit image atomics) and would need fallbacks.
+lacks some of it (64-bit image atomics) and would need fallbacks. Buffer views and root views begin
+on 16 bytes (D3D12's rule for raw views, which `larp-gpu` keeps): a driver whose
+`minStorageBufferOffsetAlignment` is more than 16 (Intel's Windows driver, 64) is warned of when the
+device opens, as such views would read from the wrong place (NVIDIA's is 16, AMD's 4).
 
 ## The host side, D3D12 → Vulkan
 
