@@ -332,5 +332,17 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     *Checked:* `bandaid.exe`, `bandaid-launcher.exe` and `larp-gpu`'s tests build and link for
     `x86_64-pc-windows-gnu` with MinGW, the C++ included, and neither program imports `d3d12.dll`
     or `dxgi.dll` (Vulkan's loader is opened at run time). Not run: Wine cannot run them here.
+  - Barriers on compute and copy lists name only the stages and accesses their queue's family
+    has (`larp_vk::list::queue_masks`): the title names graphics stages there, which Vulkan
+    forbids and NVIDIA's driver crashed on. Buffers and images are shared by every queue family
+    (`CONCURRENT`), as D3D12 shares resources between queues with no ownership transfers.
+  - The view heap's limit on NVIDIA: one descriptor set takes about 1,048,576 views (on D3D12,
+    NVIDIA's driver capped shader-visible heaps at 1,000,000 as well, `PORTABLE_VIEWS`), so the
+    title's 1,245,184 slots are cut to 606,782 and the rest read null, as they were there.
+    `VK_EXT_descriptor_buffer` does not lift it: its layouts cannot be update-after-bind, so the
+    per-stage limits (`maxPerStageDescriptorSampledImages`, 1,048,576 on NVIDIA) still bound the
+    heap, and vkd3d-proton keeps its heaps at 1,000,000 with it. Only `VK_EXT_descriptor_heap`
+    (heaps sized by `maxResourceHeapSize`, shaders' sets and bindings mapped onto heap offsets)
+    does; the log's `Vulkan driver` line says whether the driver has it.
   - Next: the game on Windows 11 (an NVIDIA, AMD or Intel card with a Vulkan 1.3 driver), with
     `larp translate --pipelines` over the game's shaders first.

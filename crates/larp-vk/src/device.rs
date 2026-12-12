@@ -1069,6 +1069,27 @@ impl Device {
             let made = Self::create(instance, pd, &opt, f, &extra, options.spare_queues)?;
             let memory = unsafe { instance.get_physical_device_memory_properties(pd) };
             tracing::info!("Vulkan device: {name} ({caps:?})");
+            {
+                // (what the heaps could use: a view heap past the device's 1,000,000 or so
+                // views in one set needs VK_EXT_descriptor_heap)
+                let mut driver = vk::PhysicalDeviceDriverProperties::default();
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+                unsafe { instance.get_physical_device_properties2(pd, &mut p2) };
+                let info = driver.driver_info_as_c_str().unwrap_or_default();
+                tracing::info!(
+                    driver = ?info,
+                    api = %format!(
+                        "{}.{}.{}",
+                        vk::api_version_major(props.api_version),
+                        vk::api_version_minor(props.api_version),
+                        vk::api_version_patch(props.api_version)
+                    ),
+                    descriptor_heap = has(c"VK_EXT_descriptor_heap"),
+                    untyped_pointers = has(c"VK_KHR_shader_untyped_pointers"),
+                    descriptor_buffer = has(c"VK_EXT_descriptor_buffer"),
+                    "Vulkan driver"
+                );
+            }
             return Ok(Opened {
                 physical: pd,
                 raw: made.raw,
