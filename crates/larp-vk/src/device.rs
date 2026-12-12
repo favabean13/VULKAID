@@ -221,6 +221,8 @@ pub struct Device {
     pub(crate) clock: Option<crate::query::Clock>,
     /// `minAccelerationStructureScratchOffsetAlignment` (1 without ray queries).
     pub(crate) scratch_align: u64,
+    /// `maxPushDescriptors`: the bindings set 1 may have.
+    pub(crate) max_push_descriptors: u32,
     pub caps: Caps,
     pub props: vk::PhysicalDeviceProperties,
     pub(crate) memory: vk::PhysicalDeviceMemoryProperties,
@@ -822,6 +824,12 @@ impl Device {
                 .into_iter()
                 .find(|n| device_extensions.iter().any(|e| e.as_c_str() == *n))
                 .and_then(|n| crate::query::Clock::load(&entry, &instance, physical, &raw, n));
+                let max_push_descriptors = {
+                    let mut p = vk::PhysicalDevicePushDescriptorPropertiesKHR::default();
+                    let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p);
+                    unsafe { instance.get_physical_device_properties2(physical, &mut p2) };
+                    p.max_push_descriptors
+                };
                 let scratch_align = if caps.ray_query {
                     let mut a = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
                     let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut a);
@@ -852,6 +860,7 @@ impl Device {
                     fault,
                     clock,
                     scratch_align,
+                    max_push_descriptors,
                     caps,
                     props,
                     memory,

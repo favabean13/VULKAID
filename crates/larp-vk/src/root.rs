@@ -169,6 +169,13 @@ impl RootLayout {
             unsafe { device.raw.create_descriptor_set_layout(&info, None) }
                 .map_err(vk_err("vkCreateDescriptorSetLayout"))
         };
+        if set1.len() > device.max_push_descriptors as usize {
+            return Err(crate::Error::Other(format!(
+                "a root signature's programs push {} descriptors, the device {} at most",
+                set1.len(),
+                device.max_push_descriptors
+            )));
+        }
         let set0_layout = make(&set0, vk::DescriptorSetLayoutCreateFlags::empty())?;
         let set1_layout = match make(
             &set1,
