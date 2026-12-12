@@ -43,7 +43,8 @@ impl Buffer {
                 "reserved buffers, on a device without sparse buffers".into(),
             ));
         }
-        let info = vk::BufferCreateInfo::default()
+        let info = device
+            .shared_buffer(vk::BufferCreateInfo::default())
             .size(size.next_multiple_of(TILE))
             .usage(buffer_usage(device))
             .flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY);

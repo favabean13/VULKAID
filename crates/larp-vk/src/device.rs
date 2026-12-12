@@ -195,6 +195,8 @@ pub struct Queue {
     pub family: u32,
     /// Its index in the family.
     pub index: u32,
+    /// What its family does (graphics, compute, transfer).
+    pub flags: vk::QueueFlags,
     pub(crate) lock: Arc<Mutex<()>>,
 }
 
@@ -233,6 +235,10 @@ pub struct Device {
     queues: [Queue; 3],
     /// [`DeviceOptions::spare_queues`] made: graphics, then compute.
     spare: (Vec<Queue>, Vec<Queue>),
+    /// The families of the queues, where there are more than one: resources are shared by
+    /// them all ([`Device::shared_buffer`]), as D3D12's are by its queues, with no transfers
+    /// of ownership.
+    families: Vec<u32>,
     instance_extensions: Vec<CString>,
     device_extensions: Vec<CString>,
     /// The pipelines' cache (D3D12's cached pipeline blobs, kept for the whole device).
@@ -861,6 +867,17 @@ impl Device {
                     .or_else(|_| cache(&[]))
                     .unwrap_or_default();
                 let labels = labels.then(|| ash::ext::debug_utils::Device::new(&instance, &raw));
+                let mut families: Vec<u32> = queues
+                    .iter()
+                    .chain(spare.0.iter())
+                    .chain(spare.1.iter())
+                    .map(|q| q.family)
+                    .collect();
+                families.sort_unstable();
+                families.dedup();
+                if families.len() < 2 {
+                    families.clear();
+                }
                 Ok(Arc::new(Self {
                     entry,
                     instance,
@@ -879,6 +896,7 @@ impl Device {
                     memory,
                     queues,
                     spare,
+                    families,
                     instance_extensions,
                     device_extensions,
                     pipeline_cache,
@@ -1198,6 +1216,7 @@ impl Device {
                 raw: unsafe { raw.get_device_queue(family, index) },
                 family,
                 index,
+                flags: families[family as usize].queue_flags,
                 lock: Arc::new(Mutex::new(())),
             };
             made.push(((family, index), q.clone()));
@@ -1222,6 +1241,32 @@ impl Device {
 
     pub fn queue(&self, kind: QueueKind) -> &Queue {
         &self.queues[kind as usize]
+    }
+
+    /// `info` shared by the queues' families (concurrently, where there are several).
+    pub(crate) fn shared_buffer<'a>(
+        &'a self,
+        info: vk::BufferCreateInfo<'a>,
+    ) -> vk::BufferCreateInfo<'a> {
+        if self.families.is_empty() {
+            info
+        } else {
+            info.sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(&self.families)
+        }
+    }
+
+    /// [`Device::shared_buffer`] for an image.
+    pub(crate) fn shared_image<'a>(
+        &'a self,
+        info: vk::ImageCreateInfo<'a>,
+    ) -> vk::ImageCreateInfo<'a> {
+        if self.families.is_empty() {
+            info
+        } else {
+            info.sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(&self.families)
+        }
     }
 
     /// The spare queues of a kind made ([`DeviceOptions::spare_queues`]; graphics or compute):

@@ -70,9 +70,12 @@ impl Heap {
         .map_err(vk_err("vkGetMemoryHostPointerPropertiesEXT"))?;
         // The memory types a buffer made for it can use too.
         let mut external = vk::ExternalMemoryBufferCreateInfo::default().handle_types(HOST);
-        let probe = vk::BufferCreateInfo::default()
-            .size(size)
-            .usage(buffer_usage(device))
+        let probe = device
+            .shared_buffer(
+                vk::BufferCreateInfo::default()
+                    .size(size)
+                    .usage(buffer_usage(device)),
+            )
             .push_next(&mut external);
         let info = vk::DeviceBufferMemoryRequirements::default().create_info(&probe);
         let mut req = vk::MemoryRequirements2::default();

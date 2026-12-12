@@ -1075,7 +1075,11 @@ impl ID3D12GraphicsCommandList {
                 src.1 |= access(ab);
                 dst.1 |= access(aa);
             };
-            let mut discards: Vec<&dyn larp_vk::Texture> = Vec::new();
+            let mut discards: Vec<(
+                &dyn larp_vk::Texture,
+                Option<(u32, u32)>,
+                Option<(u32, u32)>,
+            )> = Vec::new();
             for g in groups {
                 let n = g.NumBarriers as usize;
                 // SAFETY: the union's member the type names, of `n` barriers.
@@ -1100,10 +1104,22 @@ impl ID3D12GraphicsCommandList {
                                     b.AccessAfter.0 as u32,
                                 );
                                 if b.LayoutBefore.0 == -1
-                                    && let Some(t) =
-                                        b.pResource.as_ref().and_then(|r| r.0.texture())
+                                    && let Some(r) = b.pResource.as_ref()
+                                    && let Some(t) = r.0.texture()
                                 {
-                                    discards.push(t);
+                                    let sub = &b.Subresources;
+                                    let (mips, layers) = if sub.NumMipLevels != 0 {
+                                        let layers = (sub.NumArraySlices != 0)
+                                            .then_some((sub.FirstArraySlice, sub.NumArraySlices));
+                                        (Some((sub.IndexOrFirstMipLevel, sub.NumMipLevels)), layers)
+                                    } else if sub.IndexOrFirstMipLevel == u32::MAX {
+                                        (None, None)
+                                    } else {
+                                        let (mip, layer, _) =
+                                            subresource(&r.0, sub.IndexOrFirstMipLevel);
+                                        (Some((mip, 1)), Some((layer, 1)))
+                                    };
+                                    discards.push((t, mips, layers));
                                 }
                             }
                         }

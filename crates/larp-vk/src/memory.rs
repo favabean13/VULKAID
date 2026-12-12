@@ -144,9 +144,11 @@ impl Heap {
     /// `CreateHeap`: `size` bytes of `kind`.
     pub fn new(device: &Arc<Device>, kind: HeapKind, size: u64) -> Result<Arc<Self>> {
         // The memory types a buffer and a sampled, stored, rendered 2D image can both use.
-        let probe = vk::BufferCreateInfo::default()
-            .size(65536)
-            .usage(buffer_usage(device));
+        let probe = device.shared_buffer(
+            vk::BufferCreateInfo::default()
+                .size(65536)
+                .usage(buffer_usage(device)),
+        );
         let info = vk::DeviceBufferMemoryRequirements::default().create_info(&probe);
         let mut req = vk::MemoryRequirements2::default();
         unsafe {
@@ -155,23 +157,25 @@ impl Heap {
                 .get_device_buffer_memory_requirements(&info, &mut req)
         };
         let buffer_bits = req.memory_requirements.memory_type_bits;
-        let image = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(vk::Format::R8G8B8A8_UNORM)
-            .extent(vk::Extent3D {
-                width: 256,
-                height: 256,
-                depth: 1,
-            })
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(
-                vk::ImageUsageFlags::SAMPLED
-                    | vk::ImageUsageFlags::STORAGE
-                    | vk::ImageUsageFlags::COLOR_ATTACHMENT,
-            );
+        let image = device.shared_image(
+            vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(vk::Format::R8G8B8A8_UNORM)
+                .extent(vk::Extent3D {
+                    width: 256,
+                    height: 256,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(
+                    vk::ImageUsageFlags::SAMPLED
+                        | vk::ImageUsageFlags::STORAGE
+                        | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                ),
+        );
         let info = vk::DeviceImageMemoryRequirements::default().create_info(&image);
         let mut req = vk::MemoryRequirements2::default();
         unsafe {
@@ -274,9 +278,11 @@ impl Buffer {
         let device = &heap.device;
         let mut external = vk::ExternalMemoryBufferCreateInfo::default()
             .handle_types(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT);
-        let mut info = vk::BufferCreateInfo::default()
-            .size(size)
-            .usage(buffer_usage(device));
+        let mut info = device.shared_buffer(
+            vk::BufferCreateInfo::default()
+                .size(size)
+                .usage(buffer_usage(device)),
+        );
         if heap.imported {
             info = info.push_next(&mut external);
         }
@@ -309,9 +315,11 @@ impl Buffer {
     /// `CreateCommittedResource` of a buffer: one with a heap of its own.
     pub fn committed(device: &Arc<Device>, kind: HeapKind, size: u64) -> Result<Self> {
         // (the size a buffer of `size` takes, which may be more)
-        let probe = vk::BufferCreateInfo::default()
-            .size(size)
-            .usage(buffer_usage(device));
+        let probe = device.shared_buffer(
+            vk::BufferCreateInfo::default()
+                .size(size)
+                .usage(buffer_usage(device)),
+        );
         let info = vk::DeviceBufferMemoryRequirements::default().create_info(&probe);
         let mut req = vk::MemoryRequirements2::default();
         unsafe {
@@ -460,8 +468,12 @@ impl Image {
                 "an image cannot be placed in the process's own memory".into(),
             ));
         }
-        let raw = unsafe { device.raw.create_image(&desc.info(), None) }
-            .map_err(vk_err("vkCreateImage"))?;
+        let raw = unsafe {
+            device
+                .raw
+                .create_image(&device.shared_image(desc.info()), None)
+        }
+        .map_err(vk_err("vkCreateImage"))?;
         let req = unsafe { device.raw.get_image_memory_requirements(raw) };
         let bound = heap.check(&req, offset, "an image").and_then(|()| {
             unsafe { device.raw.bind_image_memory(raw, heap.raw, offset) }
@@ -481,7 +493,7 @@ impl Image {
 
     /// `GetResourceAllocationInfo`: the bytes and alignment a texture takes in a heap.
     pub fn allocation(device: &Device, desc: &ImageDesc) -> (u64, u64) {
-        let info = desc.info();
+        let info = device.shared_image(desc.info());
         let info = vk::DeviceImageMemoryRequirements::default().create_info(&info);
         let mut req = vk::MemoryRequirements2::default();
         unsafe {

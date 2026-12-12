@@ -149,7 +149,8 @@ impl State {
     }
 }
 
-/// `image`'s mips and layers `(first, count)`, all of each where `None`.
+/// `image`'s mips and layers `(first, count)`, all of each where `None` (a 3D image's one
+/// layer whatever `layers` says).
 fn range(
     image: &dyn Texture,
     mips: Option<(u32, u32)>,
@@ -162,7 +163,10 @@ fn range(
         d.depth_or_layers.max(1)
     };
     let (base_mip_level, level_count) = mips.unwrap_or((0, d.mips.max(1)));
-    let (base_array_layer, layer_count) = layers.unwrap_or((0, all_layers));
+    let (base_array_layer, layer_count) = match layers {
+        Some(l) if d.dim != vk::ImageType::TYPE_3D => l,
+        _ => (0, all_layers),
+    };
     vk::ImageSubresourceRange {
         aspect_mask: image.aspects(),
         base_mip_level,
@@ -351,6 +355,74 @@ pub struct List {
     pub(crate) crumbs: Option<crate::breadcrumbs::Crumbs>,
     /// What transfers wrote since transfer writes were last ordered: [`List::transfer_write`].
     written: Vec<Written>,
+    /// The stages and accesses its queue's family has ([`queue_masks`]).
+    masks: (vk::PipelineStageFlags2, vk::AccessFlags2),
+}
+
+/// The stages and accesses barriers on a queue of a family with `flags` may name: all of them
+/// with graphics, the compute and transfer ones on a compute family, the transfer ones on a
+/// transfer-only one. (D3D12 names graphics stages on compute and copy lists, which Vulkan
+/// forbids, and some drivers crash on.)
+pub(crate) fn queue_masks(flags: vk::QueueFlags) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
+    use vk::AccessFlags2 as A;
+    use vk::PipelineStageFlags2 as S;
+    let transfer = (
+        S::TOP_OF_PIPE | S::BOTTOM_OF_PIPE | S::ALL_TRANSFER | S::COPY | S::HOST | S::ALL_COMMANDS,
+        A::TRANSFER_READ
+            | A::TRANSFER_WRITE
+            | A::MEMORY_READ
+            | A::MEMORY_WRITE
+            | A::HOST_READ
+            | A::HOST_WRITE,
+    );
+    if flags.contains(vk::QueueFlags::GRAPHICS) {
+        (S::from_raw(!0), A::from_raw(!0))
+    } else if flags.contains(vk::QueueFlags::COMPUTE) {
+        let graphics_accesses = A::COLOR_ATTACHMENT_READ
+            | A::COLOR_ATTACHMENT_WRITE
+            | A::DEPTH_STENCIL_ATTACHMENT_READ
+            | A::DEPTH_STENCIL_ATTACHMENT_WRITE
+            | A::INPUT_ATTACHMENT_READ
+            | A::VERTEX_ATTRIBUTE_READ
+            | A::INDEX_READ
+            | A::TRANSFORM_FEEDBACK_WRITE_EXT
+            | A::TRANSFORM_FEEDBACK_COUNTER_READ_EXT
+            | A::TRANSFORM_FEEDBACK_COUNTER_WRITE_EXT
+            | A::FRAGMENT_SHADING_RATE_ATTACHMENT_READ_KHR
+            | A::FRAGMENT_DENSITY_MAP_READ_EXT
+            | A::COLOR_ATTACHMENT_READ_NONCOHERENT_EXT;
+        (
+            transfer.0
+                | S::DRAW_INDIRECT
+                | S::COMPUTE_SHADER
+                | S::CLEAR
+                | S::ACCELERATION_STRUCTURE_BUILD_KHR
+                | S::ACCELERATION_STRUCTURE_COPY_KHR
+                | S::RAY_TRACING_SHADER_KHR
+                | S::CONDITIONAL_RENDERING_EXT
+                | S::COMMAND_PREPROCESS_NV,
+            A::from_raw(!0) & !graphics_accesses,
+        )
+    } else {
+        transfer
+    }
+}
+
+/// `stages` and `accesses` less what `masks` ([`queue_masks`]) leaves out; all commands where
+/// none of the stages are left (none of that work runs on the queue, so the barrier orders
+/// whatever does).
+pub(crate) fn on_queue(
+    masks: (vk::PipelineStageFlags2, vk::AccessFlags2),
+    stages: vk::PipelineStageFlags2,
+    accesses: vk::AccessFlags2,
+) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
+    let s = stages & masks.0;
+    let a = accesses & masks.1;
+    if s.is_empty() && !stages.is_empty() {
+        (vk::PipelineStageFlags2::ALL_COMMANDS, a)
+    } else {
+        (s, a)
+    }
 }
 
 /// A transfer's destination: a buffer's bytes, or an image's subresource.
@@ -395,6 +467,7 @@ impl List {
                 return Err(vk_err("vkAllocateCommandBuffers")(e));
             }
         };
+        let masks = queue_masks(device.queue(queue).flags);
         let crumbs = if device.caps.breadcrumbs {
             match crate::breadcrumbs::Crumbs::new(device) {
                 Ok(c) => Some(c),
@@ -424,6 +497,7 @@ impl List {
             written: Vec::new(),
             events: 0,
             crumbs,
+            masks,
         })
     }
 
@@ -493,14 +567,15 @@ impl List {
         self.memory_barrier_discarding(before, after, &[]);
     }
 
-    /// [`List::memory_barrier`] that also discards the contents of `discarded` (D3D12's texture
+    /// [`List::memory_barrier`] that also discards the contents of `discarded`, textures with
+    /// the mips and layers `(first, count)` discarded (all where `None`) (D3D12's texture
     /// barriers from `LAYOUT_UNDEFINED`): their layouts change in the same dependency, after
     /// the work `before` names and before that of `after`.
     pub fn memory_barrier_discarding(
         &mut self,
         before: (vk::PipelineStageFlags2, vk::AccessFlags2),
         after: (vk::PipelineStageFlags2, vk::AccessFlags2),
-        discarded: &[&dyn Texture],
+        discarded: &[(&dyn Texture, Option<(u32, u32)>, Option<(u32, u32)>)],
     ) {
         self.end_pass();
         self.ordered_by(before, after);
@@ -513,7 +588,7 @@ impl List {
             .dst_access_mask(da);
         let images: Vec<_> = discarded
             .iter()
-            .map(|image| {
+            .map(|&(image, mips, layers)| {
                 vk::ImageMemoryBarrier2::default()
                     .src_stage_mask(ss)
                     .dst_stage_mask(ds)
@@ -523,7 +598,7 @@ impl List {
                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .image(image.image())
-                    .subresource_range(range(*image, None, None))
+                    .subresource_range(range(image, mips, layers))
             })
             .collect();
         let info = vk::DependencyInfo::default()
@@ -664,7 +739,8 @@ impl List {
     }
 
     /// `stages` and `accesses` less the mesh and structure ones where the device has none (they
-    /// may be named only where it has them).
+    /// may be named only where it has them), and less those the list's queue has none of
+    /// ([`on_queue`]).
     pub(crate) fn supported(
         &self,
         stages: vk::PipelineStageFlags2,
@@ -679,7 +755,7 @@ impl List {
             a &= !(vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
                 | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR);
         }
-        (s, a)
+        on_queue(self.masks, s, a)
     }
 
     /// `SetPipelineState` with `SetDescriptorHeaps`: binds the pipeline and the heaps it reads.
@@ -1562,5 +1638,37 @@ impl Drop for List {
                 self.device.raw.destroy_query_pool(p, None);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vk::AccessFlags2 as A;
+    use vk::PipelineStageFlags2 as S;
+
+    #[test]
+    fn barriers_name_only_what_the_lists_queue_runs() {
+        let graphics = queue_masks(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE);
+        let compute = queue_masks(vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER);
+        let copy = queue_masks(vk::QueueFlags::TRANSFER);
+        let shaders = S::VERTEX_SHADER | S::FRAGMENT_SHADER | S::COMPUTE_SHADER;
+        let read = A::SHADER_SAMPLED_READ;
+        assert_eq!(on_queue(graphics, shaders, read), (shaders, read));
+        assert_eq!(on_queue(compute, shaders, read), (S::COMPUTE_SHADER, read));
+        // (work none of which runs on the queue orders everything that does)
+        assert_eq!(
+            on_queue(
+                compute,
+                S::COLOR_ATTACHMENT_OUTPUT,
+                A::COLOR_ATTACHMENT_WRITE
+            ),
+            (S::ALL_COMMANDS, A::NONE)
+        );
+        assert_eq!(
+            on_queue(copy, shaders | S::COPY, read | A::TRANSFER_READ),
+            (S::COPY, A::TRANSFER_READ)
+        );
+        assert_eq!(on_queue(copy, S::NONE, A::NONE), (S::NONE, A::NONE));
     }
 }
