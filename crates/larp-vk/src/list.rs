@@ -1501,7 +1501,9 @@ fn clip(r: vk::Rect2D, extent: vk::Extent2D) -> vk::Rect2D {
     }
 }
 
-/// A buffer-image copy of a footprint, its row pitch in texels.
+/// A buffer-image copy of a footprint, its row pitch in texels; its extent within the
+/// subresource (D3D12's footprints of small mips of block-compressed textures are whole blocks,
+/// which Vulkan copies only as far as the mip reaches).
 fn copy_region(
     image: &dyn Texture,
     f: Footprint,
@@ -1528,12 +1530,31 @@ fn copy_region(
             layer_count: 1,
         },
         image_offset: at,
-        image_extent: vk::Extent3D {
-            width: f.width,
-            height: f.height,
-            depth: f.depth.max(1),
-        },
+        image_extent: within(image, mip, at, f.width, f.height, f.depth.max(1)),
     })
+}
+
+/// `width` x `height` x `depth` from `at` in mip `mip` of `image`, as far as the mip reaches.
+pub(crate) fn within(
+    image: &dyn Texture,
+    mip: u32,
+    at: vk::Offset3D,
+    width: u32,
+    height: u32,
+    depth: u32,
+) -> vk::Extent3D {
+    let desc = image.desc();
+    let size = |n: u32, from: i32| (n >> mip).max(1).saturating_sub(from.max(0) as u32);
+    let volume = desc.dim == vk::ImageType::TYPE_3D;
+    vk::Extent3D {
+        width: width.min(size(desc.width, at.x)),
+        height: height.min(size(desc.height, at.y)),
+        depth: if volume {
+            depth.min(size(desc.depth_or_layers, at.z))
+        } else {
+            depth
+        },
+    }
 }
 
 impl Drop for List {

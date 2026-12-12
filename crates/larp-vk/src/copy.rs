@@ -11,7 +11,7 @@
 use ash::vk;
 
 use crate::error::{Error, Result};
-use crate::list::{Footprint, List, Written};
+use crate::list::{Footprint, List, Written, within};
 use crate::memory::{Buffer, HeapKind, Texture};
 
 /// One subresource of a texture as a copy names it: mip level, array layer (0 for a 3D
@@ -113,16 +113,20 @@ impl List {
         if r.right <= r.left || r.bottom <= r.top || r.back <= r.front {
             return Ok(());
         }
-        let extent = vk::Extent3D {
-            width: r.right - r.left,
-            height: r.bottom - r.top,
-            depth: r.back - r.front,
-        };
         let from_offset = vk::Offset3D {
             x: r.left as i32,
             y: r.top as i32,
             z: r.front as i32,
         };
+        // (a box of whole blocks of a small mip of a block-compressed texture: what the mip has)
+        let extent = within(
+            from,
+            from_sub.0,
+            from_offset,
+            r.right - r.left,
+            r.bottom - r.top,
+            r.back - r.front,
+        );
         if is_color(to_sub.2) != is_color(from_sub.2) {
             return self.copy_through_buffer(to, to_sub, at, from, from_sub, from_offset, extent);
         }

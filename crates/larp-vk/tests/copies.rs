@@ -357,3 +357,71 @@ fn compressed_blocks_copy_to_texels_of_their_size() {
     assert!(unsafe { back.mapped() }.unwrap() == &blocks[..]);
     common::no_validation_errors(&d);
 }
+
+/// The small mips of a block-compressed texture (2 x 2, 1 x 1) copy as the whole block D3D12's
+/// footprints give them, to and from buffers and as boxes between textures.
+#[test]
+fn small_mips_copy_as_whole_blocks() {
+    let Some(d) = common::device() else { return };
+    let bc1 = format::resource(71).unwrap();
+    if d.format_features(bc1).optimal_tiling_features.is_empty() {
+        eprintln!("skipped: no BC1 textures");
+        return;
+    }
+    // 8 x 8, 4 x 4, 2 x 2 and 1 x 1: 4, 1, 1 and 1 blocks of 8 bytes, each mip 512 bytes apart.
+    let (texture, copy) = (texture(&d, bc1, 8, 1, 4), texture(&d, bc1, 8, 1, 4));
+    let blocks: Vec<u8> = (0..56u8).map(|i| i.wrapping_mul(37) ^ 0x5A).collect();
+    let mut source = vec![0; 2048];
+    let mips = [(0, 8), (32, 4), (40, 4), (48, 4)];
+    for (mip, &(from, _)) in mips.iter().enumerate() {
+        let bytes = if mip == 0 { 32 } else { 8 };
+        source[mip * 512..][..bytes].copy_from_slice(&blocks[from..][..bytes]);
+    }
+    let up = upload(&d, &source);
+    let back = Buffer::committed(&d, HeapKind::Readback, 2048).unwrap();
+    let origin = vk::Offset3D::default();
+    let mut list = List::new(&d, QueueKind::Graphics).unwrap();
+    list.begin().unwrap();
+    transition(&mut list, &texture, State::Undefined, State::CopyDest);
+    let fp = |mip: usize| Footprint {
+        offset: mip as u64 * 512,
+        row_pitch: 256,
+        width: mips[mip].1,
+        height: mips[mip].1,
+        depth: 1,
+        slice_height: 0,
+    };
+    for mip in 0..4 {
+        list.copy_buffer_to_image(&texture, (mip as u32, 0, COLOR), origin, &up, fp(mip))
+            .unwrap();
+    }
+    transition(&mut list, &texture, State::CopyDest, State::CopySource);
+    transition(&mut list, &copy, State::Undefined, State::CopyDest);
+    for mip in 0..4 {
+        let size = mips[mip].1;
+        let whole = Box3 {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: size,
+            bottom: size,
+            back: 1,
+        };
+        let sub = (mip as u32, 0, COLOR);
+        list.copy_image(&copy, sub, origin, &texture, sub, Some(whole))
+            .unwrap();
+    }
+    transition(&mut list, &copy, State::CopyDest, State::CopySource);
+    for mip in 0..4 {
+        list.copy_image_to_buffer(&back, fp(mip), &copy, (mip as u32, 0, COLOR), origin)
+            .unwrap();
+    }
+    run(&d, &mut list);
+    // SAFETY: the list has run.
+    let got = unsafe { back.mapped() }.unwrap();
+    for (mip, &(from, _)) in mips.iter().enumerate() {
+        let n = if mip == 0 { 16 } else { 8 };
+        assert_eq!(got[mip * 512..][..n], blocks[from..][..n], "mip {mip}");
+    }
+    common::no_validation_errors(&d);
+}
