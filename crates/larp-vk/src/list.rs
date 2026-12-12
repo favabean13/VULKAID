@@ -408,6 +408,82 @@ pub(crate) fn queue_masks(flags: vk::QueueFlags) -> (vk::PipelineStageFlags2, vk
     }
 }
 
+/// The stages and accesses a device may name in barriers: Vulkan 1.3's, with the mesh stages
+/// where it has mesh shaders and the structure ones where it has ray queries. (A stage of an
+/// extension the device has not enabled is invalid, and NVIDIA's driver crashed in
+/// `vkCmdPipelineBarrier2` on one: [`structure_copies`].)
+pub(crate) fn device_masks(
+    mesh: bool,
+    ray_query: bool,
+) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
+    use vk::AccessFlags2 as A;
+    use vk::PipelineStageFlags2 as S;
+    let mut s = S::TOP_OF_PIPE
+        | S::DRAW_INDIRECT
+        | S::VERTEX_INPUT
+        | S::VERTEX_SHADER
+        | S::TESSELLATION_CONTROL_SHADER
+        | S::TESSELLATION_EVALUATION_SHADER
+        | S::GEOMETRY_SHADER
+        | S::FRAGMENT_SHADER
+        | S::EARLY_FRAGMENT_TESTS
+        | S::LATE_FRAGMENT_TESTS
+        | S::COLOR_ATTACHMENT_OUTPUT
+        | S::COMPUTE_SHADER
+        | S::ALL_TRANSFER
+        | S::BOTTOM_OF_PIPE
+        | S::HOST
+        | S::ALL_GRAPHICS
+        | S::ALL_COMMANDS
+        | S::COPY
+        | S::RESOLVE
+        | S::BLIT
+        | S::CLEAR
+        | S::INDEX_INPUT
+        | S::VERTEX_ATTRIBUTE_INPUT
+        | S::PRE_RASTERIZATION_SHADERS;
+    let mut a = A::INDIRECT_COMMAND_READ
+        | A::INDEX_READ
+        | A::VERTEX_ATTRIBUTE_READ
+        | A::UNIFORM_READ
+        | A::INPUT_ATTACHMENT_READ
+        | A::SHADER_READ
+        | A::SHADER_WRITE
+        | A::COLOR_ATTACHMENT_READ
+        | A::COLOR_ATTACHMENT_WRITE
+        | A::DEPTH_STENCIL_ATTACHMENT_READ
+        | A::DEPTH_STENCIL_ATTACHMENT_WRITE
+        | A::TRANSFER_READ
+        | A::TRANSFER_WRITE
+        | A::HOST_READ
+        | A::HOST_WRITE
+        | A::MEMORY_READ
+        | A::MEMORY_WRITE
+        | A::SHADER_SAMPLED_READ
+        | A::SHADER_STORAGE_READ
+        | A::SHADER_STORAGE_WRITE;
+    if mesh {
+        s |= S::TASK_SHADER_EXT | S::MESH_SHADER_EXT;
+    }
+    if ray_query {
+        s |= S::ACCELERATION_STRUCTURE_BUILD_KHR;
+        a |= A::ACCELERATION_STRUCTURE_READ_KHR | A::ACCELERATION_STRUCTURE_WRITE_KHR;
+    }
+    (s, a)
+}
+
+/// `stages` with structure copies' stage (`VK_KHR_ray_tracing_maintenance1`'s, which the device
+/// does not enable) as the structure builds' one, the stage copies and size queries run in
+/// without that extension (D3D12's syncs for structure copies and their post-build sizes).
+pub(crate) fn structure_copies(stages: vk::PipelineStageFlags2) -> vk::PipelineStageFlags2 {
+    use vk::PipelineStageFlags2 as S;
+    if stages.contains(S::ACCELERATION_STRUCTURE_COPY_KHR) {
+        (stages & !S::ACCELERATION_STRUCTURE_COPY_KHR) | S::ACCELERATION_STRUCTURE_BUILD_KHR
+    } else {
+        stages
+    }
+}
+
 /// `stages` and `accesses` less what `masks` ([`queue_masks`]) leaves out; all commands where
 /// none of the stages are left (none of that work runs on the queue, so the barrier orders
 /// whatever does).
@@ -467,7 +543,11 @@ impl List {
                 return Err(vk_err("vkAllocateCommandBuffers")(e));
             }
         };
-        let masks = queue_masks(device.queue(queue).flags);
+        let masks = {
+            let (qs, qa) = queue_masks(device.queue(queue).flags);
+            let (ds, da) = device_masks(device.caps.mesh_shader, device.caps.ray_query);
+            (qs & ds, qa & da)
+        };
         let crumbs = if device.caps.breadcrumbs {
             match crate::breadcrumbs::Crumbs::new(device) {
                 Ok(c) => Some(c),
@@ -738,24 +818,14 @@ impl List {
         }
     }
 
-    /// `stages` and `accesses` less the mesh and structure ones where the device has none (they
-    /// may be named only where it has them), and less those the list's queue has none of
-    /// ([`on_queue`]).
+    /// `stages` and `accesses` as the device and the list's queue have them ([`device_masks`],
+    /// [`on_queue`]).
     pub(crate) fn supported(
         &self,
         stages: vk::PipelineStageFlags2,
         accesses: vk::AccessFlags2,
     ) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
-        let (mut s, mut a) = (stages, accesses);
-        if !self.device.caps.mesh_shader {
-            s &= !vk::PipelineStageFlags2::MESH_SHADER_EXT;
-        }
-        if !self.device.caps.ray_query {
-            s &= !vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR;
-            a &= !(vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
-                | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR);
-        }
-        on_queue(self.masks, s, a)
+        on_queue(self.masks, structure_copies(stages), accesses)
     }
 
     /// `SetPipelineState` with `SetDescriptorHeaps`: binds the pipeline and the heaps it reads.
@@ -1670,5 +1740,32 @@ mod tests {
             (S::COPY, A::TRANSFER_READ)
         );
         assert_eq!(on_queue(copy, S::NONE, A::NONE), (S::NONE, A::NONE));
+    }
+
+    #[test]
+    fn barriers_name_only_stages_the_device_has() {
+        let plain = device_masks(false, false);
+        let rays = device_masks(true, true);
+        // (D3D12's structure-copy sync, on a device without ray_tracing_maintenance1)
+        let copy = structure_copies(S::ACCELERATION_STRUCTURE_COPY_KHR | S::COMPUTE_SHADER);
+        assert_eq!(
+            on_queue(rays, copy, A::ACCELERATION_STRUCTURE_READ_KHR),
+            (
+                S::ACCELERATION_STRUCTURE_BUILD_KHR | S::COMPUTE_SHADER,
+                A::ACCELERATION_STRUCTURE_READ_KHR
+            )
+        );
+        assert_eq!(
+            on_queue(plain, copy, A::ACCELERATION_STRUCTURE_READ_KHR),
+            (S::COMPUTE_SHADER, A::NONE)
+        );
+        assert_eq!(
+            on_queue(plain, S::MESH_SHADER_EXT, A::SHADER_SAMPLED_READ),
+            (S::ALL_COMMANDS, A::SHADER_SAMPLED_READ)
+        );
+        assert_eq!(
+            on_queue(rays, S::MESH_SHADER_EXT, A::SHADER_SAMPLED_READ),
+            (S::MESH_SHADER_EXT, A::SHADER_SAMPLED_READ)
+        );
     }
 }
