@@ -149,6 +149,63 @@ impl State {
     }
 }
 
+/// Every barrier's stages, accesses and discarded images in the log (`LARP_VK_BARRIER_LOG=1`),
+/// to find the barrier a driver fails on.
+fn log_barriers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_VK_BARRIER_LOG").is_some_and(|v| v != "0"))
+}
+
+/// The ranges [`List::memory_barrier_discarding`] transitions: each within its image (none
+/// where it starts past the image's end), and one range of the whole image where the same image
+/// is named with ranges that overlap (Vulkan has no order between the transitions of one
+/// barrier command).
+fn discard_ranges<'a>(
+    discarded: &[(&'a dyn Texture, Option<(u32, u32)>, Option<(u32, u32)>)],
+) -> Vec<(&'a dyn Texture, vk::ImageSubresourceRange)> {
+    let mut out: Vec<(&dyn Texture, vk::ImageSubresourceRange)> = Vec::new();
+    let mut fitted = 0u32;
+    for &(image, mips, layers) in discarded {
+        let whole = range(image, None, None);
+        let mut r = range(image, mips, layers);
+        if r.base_mip_level >= whole.level_count || r.base_array_layer >= whole.layer_count {
+            fitted += 1;
+            continue;
+        }
+        let (m, l) = (
+            r.level_count.min(whole.level_count - r.base_mip_level),
+            r.layer_count.min(whole.layer_count - r.base_array_layer),
+        );
+        if (m, l) != (r.level_count, r.layer_count) {
+            fitted += 1;
+        }
+        (r.level_count, r.layer_count) = (m, l);
+        let overlaps = |a: &vk::ImageSubresourceRange| {
+            a.base_mip_level < r.base_mip_level + r.level_count
+                && r.base_mip_level < a.base_mip_level + a.level_count
+                && a.base_array_layer < r.base_array_layer + r.layer_count
+                && r.base_array_layer < a.base_array_layer + a.layer_count
+        };
+        let same = |o: &(&dyn Texture, vk::ImageSubresourceRange)| o.0.image() == image.image();
+        if out.iter().any(|o| same(o) && overlaps(&o.1)) {
+            out.retain(|o| !same(o));
+            out.push((image, whole));
+        } else {
+            out.push((image, r));
+        }
+    }
+    if fitted != 0 {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                fitted,
+                "discards: subresources past their image's end left out (said once)"
+            );
+        }
+    }
+    out
+}
+
 /// `image`'s mips and layers `(first, count)`, all of each where `None` (a 3D image's one
 /// layer whatever `layers` says).
 fn range(
@@ -666,9 +723,40 @@ impl List {
             .src_access_mask(sa)
             .dst_stage_mask(ds)
             .dst_access_mask(da);
-        let images: Vec<_> = discarded
+        let ranges = discard_ranges(discarded);
+        if log_barriers() {
+            tracing::info!(
+                src = ?(ss, sa),
+                dst = ?(ds, da),
+                images = %ranges
+                    .iter()
+                    .map(|(image, r)| {
+                        let d = image.desc();
+                        format!(
+                            "{:?} {:?} {:?} {}x{}x{} mips {} samples {:?}: mips {}+{} layers {}+{} {:?}",
+                            image.image(),
+                            d.dim,
+                            d.format,
+                            d.width,
+                            d.height,
+                            d.depth_or_layers,
+                            d.mips,
+                            d.samples,
+                            r.base_mip_level,
+                            r.level_count,
+                            r.base_array_layer,
+                            r.layer_count,
+                            r.aspect_mask
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; "),
+                "barrier (LARP_VK_BARRIER_LOG)"
+            );
+        }
+        let images: Vec<_> = ranges
             .iter()
-            .map(|&(image, mips, layers)| {
+            .map(|&(image, r)| {
                 vk::ImageMemoryBarrier2::default()
                     .src_stage_mask(ss)
                     .dst_stage_mask(ds)
@@ -678,7 +766,7 @@ impl List {
                     .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .image(image.image())
-                    .subresource_range(range(image, mips, layers))
+                    .subresource_range(r)
             })
             .collect();
         let info = vk::DependencyInfo::default()
