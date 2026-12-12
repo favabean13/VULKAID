@@ -465,14 +465,25 @@ struct WaitList {
     started: bool,
     /// Bumped to make the thread look again.
     poked: u64,
+    /// A timeline the thread waits for beside the fences, signalled to `poked` when an entry
+    /// is added: the thread looks at it at once, not when its wait for the others ends.
+    bell: Option<Arc<larp_vk::Fence>>,
 }
 
 impl Waiter {
     fn add(&self, fence: ID3D12Fence, value: u64, event: HANDLE) {
         let (lock, cv) = &*self.pending;
         let mut w = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if w.bell.is_none() {
+            w.bell = larp_vk::Fence::new(&fence.0.device.vk, 0)
+                .ok()
+                .map(Arc::new);
+        }
         w.entries.push((fence, value, event.0 as usize));
         w.poked += 1;
+        if let Some(bell) = &w.bell {
+            let _ = bell.signal(w.poked);
+        }
         if !w.started {
             w.started = true;
             let pending = self.pending.clone();
@@ -487,6 +498,12 @@ impl Waiter {
         cv.notify_one();
     }
 
+    /// Lets the bell go (with it, the thread's hold on the Vulkan device): the device is going.
+    pub(crate) fn close(&self) {
+        let mut w = self.pending.0.lock().unwrap_or_else(|e| e.into_inner());
+        w.bell = None;
+    }
+
     fn poke(&self) {
         let (lock, cv) = &*self.pending;
         let mut w = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -497,12 +514,14 @@ impl Waiter {
     }
 }
 
-/// The waiter thread: waits for any pending fence (up to a few milliseconds at a time, so a
-/// new entry or a CPU signal is looked at soon), sets the events of those reached.
+/// The waiter thread: waits for any pending fence or the bell (a new entry), up to a few
+/// milliseconds at a time, and sets the events of those reached.
 fn run(pending: Arc<(Mutex<WaitList>, Condvar)>) {
     let (lock, cv) = &*pending;
+    let mut semaphores = Vec::new();
+    let mut values = Vec::new();
     loop {
-        let batch: Vec<(ID3D12Fence, u64)> = {
+        let (batch, bell): (Vec<(ID3D12Fence, u64)>, _) = {
             let mut w = lock.lock().unwrap_or_else(|e| e.into_inner());
             while w.entries.is_empty() {
                 w = cv.wait(w).unwrap_or_else(|e| e.into_inner());
@@ -516,14 +535,21 @@ fn run(pending: Arc<(Mutex<WaitList>, Condvar)>) {
                 }
                 !reached
             });
-            w.entries.iter().map(|(f, v, _)| (f.clone(), *v)).collect()
+            let batch = w.entries.iter().map(|(f, v, _)| (f.clone(), *v)).collect();
+            (batch, w.bell.clone().map(|b| (b, w.poked + 1)))
         };
         if batch.is_empty() {
             continue;
         }
         let device = &batch[0].0.0.device;
-        let semaphores: Vec<vk::Semaphore> = batch.iter().map(|(f, _)| f.0.vk.raw).collect();
-        let values: Vec<u64> = batch.iter().map(|(_, v)| *v).collect();
+        semaphores.clear();
+        values.clear();
+        semaphores.extend(batch.iter().map(|(f, _)| f.0.vk.raw));
+        values.extend(batch.iter().map(|(_, v)| *v));
+        if let Some((bell, next)) = &bell {
+            semaphores.push(bell.raw);
+            values.push(*next);
+        }
         let info = vk::SemaphoreWaitInfo::default()
             .flags(vk::SemaphoreWaitFlags::ANY)
             .semaphores(&semaphores)

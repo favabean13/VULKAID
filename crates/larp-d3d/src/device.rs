@@ -55,6 +55,7 @@ impl HasCommon for Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
+        self.waiter.close();
         let samplers = self.samplers.get_mut().unwrap_or_else(|e| e.into_inner());
         for (_, s) in samplers.drain() {
             // SAFETY: made on this device, and nothing uses it once the device goes.
