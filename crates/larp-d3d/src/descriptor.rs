@@ -256,6 +256,9 @@ fn swizzle(mapping: u32, own: vk::ComponentMapping) -> vk::ComponentMapping {
     }
 }
 
+/// Views a buffer keeps before those no slot holds are retired.
+const FEWEST_RETIRED: usize = 256;
+
 /// What a resource keeps its views by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum ViewKey {
@@ -374,6 +377,26 @@ impl Resource {
             buffer, format, offset, range, storage,
         ))?);
         views.insert(key, Kept::Buffer(view.clone()));
+        // A buffer viewed at ever new places (a ring of the title's) would keep every view made:
+        // those no slot (or list) holds are retired whenever the views reach twice those held.
+        use std::sync::atomic::Ordering::Relaxed;
+        if views.len() >= self.retire_at.load(Relaxed).max(FEWEST_RETIRED) {
+            let unheld: Vec<ViewKey> = views
+                .iter()
+                .filter(|(_, k)| matches!(k, Kept::Buffer(b) if Arc::strong_count(b) == 1))
+                .map(|(key, _)| *key)
+                .collect();
+            let retired = unheld
+                .iter()
+                .filter_map(|key| match views.remove(key) {
+                    Some(Kept::Buffer(b)) => Some(b),
+                    _ => None,
+                })
+                .collect();
+            self.retire_at.store(views.len() * 2, Relaxed);
+            drop(views);
+            self.device.retire(retired);
+        }
         Ok(view)
     }
 

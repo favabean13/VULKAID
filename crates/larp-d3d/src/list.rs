@@ -39,6 +39,9 @@ pub(crate) struct Ring {
     chunks: Vec<(larp_vk::Buffer, *mut u8)>,
     chunk: usize,
     used: u64,
+    /// Typed buffer views the lists pushed, held until they have run (a slot may be given
+    /// another view before then, which retires the one the list has).
+    held: Vec<Arc<larp_vk::BufferView>>,
 }
 
 // SAFETY: the pointers are the chunks' own mappings, used by one list at a time.
@@ -48,6 +51,7 @@ impl Ring {
     fn reset(&mut self) {
         self.chunk = 0;
         self.used = 0;
+        self.held.clear();
     }
 
     /// `bytes` of upload memory: the buffer, the offset in it and the CPU's pointer there.
@@ -359,6 +363,13 @@ impl Rec {
                         let at = base as usize + t.index as usize * INCREMENT as usize;
                         // SAFETY: a table of a live heap, as D3D12 asks of the caller.
                         let desc = unsafe { descriptor::read(at) };
+                        if let Desc::View {
+                            kept: Some(descriptor::Kept::Buffer(b)),
+                            ..
+                        } = &desc
+                        {
+                            self.ring.held.push(b.clone());
+                        }
                         slot_pushed(&desc, t.ty)
                     }
                     Arg::View(va) => match self.buffer_at(device, va) {

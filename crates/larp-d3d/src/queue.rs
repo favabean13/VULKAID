@@ -64,6 +64,11 @@ impl HasCommon for Queue {
 }
 
 impl Queue {
+    /// The timeline value of the last batch sent.
+    pub(crate) fn sent(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).value
+    }
+
     /// Submits `lists` with the queue's waits, its textures' first layouts and its timeline:
     /// the timeline value the batch signals.
     pub fn submit(
@@ -158,7 +163,7 @@ impl ID3D12Device {
             t => return Err(invalid(format!("queue type {t}"))),
         };
         let timeline = self.0.check(larp_vk::Fence::new(&self.0.vk, 0))?;
-        ID3D12CommandQueue(Arc::new(Queue {
+        let queue = Arc::new(Queue {
             common: Common::default(),
             device: self.0.clone(),
             desc,
@@ -171,8 +176,13 @@ impl ID3D12Device {
                 init_seen: 0,
                 init_lists: Vec::new(),
             }),
-        }))
-        .cast()
+        });
+        self.0
+            .queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::downgrade(&queue));
+        ID3D12CommandQueue(queue).cast()
     }
 
     pub unsafe fn CreateFence<T: Interface>(

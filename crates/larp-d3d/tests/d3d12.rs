@@ -571,3 +571,55 @@ fn draw_through_d3d12() {
         "validation errors (printed above)"
     );
 }
+
+/// Typed views of a buffer at ever new places into one slot (a ring's): the views no slot holds
+/// are retired, so the buffer keeps a bounded number however many were made.
+#[test]
+fn typed_views_no_slot_holds_are_retired() {
+    let Some(device) = device() else { return };
+    let ring = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 1 << 16, false);
+    let heap: ID3D12DescriptorHeap = unsafe {
+        device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 2,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        })
+    }
+    .unwrap();
+    let slot = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+    let view = |first: u64| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_UINT,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: first,
+                NumElements: 64,
+                ..Default::default()
+            },
+        },
+    };
+    // A queue, so that retired views wait for its work.
+    let queue: ID3D12CommandQueue = unsafe {
+        device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        })
+    }
+    .unwrap();
+    for first in 0..2000 {
+        unsafe { device.CreateShaderResourceView(&ring, Some(&view(first * 4)), slot) };
+    }
+    let kept = ring.views_kept();
+    assert!(kept <= 512, "{kept} views kept of 2000 made");
+    // The one the slot holds is kept: made again, it is the same view.
+    unsafe { device.CreateShaderResourceView(&ring, Some(&view(1999 * 4)), slot) };
+    assert_eq!(ring.views_kept(), kept);
+    drop(queue);
+    assert_eq!(
+        device.vk().validation_errors(),
+        0,
+        "validation errors (printed above)"
+    );
+}

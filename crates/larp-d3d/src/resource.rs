@@ -91,6 +91,9 @@ pub struct Resource {
     pub(crate) serial: u64,
     /// The Vulkan views made of it, by description (`crate::descriptor`).
     pub(crate) views: Mutex<HashMap<crate::descriptor::ViewKey, crate::descriptor::Kept>>,
+    /// The buffer views `views` may hold before those no slot holds are retired
+    /// (`crate::descriptor`).
+    pub(crate) retire_at: std::sync::atomic::AtomicUsize,
 }
 
 impl HasCommon for Resource {
@@ -227,6 +230,12 @@ impl ID3D12Resource {
     /// The Vulkan image, where this is a texture.
     pub fn vk_texture(&self) -> Option<&dyn larp_vk::Texture> {
         self.0.texture()
+    }
+
+    /// The Vulkan views kept for this resource's views (tests).
+    #[doc(hidden)]
+    pub fn views_kept(&self) -> usize {
+        self.0.views.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 }
 
@@ -477,6 +486,7 @@ pub(crate) fn make(
         address,
         serial: device.addresses.serial(),
         views: Mutex::new(HashMap::new()),
+        retire_at: std::sync::atomic::AtomicUsize::new(0),
     });
     if address != 0 {
         device.addresses.insert(&resource);

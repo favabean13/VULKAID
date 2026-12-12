@@ -34,6 +34,17 @@ pub struct Device {
     /// The pooled heaps of textures placed by the thousand ([`ID3D12Device::CreatePooledTexture`]),
     /// made at the first.
     textures: std::sync::OnceLock<larp_vk::TextureHeaps>,
+    /// The queues made, for what is retired ([`Device::retire`]).
+    pub(crate) queues: Mutex<Vec<std::sync::Weak<crate::queue::Queue>>>,
+    /// Views no slot holds any more, each batch with the value of every queue then: kept until
+    /// the queues are past them.
+    #[allow(clippy::type_complexity)]
+    retired: Mutex<
+        std::collections::VecDeque<(
+            Vec<(std::sync::Weak<crate::queue::Queue>, u64)>,
+            Vec<Arc<larp_vk::BufferView>>,
+        )>,
+    >,
 }
 
 impl HasCommon for Device {
@@ -56,6 +67,33 @@ impl Drop for Device {
 pub const POOL_BLOCK: u64 = 64 << 20;
 
 impl Device {
+    /// Destroys `views` once every queue has run what was sent to it so far: the programs that
+    /// may read them through the heaps (`larp-gpu` writes slots while programs read them, as the
+    /// console's heaps are). Lists hold the views they push until they are reset.
+    pub(crate) fn retire(&self, views: Vec<Arc<larp_vk::BufferView>>) {
+        let at: Vec<_> = {
+            let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
+            queues.retain(|q| q.strong_count() > 0);
+            queues
+                .iter()
+                .filter_map(|w| Some((w.clone(), w.upgrade()?.sent())))
+                .collect()
+        };
+        let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        if !views.is_empty() {
+            retired.push_back((at, views));
+        }
+        // (each batch's values are at least the one's before it)
+        while retired.front().is_some_and(|(at, _)| {
+            at.iter().all(|(q, v)| {
+                q.upgrade()
+                    .is_none_or(|q| q.timeline.completed().is_ok_and(|c| c >= *v))
+            })
+        }) {
+            retired.pop_front();
+        }
+    }
+
     pub(crate) fn textures(&self) -> &larp_vk::TextureHeaps {
         self.textures
             .get_or_init(|| larp_vk::TextureHeaps::new(&self.vk, POOL_BLOCK))
@@ -312,6 +350,8 @@ pub fn make_device(vk: Arc<larp_vk::Device>) -> Result<ID3D12Device> {
         luid,
         waiter: Default::default(),
         textures: std::sync::OnceLock::new(),
+        queues: Mutex::default(),
+        retired: Mutex::default(),
         vk,
     })))
 }
