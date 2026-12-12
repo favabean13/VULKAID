@@ -198,10 +198,17 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     the instances, distances, primitives and front faces D3D12 gives;
   - crash breadcrumbs in place of device-removed data's (`DeviceOptions::breadcrumbs` or
     `LARP_VK_BREADCRUMBS=1`): each list marks the commands it begins and ends, by the pipeline's
-    stages with `VK_AMD_buffer_marker`, else by buffer writes that close passes and wait; after a
-    loss each list in flight says which of its commands were running, and `VK_EXT_device_fault`
-    gives the fault's addresses. *Checked* here with buffer writes only (lavapipe has neither
-    extension).
+    stages with `VK_AMD_buffer_marker`, else (NVIDIA) as the driver's checkpoints
+    (`VK_NV_device_diagnostic_checkpoints`: nothing waits for them, so a crash happens as it
+    does without breadcrumbs; after a loss each queue says the command its work began past and
+    the one before which it all finished, `Device::lost_checkpoints`), else by buffer writes
+    that close passes and wait; after a loss each list in flight says which of its commands
+    were running, and `VK_EXT_device_fault` gives the fault's addresses (or the driver's reason
+    for giving none). *Checked* here with buffer writes only (lavapipe has none of the three
+    extensions); the checkpoints' markers' encoding by a unit test.
+  - a barrier that discards an image's contents (from `State::Undefined`, as at a swap chain's
+    acquire) changes its layout once the stages of the image's next use are done with it:
+    with no source stages the change was ordered after nothing, the acquire's wait included.
   - the menu's renderer (`larp_vk::Ui`) in place of ImGui's DX12 backend, with ImGui's texture
     requests; `larp-imgui`'s bridge hands it the frame (feature `vulkan`: `Ui::new_vulkan`,
     `Ui::record_vulkan`, `cpp/draw_data.cpp`). *Checked:* real ImGui 1.93.1 frames (built with

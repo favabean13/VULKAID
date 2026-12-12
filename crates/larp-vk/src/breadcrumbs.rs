@@ -9,8 +9,15 @@
 //! breadcrumbs do). After a loss, each list that was in flight tells which of its commands had
 //! begun and not ended ([`List::breadcrumbs`]), and the device tells what its driver knows of
 //! the fault, such as the address (`VK_EXT_device_fault`, [`Device::fault_report`]).
+//!
+//! Where the device has `VK_NV_device_diagnostic_checkpoints` (NVIDIA) and no AMD marker, the
+//! marks are the driver's checkpoints instead: one a command, inside rendering passes too, and
+//! nothing waits for them, so the work runs as it does without breadcrumbs. After a loss each
+//! queue tells the last checkpoint its work began past and the last it finished past
+//! ([`Device::lost_checkpoints`]).
 
 use std::fmt;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ash::vk;
@@ -27,6 +34,8 @@ pub(crate) struct Crumbs {
 }
 
 pub(crate) struct Shared {
+    /// The list's number in its checkpoints (from 1).
+    id: u32,
     buffer: Buffer,
     ops: Mutex<Vec<&'static str>>,
 }
@@ -62,6 +71,10 @@ impl Crumbs {
         let buffer = Buffer::committed(device, HeapKind::Upload, 256)?;
         let crumbs = Self {
             shared: Arc::new(Shared {
+                id: {
+                    static NEXT: AtomicU32 = AtomicU32::new(1);
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                },
                 buffer,
                 ops: Mutex::new(Vec::new()),
             }),
@@ -145,6 +158,11 @@ impl List {
             ops.len() as u32
         };
         let buffer = c.shared.buffer.raw;
+        if let Some(points) = &self.device.checkpoints {
+            // SAFETY: a recording list; the marker is a number, never read through.
+            unsafe { points.cmd_set_checkpoint(self.raw, checkpoint(c.shared.id, n)) };
+            return;
+        }
         if let Some(marker) = &self.device.marker {
             let write = marker.fp().cmd_write_buffer_marker2_amd;
             unsafe {
@@ -167,6 +185,11 @@ impl List {
     pub(crate) fn last_crumb(&mut self) {
         let Some(c) = &self.crumbs else { return };
         let (buffer, n) = (c.shared.buffer.raw, c.shared.ops().len() as u32);
+        if let Some(points) = &self.device.checkpoints {
+            // SAFETY: as in `crumb`.
+            unsafe { points.cmd_set_checkpoint(self.raw, checkpoint(c.shared.id, n + 1)) };
+            return;
+        }
         if let Some(marker) = &self.device.marker {
             let write = marker.fp().cmd_write_buffer_marker2_amd;
             unsafe {
@@ -209,7 +232,109 @@ impl List {
     }
 }
 
+/// A checkpoint's marker: the list's number and the command's (the one after the last: the
+/// list's end).
+fn checkpoint(list: u32, command: u32) -> *const std::ffi::c_void {
+    ((u64::from(list) << 32) | u64::from(command)) as usize as *const std::ffi::c_void
+}
+
+/// A marker's list and command.
+fn of_checkpoint(marker: *mut std::ffi::c_void) -> (u32, u32) {
+    let v = marker as usize as u64;
+    ((v >> 32) as u32, v as u32)
+}
+
 impl Device {
+    /// With breadcrumbs as NVIDIA's checkpoints ([`Caps::checkpoints`](crate::Caps)), after a
+    /// loss of the device: for each queue, the last command whose start its work passed and
+    /// the last before which all of it had finished, with the commands between (what the loss
+    /// caught running). Empty without checkpoints.
+    pub fn lost_checkpoints(&self) -> Vec<String> {
+        let Some(points) = &self.checkpoints else {
+            return Vec::new();
+        };
+        let lists: Vec<Arc<Shared>> = self
+            .crumb_lists
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|l| l.upgrade())
+            .collect();
+        let name = |list: u32, command: u32| {
+            let ops = lists.iter().find(|l| l.id == list).map(|l| l.ops().clone());
+            match ops {
+                None => format!("list {list} (gone) command {command}"),
+                Some(ops) => match ops.get(command as usize - 1) {
+                    _ if command == 0 => format!("list {list} before its first command"),
+                    Some(op) => format!("list {list} command {command} {op} (of {})", ops.len()),
+                    None => format!("list {list} past its last command ({})", ops.len()),
+                },
+            }
+        };
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        for q in self
+            .queues
+            .iter()
+            .chain(self.spare.0.iter())
+            .chain(self.spare.1.iter())
+        {
+            if seen.contains(&q.raw) {
+                continue;
+            }
+            seen.push(q.raw);
+            // SAFETY: a queue of the device; the driver writes as many entries as it counted.
+            let data = unsafe {
+                let n = points.get_queue_checkpoint_data_len(q.raw);
+                let mut data = vec![vk::CheckpointDataNV::default(); n];
+                points.get_queue_checkpoint_data(q.raw, &mut data);
+                data
+            };
+            if data.is_empty() {
+                continue;
+            }
+            let at = |stage: vk::PipelineStageFlags| {
+                data.iter()
+                    .find(|d| d.stage.contains(stage))
+                    .map(|d| of_checkpoint(d.p_checkpoint_marker))
+            };
+            let (top, bottom) = (
+                at(vk::PipelineStageFlags::TOP_OF_PIPE),
+                at(vk::PipelineStageFlags::BOTTOM_OF_PIPE),
+            );
+            let mut line = format!("queue {}.{}:", q.family, q.index);
+            match top {
+                Some((l, c)) => line.push_str(&format!(" begun up to {}", name(l, c))),
+                None => line.push_str(" nothing begun past a checkpoint"),
+            }
+            match bottom {
+                Some((l, c)) if c > 0 => {
+                    line.push_str(&format!("; finished before {}", name(l, c)))
+                }
+                Some((l, _)) => line.push_str(&format!("; nothing of list {l} finished")),
+                None => line.push_str("; nothing finished past a checkpoint"),
+            }
+            if let (Some((tl, tc)), Some((bl, bc))) = (top, bottom)
+                && tl == bl
+                && tc > bc
+            {
+                let ops = lists.iter().find(|l| l.id == tl).map(|l| l.ops().clone());
+                if let Some(ops) = ops {
+                    let running: Vec<String> = (bc.max(1)..=tc)
+                        .filter_map(|n| ops.get(n as usize - 1).map(|op| format!("{n} {op}")))
+                        .collect();
+                    line.push_str(&format!("; running: {}", running.join(", ")));
+                }
+            }
+            for d in &data {
+                let (l, c) = of_checkpoint(d.p_checkpoint_marker);
+                line.push_str(&format!(" [{:?}: {l}/{c}]", d.stage));
+            }
+            out.push(line);
+        }
+        out
+    }
+
     /// With breadcrumbs on, after a loss of the device: the breadcrumbs of every list whose
     /// commands had begun and not all ended (those the loss caught running).
     pub fn lost_lists(&self) -> Vec<Breadcrumbs> {
@@ -229,14 +354,16 @@ impl Device {
 
     /// What the driver tells of the device's loss (`VK_EXT_device_fault`): its description, the
     /// addresses of the fault with what was done there, and vendor codes. `None` where the
-    /// device has no such report or gives none.
+    /// device has no `VK_EXT_device_fault`; where the driver gives no report, why.
     pub fn fault_report(&self) -> Option<String> {
         let fault = self.fault.as_ref()?;
         let get = fault.fp().get_device_fault_info_ext;
         let mut counts = vk::DeviceFaultCountsEXT::default();
-        unsafe { get(self.raw.handle(), &mut counts, std::ptr::null_mut()) }
-            .result()
-            .ok()?;
+        if let Err(e) =
+            unsafe { get(self.raw.handle(), &mut counts, std::ptr::null_mut()) }.result()
+        {
+            return Some(format!("no report: vkGetDeviceFaultInfoEXT: {e:?}"));
+        }
         let mut addresses =
             vec![vk::DeviceFaultAddressInfoEXT::default(); counts.address_info_count as usize];
         let mut vendors =
@@ -247,9 +374,9 @@ impl Device {
             p_vendor_infos: vendors.as_mut_ptr(),
             ..Default::default()
         };
-        unsafe { get(self.raw.handle(), &mut counts, &mut info) }
-            .result()
-            .ok()?;
+        if let Err(e) = unsafe { get(self.raw.handle(), &mut counts, &mut info) }.result() {
+            return Some(format!("no report: vkGetDeviceFaultInfoEXT: {e:?}"));
+        }
         let mut text = info
             .description_as_c_str()
             .map(|d| d.to_string_lossy().into_owned())
@@ -273,6 +400,9 @@ impl Device {
                 v.vendor_fault_code, v.vendor_fault_data
             ));
         }
+        if text.is_empty() {
+            text = "the driver's report is empty (no description, address or vendor code)".into();
+        }
         Some(text)
     }
 }
@@ -280,6 +410,14 @@ impl Device {
 #[cfg(test)]
 mod tests {
     use super::Breadcrumbs;
+
+    #[test]
+    fn a_checkpoint_names_its_list_and_command() {
+        for (list, command) in [(1, 0), (7, 1), (u32::MAX, u32::MAX), (123_456, 98_765)] {
+            let marker = super::checkpoint(list, command).cast_mut();
+            assert_eq!(super::of_checkpoint(marker), (list, command));
+        }
+    }
 
     #[test]
     fn reports_say_what_was_in_flight() {

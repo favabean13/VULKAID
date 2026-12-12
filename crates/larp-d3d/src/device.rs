@@ -133,6 +133,16 @@ impl Device {
             for (i, b) in self.vk.lost_lists().iter().enumerate() {
                 tracing::error!("device lost: list {i} in flight: {b}");
             }
+            // (with breadcrumbs as NVIDIA's checkpoints: how far each queue's work ran)
+            for q in self.vk.lost_checkpoints() {
+                tracing::error!("device lost: {q}");
+            }
+            if !self.vk.caps.breadcrumbs {
+                tracing::error!(
+                    "device lost: breadcrumbs were off, so what ran is not known \
+                     (series-s-debug.cmd, or LARP_VK_BREADCRUMBS=1, turns them on)"
+                );
+            }
             *r = Some(match fault {
                 Some(f) => format!("{why}; fault: {f}"),
                 None => why.to_owned(),

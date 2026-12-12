@@ -114,6 +114,12 @@ pub(crate) fn record(
         // SAFETY: the present's list, open; the back buffer it draws into.
         unsafe { list.ResourceBarrier(&[crate::host::transition(back, from, next)]) };
     };
+    // (said once each: where a crash at the menu's first showing stopped, in the log)
+    static OPENED: AtomicBool = AtomicBool::new(false);
+    let first = menu.is_some() && !OPENED.swap(true, Ordering::Relaxed);
+    if first {
+        tracing::info!(width, height, ?format, "overlay: the ImGui menu's first frame: recording it");
+    }
     to(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
     let drawn = back.vk_texture().map(|texture| {
         let view = larp_vk::ImageView::whole(texture, 0, larp_vk::ViewUse::Target)?;
@@ -124,13 +130,16 @@ pub(crate) fn record(
         })
         .unwrap_or(Ok(false))
     });
-    if let Some(Err(e)) = drawn {
+    if let Some(Err(e)) = &drawn {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Ordering::Relaxed) {
             tracing::warn!(error = %e, "overlay: the ImGui menu was not drawn (said once)");
         }
     }
     to(D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
+    if first {
+        tracing::info!(drawn = ?drawn.as_ref().map(|d| d.as_ref().map_err(|e| e.to_string())), "overlay: the ImGui menu's first frame recorded");
+    }
 }
 
 /// `LARP_PANEL_FONT`: the corner panel's text in a font with letters all as wide (the default: Cascadia Mono, else

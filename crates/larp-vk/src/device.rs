@@ -52,6 +52,10 @@ pub struct Caps {
     /// `VK_AMD_buffer_marker`: breadcrumbs written by the pipeline's stages, inside rendering
     /// passes too (without it they are buffer writes, which close passes and wait).
     pub buffer_marker: bool,
+    /// `VK_NV_device_diagnostic_checkpoints`: breadcrumbs as the driver's checkpoints, read
+    /// from each queue after a loss ([`Device::lost_checkpoints`]); with breadcrumbs, where the
+    /// device has no AMD marker.
+    pub checkpoints: bool,
     /// `VK_EXT_device_fault`: what the driver tells of a lost device ([`Device::fault_report`]).
     pub device_fault: bool,
     /// 16-bit floats in programs.
@@ -221,6 +225,9 @@ pub struct Device {
     /// `vkCmdWriteBufferMarker2AMD` (loaded with `VK_KHR_synchronization2`'s functions), with
     /// breadcrumbs where the device has `VK_AMD_buffer_marker`.
     pub(crate) marker: Option<ash::khr::synchronization2::Device>,
+    /// `vkCmdSetCheckpointNV`, with breadcrumbs where the device has
+    /// `VK_NV_device_diagnostic_checkpoints` and no AMD marker.
+    pub(crate) checkpoints: Option<ash::nv::device_diagnostic_checkpoints::Device>,
     /// `vkGetDeviceFaultInfoEXT`, where the device has it.
     pub(crate) fault: Option<ash::ext::device_fault::Device>,
     /// Calibrated timestamps ([`Device::clock_calibration`]), where the device has them.
@@ -232,9 +239,9 @@ pub struct Device {
     pub caps: Caps,
     pub props: vk::PhysicalDeviceProperties,
     pub(crate) memory: vk::PhysicalDeviceMemoryProperties,
-    queues: [Queue; 3],
+    pub(crate) queues: [Queue; 3],
     /// [`DeviceOptions::spare_queues`] made: graphics, then compute.
-    spare: (Vec<Queue>, Vec<Queue>),
+    pub(crate) spare: (Vec<Queue>, Vec<Queue>),
     /// The families of the queues, where there are more than one: resources are shared by
     /// them all ([`Device::shared_buffer`]), as D3D12's are by its queues, with no transfers
     /// of ownership.
@@ -340,6 +347,8 @@ struct Optional {
     low_latency: bool,
     /// (enabled with breadcrumbs alone)
     marker: bool,
+    /// (enabled with breadcrumbs alone, where there is no AMD marker)
+    checkpoints: bool,
     fault: bool,
     memory_budget: bool,
     /// `VK_KHR_calibrated_timestamps`, else `EXT`'s.
@@ -368,6 +377,7 @@ impl Optional {
             hdr_metadata: has(ash::ext::hdr_metadata::NAME),
             low_latency: has(ash::nv::low_latency2::NAME) && has(ash::khr::present_id::NAME),
             marker: has(ash::amd::buffer_marker::NAME),
+            checkpoints: has(ash::nv::device_diagnostic_checkpoints::NAME),
             fault: has(ash::ext::device_fault::NAME),
             memory_budget: has(ash::ext::memory_budget::NAME),
             calibrated: [
@@ -419,6 +429,10 @@ impl Optional {
         add(self.border, &[ash::ext::custom_border_color::NAME]);
         add(self.swapchain, &[ash::khr::swapchain::NAME]);
         add(self.marker, &[ash::amd::buffer_marker::NAME]);
+        add(
+            self.checkpoints,
+            &[ash::nv::device_diagnostic_checkpoints::NAME],
+        );
         add(self.fault, &[ash::ext::device_fault::NAME]);
         add(self.memory_budget, &[ash::ext::memory_budget::NAME]);
         add(self.calibrated.is_some(), self.calibrated.as_slice());
@@ -835,6 +849,9 @@ impl Device {
                 let marker = caps
                     .buffer_marker
                     .then(|| ash::khr::synchronization2::Device::new(&instance, &raw));
+                let checkpoints = caps
+                    .checkpoints
+                    .then(|| ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &raw));
                 let fault = caps
                     .device_fault
                     .then(|| ash::ext::device_fault::Device::new(&instance, &raw));
@@ -889,6 +906,7 @@ impl Device {
                     mesh,
                     accel,
                     marker,
+                    checkpoints,
                     fault,
                     clock,
                     scratch_align,
@@ -984,6 +1002,7 @@ impl Device {
             let breadcrumbs = options.breadcrumbs
                 || std::env::var_os("LARP_VK_BREADCRUMBS").is_some_and(|v| v != "0");
             opt.marker &= breadcrumbs;
+            opt.checkpoints &= breadcrumbs && !opt.marker;
             let f = query(instance, pd, &opt);
             lacks.extend(
                 required(&f)
@@ -1040,6 +1059,7 @@ impl Device {
                     && f.border.custom_border_color_without_format == vk::TRUE,
                 breadcrumbs,
                 buffer_marker: opt.marker,
+                checkpoints: opt.checkpoints,
                 device_fault: opt.fault && f.fault.device_fault == vk::TRUE,
                 memory_budget: opt.memory_budget,
                 debug_labels: false,

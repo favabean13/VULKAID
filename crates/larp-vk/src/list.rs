@@ -806,6 +806,11 @@ impl List {
                 } => {
                     let (ss, sa, old) = before.usage();
                     let (ds, da, new) = after.usage();
+                    // Contents discarded: the layout still changes only once the stages of
+                    // the next use are done with the image (what read it before, and a swap
+                    // chain's acquire, which waits at every stage); with no stages at all the
+                    // change would be ordered after nothing.
+                    let ss = if before == State::Undefined { ds } else { ss };
                     if old == new {
                         add((ss, sa, old), (ds, da, new));
                         continue;
