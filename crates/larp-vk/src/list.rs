@@ -1052,11 +1052,8 @@ impl List {
                 .store_op(vk::AttachmentStoreOp::STORE)
                 .clear_value(value)
         };
-        let colors = if color {
-            vec![attachment(vk::ImageAspectFlags::COLOR)]
-        } else {
-            Vec::new()
-        };
+        let color_attachment = [attachment(vk::ImageAspectFlags::COLOR)];
+        let colors: &[_] = if color { &color_attachment } else { &[] };
         let none = vk::RenderingAttachmentInfo::default();
         let depth = attachment(vk::ImageAspectFlags::DEPTH);
         let stencil = attachment(vk::ImageAspectFlags::STENCIL);
@@ -1067,7 +1064,7 @@ impl List {
         let info = vk::RenderingInfo::default()
             .render_area(area)
             .layer_count(a.layers)
-            .color_attachments(&colors)
+            .color_attachments(colors)
             .depth_attachment(
                 if !color && a.aspect.contains(vk::ImageAspectFlags::DEPTH) {
                     &depth
