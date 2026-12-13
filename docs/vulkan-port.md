@@ -183,7 +183,9 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     clears, viewports kept in D3D12's orientation, vertex and index buffers, texture copies, DXGI
     formats, a pipeline cache;
   - swap chains on window or headless surfaces: tearing, HDR10 and its metadata, frame latency,
-    resize;
+    resize; a minimized window has none (the old one retired, Reflex's calls skipped and its mode
+    kept for the next), and `Present` shows nothing and says `DXGI_STATUS_OCCLUDED`, a success,
+    as DXGI does, until the window is shown again;
   - samplers from D3D12 descriptions (each made once and kept by the device: comparison, minimum
     and maximum, anisotropy, standard and custom border colors), typed buffer views, occlusion and
     timestamp query heaps resolved into buffers (reset after each resolve, as D3D12's need not be),

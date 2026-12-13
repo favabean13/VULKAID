@@ -709,12 +709,13 @@ impl SwapChain {
         Ok(())
     }
 
-    fn present(&self, interval: u32, flags: DXGI_PRESENT) -> Result<()> {
+    /// Whether anything was shown: not while the window is minimized.
+    fn present(&self, interval: u32, flags: DXGI_PRESENT) -> Result<bool> {
         let queue = &self.queue.0;
         let device = &queue.device;
         device.alive()?;
         if flags.0 & DXGI_PRESENT_TEST.0 != 0 {
-            return Ok(());
+            return Ok(true);
         }
         // What the application submitted before the present (and the `Wait`s it put after).
         let drawn = queue.flushed()?;
@@ -785,7 +786,7 @@ impl SwapChain {
             break Some(list.raw);
         };
         c.presents += 1;
-        let Some(raw) = shown else { return Ok(()) };
+        let Some(raw) = shown else { return Ok(false) };
         let value = c.presents;
         c.lists[slot].1 = value;
         let fits = c.vk.present_after(
@@ -795,7 +796,7 @@ impl SwapChain {
             latency::presenting(),
         );
         c.stale = !device.check(fits)?;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -803,7 +804,9 @@ impl IDXGISwapChain {
     /// `Present`: the current buffer shown, once the queue's work submitted before has run.
     pub unsafe fn Present(&self, interval: u32, flags: DXGI_PRESENT) -> HRESULT {
         match self.0.present(interval, flags) {
-            Ok(()) => HRESULT(0),
+            Ok(true) => HRESULT(0),
+            // `DXGI_STATUS_OCCLUDED`, a success: the window shows nothing (minimized).
+            Ok(false) => HRESULT(0x087A_0001),
             Err(e) => {
                 tracing::error!(error = %e, "Present");
                 e.code()

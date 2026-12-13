@@ -271,10 +271,12 @@ impl Swapchain {
             caps.current_extent
         };
         if extent.width == 0 || extent.height == 0 {
-            // (a minimized window: nothing can be presented until it is shown again)
-            return Err(Error::Other(
-                "a swap chain of no size (the window is minimized)".into(),
-            ));
+            // A minimized window: none can be made until it is shown again. The old one goes,
+            // and `back_buffer` has none to give (DXGI's occluded present) until one is made.
+            if self.raw != vk::SwapchainKHR::null() {
+                self.retire();
+            }
+            return Ok(());
         }
         let mut count = desc.buffers.max(caps.min_image_count);
         if caps.max_image_count != 0 {
@@ -457,6 +459,10 @@ impl Swapchain {
         if let Some((index, _)) = self.current {
             return Ok(Some((index, &self.images[index as usize])));
         }
+        // None made (the window is minimized).
+        if self.raw == vk::SwapchainKHR::null() {
+            return Ok(None);
+        }
         let slot = self.next;
         let (semaphore, used) = self.acquired[slot];
         // The semaphore is free once the submission that waited on it has run.
@@ -600,7 +606,7 @@ impl Swapchain {
     /// Nothing where the device has no `VK_EXT_hdr_metadata` or the swap chain is not HDR10.
     pub fn set_hdr_metadata(&self, m: &Hdr10Metadata) {
         let Some(hdr) = &self.hdr else { return };
-        if !self.made.hdr10 {
+        if !self.made.hdr10 || self.raw == vk::SwapchainKHR::null() {
             return;
         }
         let xy = |p: [u16; 2]| vk::XYColorEXT {

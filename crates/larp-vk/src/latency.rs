@@ -137,7 +137,10 @@ impl Swapchain {
         if !self.latency.on_device() {
             return Ok(false);
         }
-        self.latency.apply(self.raw, mode)?;
+        // With no swap chain (a minimized window) the mode is given to the next one made.
+        if self.raw != vk::SwapchainKHR::null() {
+            self.latency.apply(self.raw, mode)?;
+        }
         self.latency.mode = mode;
         Ok(true)
     }
@@ -163,7 +166,7 @@ impl Swapchain {
         let Some(loader) = &self.latency.loader else {
             return Ok(None);
         };
-        if !self.latency.mode.on {
+        if !self.latency.mode.on || self.raw == vk::SwapchainKHR::null() {
             return Ok(None);
         }
         if self.latency.sleep.is_none() {
@@ -185,6 +188,9 @@ impl Swapchain {
         let Some(loader) = &self.latency.loader else {
             return;
         };
+        if self.raw == vk::SwapchainKHR::null() {
+            return;
+        }
         let info = vk::SetLatencyMarkerInfoNV::default()
             .present_id(frame)
             .marker(marker.raw());
