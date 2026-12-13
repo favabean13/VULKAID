@@ -24,7 +24,6 @@ use crate::device::Device;
 use crate::hand::*;
 use crate::own::*;
 use crate::resource::Resource;
-use crate::root::{Layout, User};
 use crate::types::*;
 
 /// Bytes of each chunk of an allocator's ring.
@@ -122,75 +121,6 @@ fn queue_kind(ty: D3D12_COMMAND_LIST_TYPE) -> Result<QueueKind> {
     }
 }
 
-/// A root argument as set.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum Arg {
-    #[default]
-    None,
-    /// A descriptor table's first descriptor (its slot's address).
-    Table(u64),
-    /// A root view's address.
-    View(u64),
-}
-
-/// One bind point's root arguments.
-#[derive(Default)]
-struct Bind {
-    root: Option<ID3D12RootSignature>,
-    args: Vec<Arg>,
-    constants: Vec<u32>,
-    /// Parameters changed since they were last applied.
-    dirty: u64,
-    /// The user data must be bound again.
-    user_dirty: bool,
-    /// The layout the arguments were last applied with.
-    layout: Option<Arc<Layout>>,
-}
-
-impl Bind {
-    fn set_root(&mut self, root: Option<&ID3D12RootSignature>) {
-        if self.root.as_ref() == root {
-            return;
-        }
-        self.root = root.cloned();
-        let (params, dwords) = root.map_or((0, 0), |r| {
-            (r.0.desc.params.len(), r.0.constant_dwords as usize)
-        });
-        self.args.clear();
-        self.args.resize(params, Arg::None);
-        self.constants.clear();
-        self.constants.resize(dwords, 0);
-        self.dirty = u64::MAX;
-        self.user_dirty = true;
-    }
-
-    fn set(&mut self, param: u32, arg: Arg) {
-        if let Some(a) = self.args.get_mut(param as usize) {
-            *a = arg;
-            self.dirty |= 1 << (param % 64);
-        }
-    }
-
-    fn constants(&mut self, param: u32, values: &[u32], offset: u32) {
-        let Some(root) = &self.root else { return };
-        let Some(&at) = root.0.constants_at.get(param as usize) else {
-            return;
-        };
-        let at = (at + offset) as usize;
-        if let Some(to) = self.constants.get_mut(at..at + values.len()) {
-            to.copy_from_slice(values);
-            self.dirty |= 1 << (param % 64);
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Bound {
-    None,
-    Graphics,
-    Compute,
-}
-
 pub(crate) struct Rec {
     pub(crate) vk: Option<larp_vk::List>,
     allocator: Option<ID3D12CommandAllocator>,
@@ -202,16 +132,15 @@ pub(crate) struct Rec {
     samplers: HeapBind,
     view_slots: (usize, usize),
     sampler_slots: (usize, usize),
-    /// Descriptor heaps are on: a table's images, texel buffers and samplers are pushed as slot
-    /// indices of the bound heaps, its buffers and root views by address.
-    heaps: bool,
-    gfx: Bind,
-    cmp: Bind,
+    /// Each bind point's root signature (`SetGraphicsRootSignature`, `SetComputeRootSignature`):
+    /// its arguments are the Vulkan list's ([`larp_vk::List::root_arg`]).
+    gfx_root: Option<ID3D12RootSignature>,
+    cmp_root: Option<ID3D12RootSignature>,
     gfx_pso: Option<ID3D12PipelineState>,
     cmp_pso: Option<ID3D12PipelineState>,
-    /// Which pipeline the Vulkan list has bound, and its address.
-    bound: (Bound, usize),
-    pushes: Vec<(u32, vk::DescriptorType, Pushed)>,
+    /// The pipeline state last held per bind point (graphics, compute), by address: each is
+    /// held by the ring when it changes.
+    held: [usize; 2],
     /// The buffer the last address lookup found: its start, end and resource (most lookups of a
     /// draw are of one buffer).
     last_buffer: Option<(u64, u64, std::sync::Weak<Resource>)>,
@@ -311,20 +240,6 @@ fn null_pushed(ty: vk::DescriptorType) -> Pushed {
     }
 }
 
-/// Whether a binding of type `ty` reads a heap slot by index under descriptor heaps (its other
-/// types are pushed by address).
-fn by_index(ty: vk::DescriptorType) -> bool {
-    use vk::DescriptorType as T;
-    matches!(
-        ty,
-        T::SAMPLED_IMAGE
-            | T::STORAGE_IMAGE
-            | T::UNIFORM_TEXEL_BUFFER
-            | T::STORAGE_TEXEL_BUFFER
-            | T::SAMPLER
-    )
-}
-
 /// The index of the slot at address `at` in a heap whose slots span `slots`; the spare slot's
 /// (`u32::MAX`) for a slot of another heap, which D3D12 leaves undefined.
 fn slot_index(at: usize, slots: (usize, usize)) -> u32 {
@@ -384,19 +299,7 @@ impl Rec {
 
     /// The buffer at address `va`, and the offset there.
     fn buffer_at(&mut self, device: &Device, va: u64) -> Option<(Arc<Resource>, u64)> {
-        // (held weakly: a list holds no reference to what it names, as on D3D12, where the
-        // layer counts a buffer's references to know nothing else has it)
-        if let Some((start, end, r)) = &self.last_buffer
-            && (*start..*end).contains(&va)
-            && let Some(r) = r.upgrade()
-        {
-            return Some((r, va - start));
-        }
-        let (r, offset) = device.buffer_at(va)?;
-        let start = va - offset;
-        let end = start + r.buffer().map_or(0, |b| b.size);
-        self.last_buffer = Some((start, end, Arc::downgrade(&r)));
-        Some((r, offset))
+        buffer_at(device, &mut self.last_buffer, va)
     }
 
     /// Applies the bind point's pipeline and changed root arguments before a draw or dispatch:
@@ -415,283 +318,182 @@ impl Rec {
             return Ok(false);
         };
         let state = &pso.0;
-        let want = (
-            if compute {
-                Bound::Compute
-            } else {
-                Bound::Graphics
-            },
-            Shared::as_ptr(state) as usize,
-        );
-        let (views, samplers) = (self.views, self.samplers);
-        if self.bound != want {
-            self.vk()?.bind_sets(&state.vk, views, samplers);
-            self.bound = want;
+        let at = usize::from(compute);
+        let address = Shared::as_ptr(state) as usize;
+        if self.held[at] != address {
+            self.held[at] = address;
             self.ring.pipelines.push(pso.clone());
-            let bind = if compute {
-                &mut self.cmp
-            } else {
-                &mut self.gfx
-            };
-            if bind
-                .layout
-                .as_ref()
-                .is_none_or(|l| !Arc::ptr_eq(l, &state.layout))
-            {
-                bind.layout = Some(state.layout.clone());
-                bind.dirty = u64::MAX;
-                bind.user_dirty = true;
-            }
         }
-        let layout = state.layout.clone();
-        let bind = if compute { &self.cmp } else { &self.gfx };
-        let user_mask = layout.user.iter().fold(0u64, |m, u| match *u {
-            User::Constants(p) | User::Cbv { param: p, .. } => m | 1 << (p % 64),
-            User::None => m,
-        });
-        if bind.user_dirty || bind.dirty & user_mask != 0 {
-            self.bind_user(device, compute, &layout)?;
-        }
-        let bind = if compute {
-            &mut self.cmp
-        } else {
-            &mut self.gfx
+        let Rec {
+            vk: Some(l),
+            open: true,
+            ring,
+            last_buffer,
+            ..
+        } = self
+        else {
+            return Err(fail("a command on a closed list"));
         };
-        let dirty = std::mem::take(&mut bind.dirty);
-        bind.user_dirty = false;
-        if dirty == 0 {
-            return Ok(true);
-        }
-        let mut pushes = std::mem::take(&mut self.pushes);
-        pushes.clear();
-        for (i, targets) in layout.pushes.iter().enumerate() {
-            if targets.is_empty() || dirty & (1 << (i % 64)) == 0 {
-                continue;
-            }
-            let arg = if compute {
-                self.cmp.args[i]
-            } else {
-                self.gfx.args[i]
-            };
-            for t in targets.iter() {
-                let pushed = match arg {
-                    Arg::None => continue,
-                    Arg::Table(base) => {
-                        let at = base as usize + t.index as usize * INCREMENT as usize;
-                        // (a table's storage buffers and structures too: through the slot's
-                        // descriptor, whose bounds are checked and which may be null)
-                        if self.heaps
-                            && (by_index(t.ty)
-                                || t.ty == vk::DescriptorType::STORAGE_BUFFER
-                                || t.ty == vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
-                        {
-                            // (the bound heap holds the slot's descriptor: no need to read it)
-                            let slots = if t.ty == vk::DescriptorType::SAMPLER {
-                                self.sampler_slots
-                            } else {
-                                self.view_slots
-                            };
-                            pushes.push((t.binding, t.ty, Pushed::Slot(slot_index(at, slots))));
-                            continue;
-                        }
-                        // SAFETY: a table of a live heap, as D3D12 asks of the caller.
-                        let desc = unsafe { descriptor::read(at) };
-                        if let Desc::View {
-                            kept: Some(descriptor::Kept::Buffer(b)),
-                            ..
-                        } = &desc
-                        {
-                            self.ring.held.push(b.clone());
-                        }
-                        slot_pushed(&desc, t.ty)
-                    }
-                    Arg::View(va) if self.heaps => match t.ty {
-                        vk::DescriptorType::ACCELERATION_STRUCTURE_KHR => {
-                            match self.buffer_at(device, va) {
-                                None => null_pushed(t.ty),
-                                Some((r, offset)) => {
-                                    let s = r.structure(offset, larp_vk::Level::Top)?;
-                                    Pushed::Structure(s.raw, s.address)
-                                }
-                            }
-                        }
-                        // (by address: any alignment and no lookup; a null address reads zeros)
-                        vk::DescriptorType::UNIFORM_BUFFER => Pushed::Buffer {
-                            buffer: vk::Buffer::null(),
-                            address: va,
-                            offset: 0,
-                            range: 65536,
-                        },
-                        _ => Pushed::Buffer {
-                            buffer: vk::Buffer::null(),
-                            address: va,
-                            offset: 0,
-                            range: vk::WHOLE_SIZE,
-                        },
-                    },
-                    Arg::View(va) => match self.buffer_at(device, va) {
-                        None => null_pushed(t.ty),
-                        Some((r, offset)) => {
-                            let Some(b) = r.buffer() else { continue };
-                            match t.ty {
-                                vk::DescriptorType::ACCELERATION_STRUCTURE_KHR => {
-                                    let s = r.structure(offset, larp_vk::Level::Top)?;
-                                    Pushed::Structure(s.raw, s.address)
-                                }
-                                vk::DescriptorType::UNIFORM_BUFFER => Pushed::Buffer {
-                                    buffer: b.raw,
-                                    address: b.address,
-                                    offset,
-                                    range: (b.size - offset).min(65536),
-                                },
-                                _ => {
-                                    misaligned(device, &state.common, t.binding, va, offset);
-                                    Pushed::Buffer {
-                                        buffer: b.raw,
-                                        address: b.address,
-                                        offset,
-                                        range: vk::WHOLE_SIZE,
-                                    }
-                                }
-                            }
-                        }
-                    },
-                };
-                pushes.push((t.binding, t.ty, pushed));
-            }
-        }
-        let r = self.vk().and_then(|l| device.check(l.push_root(&pushes)));
-        self.pushes = pushes;
-        r.map(|()| true)
+        l.bind_root(&state.vk, &state.layout.map);
+        let mut resolve = Resolver {
+            device,
+            ring,
+            last_buffer,
+            pipeline: &state.common,
+        };
+        device.check(l.flush_root(compute, &mut resolve))?;
+        Ok(true)
     }
 
-    /// Binds the user data: each stage's from its root constants (copied into the ring) or its
-    /// constant buffer.
-    fn bind_user(&mut self, device: &Device, compute: bool, layout: &Layout) -> Result<()> {
-        let heaps = self.heaps;
-        // each stage's buffer, the card address of its first byte, and the offset there
-        let mut found = [(vk::Buffer::null(), 0u64, 0u32); 2];
-        let mut written: Option<(u32, (vk::Buffer, u64, u32))> = None;
-        for i in 0..2 {
-            let source = layout.user[i];
-            let bytes = u64::from(layout.user_bytes[i]);
-            found[i] = match source {
-                User::None | User::Constants(_) => {
-                    if let (User::Constants(p), Some((q, at))) = (source, written)
-                        && p == q
-                    {
-                        at
-                    } else {
-                        let (b, address, at, ptr) =
-                            device.check(self.ring.alloc(&device.vk, bytes))?;
-                        if let User::Constants(p) = source {
-                            let bind = if compute { &self.cmp } else { &self.gfx };
-                            let root = bind
-                                .root
-                                .as_ref()
-                                .ok_or_else(|| fail("no root signature"))?;
-                            let first = root.0.constants_at[p as usize] as usize;
-                            let count = match root.0.desc.params[p as usize].kind {
-                                crate::root::Kind::Constants { count, .. } => count as usize,
-                                _ => 0,
-                            };
-                            let values = &bind.constants[first..first + count];
-                            // SAFETY: `bytes` (at least the values') of the ring at `ptr`.
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    values.as_ptr().cast::<u8>(),
-                                    ptr,
-                                    count * 4,
-                                )
-                            };
-                            written = Some((p, (b, address, at)));
-                        }
-                        (b, address, at)
-                    }
-                }
-                User::Cbv { param, index } => {
-                    let arg = if compute {
-                        self.cmp.args[param as usize]
-                    } else {
-                        self.gfx.args[param as usize]
-                    };
-                    match arg {
-                        // (with descriptor heaps the address is what is pushed: no lookup)
-                        Arg::View(va) if heaps => (vk::Buffer::null(), va, 0),
-                        Arg::View(va) => match self.buffer_at(device, va) {
-                            Some((r, offset)) => {
-                                r.buffer().map_or((vk::Buffer::null(), 0, 0), |b| {
-                                    (b.raw, b.address, offset as u32)
-                                })
-                            }
-                            None => (vk::Buffer::null(), 0, 0),
-                        },
-                        Arg::Table(base) => {
-                            let at = base as usize + index as usize * INCREMENT as usize;
-                            // SAFETY: a table of a live heap.
-                            match unsafe { descriptor::read(at) } {
-                                Desc::Cbv {
-                                    buffer,
-                                    address,
-                                    offset,
-                                    ..
-                                } => (buffer, address, offset as u32),
-                                _ => (vk::Buffer::null(), 0, 0),
-                            }
-                        }
-                        Arg::None => (vk::Buffer::null(), 0, 0),
-                    }
-                }
-            };
+    /// The slot a table at `base` starts at in the bound heap holding it (`u32::MAX`: neither).
+    fn table_slot(&self, base: u64) -> u32 {
+        let at = base as usize;
+        if (self.sampler_slots.0..self.sampler_slots.1).contains(&at) {
+            slot_index(at, self.sampler_slots)
+        } else {
+            slot_index(at, self.view_slots)
         }
-        if heaps {
-            // Each stage's address on its own (no set ties them to one buffer); none read
-            // zeros from the ring.
-            let mut addresses = found.map(|(_, a, at)| a + u64::from(at));
-            if addresses.contains(&0) {
-                let (_, address, at, ptr) = device.check(self.ring.alloc(&device.vk, 256))?;
-                // SAFETY: 256 bytes of the ring at `ptr`.
-                unsafe { std::ptr::write_bytes(ptr, 0, 256) };
-                for a in &mut addresses {
-                    if *a == 0 {
-                        *a = address + u64::from(at);
-                    }
-                }
-            }
-            let l = self.vk()?;
-            return device.check(l.user_addresses(addresses));
-        }
-        let mut buffer = vk::Buffer::null();
-        let mut address = 0;
-        let mut offsets = [0u32; 2];
-        for (i, &(b, a, at)) in found.iter().enumerate() {
-            if i == 1 && buffer != vk::Buffer::null() && b != buffer {
-                // Both stages' user data come from one buffer (one set); the pixel stage's from
-                // another is read from the first's.
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| {
-                    tracing::warn!(
-                        "user data of two stages in two buffers: the pixel stage's misread"
-                    )
-                });
-                offsets[1] = offsets[0];
-                continue;
-            }
-            if b != vk::Buffer::null() {
-                buffer = b;
-                address = a;
-            }
-            offsets[i] = at;
-        }
-        if buffer == vk::Buffer::null() {
-            let (b, a, at, _) = device.check(self.ring.alloc(&device.vk, 256))?;
-            buffer = b;
-            address = a;
-            offsets = [at, at];
-        }
-        let l = self.vk()?;
-        device.check(l.bind_user(buffer, address, offsets))
     }
+
+    /// Root parameter `param` of a bind point: a table at `base` or a view at `va`.
+    fn root_arg(&mut self, compute: bool, param: u32, table: Option<u64>, va: u64) {
+        let arg = match table {
+            Some(base) => larp_vk::RootArg::Table {
+                slot: self.table_slot(base),
+                at: base,
+            },
+            None => larp_vk::RootArg::Address(va),
+        };
+        if let Some(l) = self.vk.as_mut() {
+            l.root_arg(compute, param, arg);
+        }
+    }
+
+    /// `SetGraphicsRootSignature`, `SetComputeRootSignature`: the bind point's arguments start
+    /// unset where the signature is another.
+    fn root_signature(&mut self, compute: bool, root: Option<&ID3D12RootSignature>) {
+        let at = if compute {
+            &mut self.cmp_root
+        } else {
+            &mut self.gfx_root
+        };
+        if at.as_ref() == root {
+            return;
+        }
+        *at = root.cloned();
+        let (params, dwords) = root.map_or((0, 0), |r| {
+            (r.0.desc.params.len(), r.0.constant_dwords as usize)
+        });
+        if let Some(l) = self.vk.as_mut() {
+            l.root_signature(compute, params, dwords);
+        }
+    }
+
+    /// Root constants `values` of `param`, from dword `offset` of the parameter's.
+    fn root_constants(&mut self, compute: bool, param: u32, values: &[u32], offset: u32) {
+        let root = if compute {
+            &self.cmp_root
+        } else {
+            &self.gfx_root
+        };
+        let Some(&first) = root
+            .as_ref()
+            .and_then(|r| r.0.constants_at.get(param as usize))
+        else {
+            return;
+        };
+        if let Some(l) = self.vk.as_mut() {
+            l.root_constants(compute, param, first + offset, values);
+        }
+    }
+}
+
+/// What a list's root arguments are looked up through: the slots tables name, the buffers at
+/// root views' addresses, and the ring for root constants.
+struct Resolver<'a> {
+    device: &'a Device,
+    ring: &'a mut Ring,
+    last_buffer: &'a mut Option<(u64, u64, std::sync::Weak<Resource>)>,
+    pipeline: &'a crate::com::Common,
+}
+
+impl larp_vk::Resolve for Resolver<'_> {
+    fn table(&mut self, at: u64, index: u32, ty: vk::DescriptorType) -> larp_vk::Result<Pushed> {
+        let at = at as usize + index as usize * INCREMENT as usize;
+        // SAFETY: a table of a live heap, as D3D12 asks of the caller.
+        let desc = unsafe { descriptor::read(at) };
+        if let Desc::View {
+            kept: Some(descriptor::Kept::Buffer(b)),
+            ..
+        } = &desc
+        {
+            self.ring.held.push(b.clone());
+        }
+        Ok(slot_pushed(&desc, ty))
+    }
+
+    fn address(
+        &mut self,
+        va: u64,
+        ty: vk::DescriptorType,
+        binding: u32,
+    ) -> larp_vk::Result<Pushed> {
+        let Some((r, offset)) = buffer_at(self.device, self.last_buffer, va) else {
+            return Ok(null_pushed(ty));
+        };
+        let Some(b) = r.buffer() else {
+            return Ok(null_pushed(ty));
+        };
+        Ok(match ty {
+            vk::DescriptorType::ACCELERATION_STRUCTURE_KHR => {
+                let s = r
+                    .structure(offset, larp_vk::Level::Top)
+                    .map_err(|e| larp_vk::Error::Other(e.to_string()))?;
+                Pushed::Structure(s.raw, s.address)
+            }
+            vk::DescriptorType::UNIFORM_BUFFER => Pushed::Buffer {
+                buffer: b.raw,
+                address: b.address,
+                offset,
+                range: (b.size - offset).min(65536),
+            },
+            _ => {
+                misaligned(self.device, self.pipeline, binding, va, offset);
+                Pushed::Buffer {
+                    buffer: b.raw,
+                    address: b.address,
+                    offset,
+                    range: vk::WHOLE_SIZE,
+                }
+            }
+        })
+    }
+
+    fn upload(&mut self, bytes: u64) -> larp_vk::Result<(vk::Buffer, u64, u32, *mut u8)> {
+        self.ring.alloc(&self.device.vk, bytes)
+    }
+}
+
+/// The buffer at address `va`, and the offset there; `last` keeps the last one found (most
+/// lookups of a draw are of one buffer).
+fn buffer_at(
+    device: &Device,
+    last: &mut Option<(u64, u64, std::sync::Weak<Resource>)>,
+    va: u64,
+) -> Option<(Arc<Resource>, u64)> {
+    // (held weakly: a list holds no reference to what it names, as on D3D12, where the layer
+    // counts a buffer's references to know nothing else has it)
+    if let Some((start, end, r)) = last
+        && (*start..*end).contains(&va)
+        && let Some(r) = r.upgrade()
+    {
+        return Some((r, va - *start));
+    }
+    let (r, offset) = device.buffer_at(va)?;
+    let start = va - offset;
+    let end = start + r.buffer().map_or(0, |b| b.size);
+    *last = Some((start, end, Arc::downgrade(&r)));
+    Some((r, offset))
 }
 
 impl List {
@@ -716,12 +518,9 @@ impl List {
     /// set again at its next draw or dispatch.
     pub fn with_vk<R>(&self, f: impl FnOnce(&mut larp_vk::List) -> R) -> Option<R> {
         let mut rec = self.rec();
-        let r = f(rec.vk().ok()?);
-        rec.bound = (Bound::None, 0);
-        rec.gfx.dirty = u64::MAX;
-        rec.cmp.dirty = u64::MAX;
-        rec.gfx.user_dirty = true;
-        rec.cmp.user_dirty = true;
+        let l = rec.vk().ok()?;
+        let r = f(l);
+        l.bindings_lost();
         Some(r)
     }
 }
@@ -766,13 +565,11 @@ impl ID3D12Device {
                     samplers: layouts.sampler_bind(),
                     view_slots: (0, 0),
                     sampler_slots: (0, 0),
-                    heaps: self.0.vk.caps.descriptor_heap,
-                    gfx: Bind::default(),
-                    cmp: Bind::default(),
+                    gfx_root: None,
+                    cmp_root: None,
                     gfx_pso: None,
                     cmp_pso: None,
-                    bound: (Bound::None, 0),
-                    pushes: Vec::new(),
+                    held: [0; 2],
                     last_buffer: None,
                 }),
             })
@@ -1188,15 +985,16 @@ impl ID3D12GraphicsCommandList {
                 .ring = Some(ring);
             return Err(e);
         }
+        let layouts = &self.0.device.layouts;
+        (rec.views, rec.samplers) = (layouts.view_bind(), layouts.sampler_bind());
+        let mut l = l;
+        l.use_heaps(rec.views, rec.samplers);
         rec.vk = Some(l);
         rec.allocator = Some(allocator);
         rec.ring = ring;
         rec.open = true;
-        rec.gfx = Bind::default();
-        rec.cmp = Bind::default();
-        rec.bound = (Bound::None, 0);
-        let layouts = &self.0.device.layouts;
-        (rec.views, rec.samplers) = (layouts.view_bind(), layouts.sampler_bind());
+        (rec.gfx_root, rec.cmp_root) = (None, None);
+        rec.held = [0; 2];
         (rec.view_slots, rec.sampler_slots) = ((0, 0), (0, 0));
         rec.gfx_pso = None;
         rec.cmp_pso = None;
@@ -1375,7 +1173,10 @@ impl ID3D12GraphicsCommandList {
                     (rec.views, rec.view_slots) = (sets.view_bind(), slots);
                 }
             }
-            rec.bound = (Bound::None, 0);
+            let (views, samplers) = (rec.views, rec.samplers);
+            if let Some(l) = rec.vk.as_mut() {
+                l.use_heaps(views, samplers);
+            }
             Ok(())
         });
     }
@@ -1391,11 +1192,11 @@ impl ID3D12GraphicsCommandList {
     }
 
     pub unsafe fn SetGraphicsRootSignature<P0: Param<ID3D12RootSignature>>(&self, root: P0) {
-        self.0.rec().gfx.set_root(root.param());
+        self.0.rec().root_signature(false, root.param());
     }
 
     pub unsafe fn SetComputeRootSignature<P0: Param<ID3D12RootSignature>>(&self, root: P0) {
-        self.0.rec().cmp.set_root(root.param());
+        self.0.rec().root_signature(true, root.param());
     }
 
     pub unsafe fn SetGraphicsRoot32BitConstants(
@@ -1407,7 +1208,7 @@ impl ID3D12GraphicsCommandList {
     ) {
         // SAFETY: the caller's `count` values.
         let values = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), count as usize) };
-        self.0.rec().gfx.constants(param, values, offset);
+        self.0.rec().root_constants(false, param, values, offset);
     }
 
     pub unsafe fn SetComputeRoot32BitConstants(
@@ -1419,15 +1220,15 @@ impl ID3D12GraphicsCommandList {
     ) {
         // SAFETY: the caller's `count` values.
         let values = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), count as usize) };
-        self.0.rec().cmp.constants(param, values, offset);
+        self.0.rec().root_constants(true, param, values, offset);
     }
 
     pub unsafe fn SetGraphicsRoot32BitConstant(&self, param: u32, value: u32, offset: u32) {
-        self.0.rec().gfx.constants(param, &[value], offset);
+        self.0.rec().root_constants(false, param, &[value], offset);
     }
 
     pub unsafe fn SetComputeRoot32BitConstant(&self, param: u32, value: u32, offset: u32) {
-        self.0.rec().cmp.constants(param, &[value], offset);
+        self.0.rec().root_constants(true, param, &[value], offset);
     }
 
     pub unsafe fn SetGraphicsRootDescriptorTable(
@@ -1435,7 +1236,7 @@ impl ID3D12GraphicsCommandList {
         param: u32,
         base: D3D12_GPU_DESCRIPTOR_HANDLE,
     ) {
-        self.0.rec().gfx.set(param, Arg::Table(base.ptr));
+        self.0.rec().root_arg(false, param, Some(base.ptr), 0);
     }
 
     pub unsafe fn SetComputeRootDescriptorTable(
@@ -1443,31 +1244,31 @@ impl ID3D12GraphicsCommandList {
         param: u32,
         base: D3D12_GPU_DESCRIPTOR_HANDLE,
     ) {
-        self.0.rec().cmp.set(param, Arg::Table(base.ptr));
+        self.0.rec().root_arg(true, param, Some(base.ptr), 0);
     }
 
     pub unsafe fn SetGraphicsRootConstantBufferView(&self, param: u32, va: u64) {
-        self.0.rec().gfx.set(param, Arg::View(va));
+        self.0.rec().root_arg(false, param, None, va);
     }
 
     pub unsafe fn SetComputeRootConstantBufferView(&self, param: u32, va: u64) {
-        self.0.rec().cmp.set(param, Arg::View(va));
+        self.0.rec().root_arg(true, param, None, va);
     }
 
     pub unsafe fn SetGraphicsRootShaderResourceView(&self, param: u32, va: u64) {
-        self.0.rec().gfx.set(param, Arg::View(va));
+        self.0.rec().root_arg(false, param, None, va);
     }
 
     pub unsafe fn SetComputeRootShaderResourceView(&self, param: u32, va: u64) {
-        self.0.rec().cmp.set(param, Arg::View(va));
+        self.0.rec().root_arg(true, param, None, va);
     }
 
     pub unsafe fn SetGraphicsRootUnorderedAccessView(&self, param: u32, va: u64) {
-        self.0.rec().gfx.set(param, Arg::View(va));
+        self.0.rec().root_arg(false, param, None, va);
     }
 
     pub unsafe fn SetComputeRootUnorderedAccessView(&self, param: u32, va: u64) {
-        self.0.rec().cmp.set(param, Arg::View(va));
+        self.0.rec().root_arg(true, param, None, va);
     }
 
     pub unsafe fn IASetIndexBuffer(&self, view: Option<*const D3D12_INDEX_BUFFER_VIEW>) {
@@ -1763,9 +1564,7 @@ impl ID3D12GraphicsCommandList {
             device.check(l.execute_indirect(s.kind, s.stride, max, args, offset, counted))?;
             if compute && counted.is_some() {
                 // (the count's own program was bound in between)
-                rec.bound = (Bound::None, 0);
-                rec.cmp.dirty = u64::MAX;
-                rec.cmp.user_dirty = true;
+                l.bindings_lost();
             }
             Ok(())
         });

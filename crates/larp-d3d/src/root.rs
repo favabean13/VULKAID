@@ -885,12 +885,9 @@ pub(crate) enum User {
 /// A root signature's layout for one set of shader bindings.
 pub(crate) struct Layout {
     pub vk: Arc<larp_vk::RootLayout>,
-    /// Per root parameter, the descriptors it pushes.
-    pub pushes: Box<[Box<[Push]>]>,
-    /// The user data of the stages but the pixel stage, and of the pixel stage.
-    pub user: [User; 2],
-    /// Bytes each user data binding reads.
-    pub user_bytes: [u32; 2],
+    /// Where each root parameter's argument goes, and the user data's source
+    /// ([`larp_vk::List::flush_root`]).
+    pub map: Arc<larp_vk::RootMap>,
 }
 
 pub struct Signature {
@@ -1036,11 +1033,37 @@ impl Signature {
             layouts.sampler_layout,
             shape,
         ))?;
+        let pushes: Box<[Box<[Push]>]> = pushes.into_iter().map(Vec::into_boxed_slice).collect();
+        let map = larp_vk::RootMap {
+            targets: pushes
+                .iter()
+                .map(|p| {
+                    p.iter()
+                        .map(|p| larp_vk::Target {
+                            binding: p.binding,
+                            ty: p.ty,
+                            index: p.index,
+                        })
+                        .collect()
+                })
+                .collect(),
+            user: user.map(|u| match u {
+                User::None => larp_vk::UserFrom::None,
+                User::Constants(param) => larp_vk::UserFrom::Constants {
+                    param,
+                    first: self.constants_at[param as usize],
+                    count: match params[param as usize].kind {
+                        Kind::Constants { count, .. } => count,
+                        _ => 0,
+                    },
+                },
+                User::Cbv { param, index } => larp_vk::UserFrom::Cbv { param, index },
+            }),
+            user_bytes,
+        };
         Ok(Layout {
             vk: Arc::new(vk),
-            pushes: pushes.into_iter().map(Vec::into_boxed_slice).collect(),
-            user,
-            user_bytes,
+            map: Arc::new(map),
         })
     }
 

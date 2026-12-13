@@ -416,6 +416,8 @@ pub struct List {
     masks: (vk::PipelineStageFlags2, vk::AccessFlags2),
     /// With descriptor heaps: the heaps bound and each bind point's push data.
     pub(crate) heaps: HeapState,
+    /// Root arguments per bind point, and the heaps pipelines bind ([`List::flush_root`]).
+    pub(crate) root: crate::bind::RootState,
 }
 
 /// Push data kept per bind point: D3D12 keeps graphics and compute root arguments apart, and
@@ -681,6 +683,7 @@ impl List {
             crumbs,
             masks,
             heaps: HeapState::default(),
+            root: Default::default(),
         })
     }
 
@@ -711,6 +714,7 @@ impl List {
         self.written.clear();
         self.events = 0;
         self.heaps.disturbed();
+        self.root.reset();
         for p in self.pools.drain(..) {
             unsafe { self.device.raw.destroy_query_pool(p, None) };
         }
@@ -978,6 +982,19 @@ impl List {
     /// [`List::bind`] with the view heap of one heap and the sampler heap of another (every
     /// heap's layouts are alike: [`DescriptorHeaps::new`]).
     pub fn bind_sets(
+        &mut self,
+        pipeline: &Pipeline,
+        views: crate::descriptor::HeapBind,
+        samplers: crate::descriptor::HeapBind,
+    ) {
+        // (bound past the root arguments' bookkeeping: bound again by the next
+        // [`List::bind_root`])
+        self.root.lost();
+        self.bind_pipeline_sets(pipeline, views, samplers);
+    }
+
+    /// [`List::bind_sets`] for [`List::bind_root`].
+    pub(crate) fn bind_pipeline_sets(
         &mut self,
         pipeline: &Pipeline,
         views: crate::descriptor::HeapBind,
@@ -1818,6 +1835,7 @@ impl List {
         self.end_pass();
         let r = record(self.raw);
         self.heaps.disturbed();
+        self.root.lost();
         self.bound = None;
         self.compute_pipeline = None;
         self.draw.dirty = DIRTY_ALL;
