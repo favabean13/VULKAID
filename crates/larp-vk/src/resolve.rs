@@ -27,6 +27,7 @@ impl List {
         format: vk::Format,
         region: Option<vk::Rect2D>,
     ) -> Result<()> {
+        self.flush_barriers();
         self.crumb("ResolveSubresource");
         self.end_pass();
         if to.aspects() != vk::ImageAspectFlags::COLOR

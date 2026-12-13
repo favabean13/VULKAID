@@ -74,7 +74,9 @@ fn mapped(r: &ID3D12Resource) -> *mut u32 {
 
 /// Root parameters: 0 one constant at b0, 1 a root SRV at t0, 2 a root UAV at u0, 3 a table of
 /// one UAV at u1.
-fn root_signature(device: &ID3D12Device) -> ID3D12RootSignature {
+/// The compute test's root signature: made from its bytes, or (`direct`) from its description
+/// with the same bytes alongside (`ID3D12Device::create_root_signature`).
+fn root_signature(device: &ID3D12Device, direct: bool) -> ID3D12RootSignature {
     let range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
         NumDescriptors: 1,
@@ -136,6 +138,15 @@ fn root_signature(device: &ID3D12Device) -> ID3D12RootSignature {
         let blob = blob.unwrap();
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        if direct {
+            let versioned = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+                Version: D3D_ROOT_SIGNATURE_VERSION_1,
+                Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_0: desc },
+            };
+            let (root, made) = device.create_root_signature(&versioned).unwrap();
+            assert_eq!(made, bytes, "the bytes made alongside are those serialized");
+            return root;
+        }
         device.CreateRootSignature(0, bytes).unwrap()
     }
 }
@@ -165,7 +176,7 @@ fn compute_through(direct: bool) {
         *w = i as u32 * 3;
     }
 
-    let root = root_signature(&device);
+    let root = root_signature(&device, direct);
     let code = include_bytes!("shaders/scale.cs.spv");
     let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         pRootSignature: ManuallyDrop::new(Some(root.clone())),

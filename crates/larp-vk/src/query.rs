@@ -158,6 +158,7 @@ impl Clock {
 impl List {
     /// `BeginQuery` (occlusion; timestamps have none).
     pub fn begin_query(&mut self, heap: &QueryHeap, index: u32) {
+        self.flush_barriers();
         if heap.kind == QueryKind::Timestamp {
             return;
         }
@@ -176,6 +177,7 @@ impl List {
 
     /// `EndQuery`: an occlusion query's end, or a timestamp once the work before it is done.
     pub fn end_query(&mut self, heap: &QueryHeap, index: u32) {
+        self.flush_barriers();
         if heap.kind == QueryKind::Timestamp {
             unsafe {
                 self.device.raw.cmd_write_timestamp2(
@@ -201,6 +203,7 @@ impl List {
         to: &Buffer,
         offset: u64,
     ) {
+        self.flush_barriers();
         self.crumb("ResolveQueryData");
         self.end_pass();
         let bytes = 8 * u64::from(count);

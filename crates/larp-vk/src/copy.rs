@@ -49,6 +49,7 @@ impl List {
     /// image of another format or size): `from` in [`State::CopySource`](crate::State), `to` in
     /// `CopyDest`.
     pub fn blit(&mut self, to: &dyn Texture, from: &dyn Texture) {
+        self.flush_barriers();
         self.crumb("Blit");
         self.end_pass();
         self.transfer_write(Written::Image(to.image(), 0, 0));
@@ -98,6 +99,7 @@ impl List {
         from_sub: Subresource,
         region: Option<Box3>,
     ) -> Result<()> {
+        self.flush_barriers();
         self.crumb("CopyTextureRegion");
         self.end_pass();
         self.transfer_write(Written::Image(to.image(), to_sub.0, to_sub.1));
@@ -168,6 +170,7 @@ impl List {
         from_offset: vk::Offset3D,
         extent: vk::Extent3D,
     ) -> Result<()> {
+        self.flush_barriers();
         let texel = |t: &dyn Texture, aspect| {
             crate::format::texel(t.desc().format, aspect)
                 .ok_or_else(|| Error::Other(format!("a copy of {:?} texels", t.desc().format)))

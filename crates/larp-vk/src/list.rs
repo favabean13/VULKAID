@@ -418,6 +418,19 @@ pub struct List {
     pub(crate) heaps: HeapState,
     /// Root arguments per bind point, and the heaps pipelines bind ([`List::flush_root`]).
     pub(crate) root: crate::bind::RootState,
+    /// Barriers asked for since the last command: recorded as one, before the next command
+    /// ([`List::flush_barriers`]).
+    held: Held,
+}
+
+/// Barriers held until the next command: their stages and accesses before and after, and the
+/// image layout changes.
+#[derive(Default)]
+struct Held {
+    src: (vk::PipelineStageFlags2, vk::AccessFlags2),
+    dst: (vk::PipelineStageFlags2, vk::AccessFlags2),
+    images: Vec<vk::ImageMemoryBarrier2<'static>>,
+    any: bool,
 }
 
 /// Push data kept per bind point: D3D12 keeps graphics and compute root arguments apart, and
@@ -684,6 +697,7 @@ impl List {
             masks,
             heaps: HeapState::default(),
             root: Default::default(),
+            held: Held::default(),
         })
     }
 
@@ -715,6 +729,7 @@ impl List {
         self.events = 0;
         self.heaps.disturbed();
         self.root.reset();
+        self.held = Held::default();
         for p in self.pools.drain(..) {
             unsafe { self.device.raw.destroy_query_pool(p, None) };
         }
@@ -727,6 +742,7 @@ impl List {
     /// `Close`.
     pub fn end(&mut self) -> Result<()> {
         self.end_pass();
+        self.flush_barriers();
         self.close_events();
         self.last_crumb();
         // What the list wrote is the CPU's to read once its fence is reached, as on D3D12 (the
@@ -767,6 +783,7 @@ impl List {
         after: (vk::PipelineStageFlags2, vk::AccessFlags2),
         discarded: &[(&dyn Texture, Option<(u32, u32)>, Option<(u32, u32)>)],
     ) {
+        self.flush_barriers();
         self.end_pass();
         self.ordered_by(before, after);
         let (ss, sa) = self.supported(before.0, before.1);
@@ -840,13 +857,32 @@ impl List {
             return;
         }
         self.end_pass();
-        let (mut src, mut dst) = ((S::NONE, A::NONE), (S::NONE, A::NONE));
+        // Barriers with no command between them are recorded as one when the next command is
+        // ([`List::flush_barriers`]): their stages and accesses joined, which orders all that
+        // each orders. Two layout changes of one image are not joined: the first is recorded
+        // before the second is held.
+        for b in barriers {
+            if let Barrier::Image {
+                image,
+                before,
+                after,
+                ..
+            } = *b
+                && before.usage().2 != after.usage().2
+                && self.held.images.iter().any(|i| i.image == image.image())
+            {
+                self.flush_barriers();
+            }
+        }
+        let mut images = std::mem::take(&mut self.held.images);
+        let masks = self.masks;
+        let held = &mut self.held;
+        held.any = true;
         let mut add = |(ss, sa, _): (S, A, vk::ImageLayout),
                        (ds, da, _): (S, A, vk::ImageLayout)| {
-            src = (src.0 | ss, src.1 | sa);
-            dst = (dst.0 | ds, dst.1 | da);
+            held.src = (held.src.0 | ss, held.src.1 | sa);
+            held.dst = (held.dst.0 | ds, held.dst.1 | da);
         };
-        let mut images = Vec::new();
         for b in barriers {
             match *b {
                 Barrier::Buffer { before, after, .. } => add(before.usage(), after.usage()),
@@ -868,8 +904,8 @@ impl List {
                         add((ss, sa, old), (ds, da, new));
                         continue;
                     }
-                    let (ss, sa) = self.supported(ss, sa);
-                    let (ds, da) = self.supported(ds, da);
+                    let (ss, sa) = on_queue(masks, structure_copies(ss), sa);
+                    let (ds, da) = on_queue(masks, structure_copies(ds), da);
                     images.push(
                         vk::ImageMemoryBarrier2::default()
                             .src_stage_mask(ss)
@@ -901,6 +937,21 @@ impl List {
                 ),
             }
         }
+        self.held.images = images;
+    }
+
+    /// Records the barriers held since the last command ([`List::barrier`]), as one: called
+    /// before each command that reads or writes memory, and before the list ends or a vendor's
+    /// library records.
+    pub(crate) fn flush_barriers(&mut self) {
+        if !self.held.any {
+            return;
+        }
+        self.held.any = false;
+        let (src, dst) = (
+            std::mem::take(&mut self.held.src),
+            std::mem::take(&mut self.held.dst),
+        );
         self.ordered_by(src, dst);
         let (ss, sa) = self.supported(src.0, src.1);
         let (ds, da) = self.supported(dst.0, dst.1);
@@ -910,7 +961,7 @@ impl List {
             .dst_stage_mask(ds)
             .dst_access_mask(da);
         let some = !(ss.is_empty() && ds.is_empty());
-        if !some && images.is_empty() {
+        if !some && self.held.images.is_empty() {
             return;
         }
         let memory = if some {
@@ -920,8 +971,9 @@ impl List {
         };
         let info = vk::DependencyInfo::default()
             .memory_barriers(memory)
-            .image_memory_barriers(&images);
+            .image_memory_barriers(&self.held.images);
         unsafe { self.device.raw.cmd_pipeline_barrier2(self.raw, &info) };
+        self.held.images.clear();
     }
 
     /// Before a transfer (a copy, fill, resolve, immediate write) writes `to`: D3D12 orders a
@@ -929,6 +981,7 @@ impl List {
     /// since the last barrier that orders them wrote there, a barrier orders them (as
     /// vkd3d-proton does). Transfers into other places need none.
     pub(crate) fn transfer_write(&mut self, to: Written) {
+        self.flush_barriers();
         if self.written.len() == MOST_WRITTEN || self.written.iter().any(|w| w.meets(to)) {
             use vk::AccessFlags2 as A;
             use vk::PipelineStageFlags2 as S;
@@ -1353,6 +1406,7 @@ impl List {
 
     /// `Dispatch`.
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
+        self.flush_barriers();
         self.crumb("Dispatch");
         self.end_pass();
         unsafe { self.device.raw.cmd_dispatch(self.raw, x, y, z) };
@@ -1367,6 +1421,7 @@ impl List {
         from_offset: u64,
         bytes: u64,
     ) {
+        self.flush_barriers();
         self.crumb("CopyBufferRegion");
         self.end_pass();
         self.transfer_write(Written::buffer(to, to_offset, bytes));
@@ -1385,6 +1440,7 @@ impl List {
     /// Fills `bytes` bytes at `offset` of `buffer` with `word` (`ClearUnorderedAccessViewUint`
     /// of a raw buffer).
     pub fn fill(&mut self, buffer: &Buffer, offset: u64, bytes: u64, word: u32) {
+        self.flush_barriers();
         self.crumb("ClearUnorderedAccessViewUint");
         self.end_pass();
         self.transfer_write(Written::buffer(buffer, offset, bytes));
@@ -1418,6 +1474,7 @@ impl List {
 
     /// Opens a rendering pass on the targets, unless one is open.
     fn begin_pass(&mut self) {
+        self.flush_barriers();
         if self.rendering {
             return;
         }
@@ -1509,6 +1566,7 @@ impl List {
         value: vk::ClearValue,
         rects: &[vk::Rect2D],
     ) {
+        self.flush_barriers();
         self.end_pass();
         let whole = rects.is_empty();
         let op = |aspect| {
@@ -1707,6 +1765,7 @@ impl List {
     /// Opens the pass and sets what changed of the draw state; `false`: nothing would be
     /// drawn (no viewport).
     pub(crate) fn before_draw(&mut self) -> bool {
+        self.flush_barriers();
         if self.draw.viewport_count == 0 {
             return false;
         }
@@ -1833,6 +1892,7 @@ impl List {
     ) -> R {
         self.crumb(what);
         self.end_pass();
+        self.flush_barriers();
         let r = record(self.raw);
         self.heaps.disturbed();
         self.root.lost();
@@ -1912,6 +1972,7 @@ impl List {
         (mip, layer, aspect): (u32, u32, vk::ImageAspectFlags),
         at: vk::Offset3D,
     ) -> Result<()> {
+        self.flush_barriers();
         self.crumb("CopyTextureRegion");
         self.end_pass();
         let region = copy_region(from, footprint, (mip, layer, aspect), at)?;
@@ -1942,6 +2003,7 @@ impl List {
         from: &Buffer,
         footprint: Footprint,
     ) -> Result<()> {
+        self.flush_barriers();
         self.crumb("CopyTextureRegion");
         self.end_pass();
         let region = copy_region(to, footprint, (mip, layer, aspect), at)?;

@@ -436,12 +436,14 @@ impl List {
     /// Vulkan layout, where the library's is not the one this crate keeps for a state): the
     /// library's own commands after this may use it in any way.
     pub fn hand_over(&mut self, image: &dyn Texture, state: State, layout: vk::ImageLayout) {
+        self.flush_barriers();
         let (stage, access, old) = state.usage();
         self.handover_barrier(image, (stage, access, old), self.external_use(layout));
     }
 
     /// Takes `image` back from a vendor's library that left it in `layout`, into `state`.
     pub fn take_back(&mut self, image: &dyn Texture, layout: vk::ImageLayout, state: State) {
+        self.flush_barriers();
         let (stage, access, new) = state.usage();
         self.handover_barrier(image, self.external_use(layout), (stage, access, new));
     }

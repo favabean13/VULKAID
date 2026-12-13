@@ -18,6 +18,7 @@ impl List {
     /// buffer, in command order, as a copy writes (the buffers in
     /// [`State::CopyDest`](crate::State)).
     pub fn write_immediate(&mut self, writes: &[(&Buffer, u64, u32)]) -> Result<()> {
+        self.flush_barriers();
         self.crumb("WriteBufferImmediate");
         self.end_pass();
         for &(buffer, offset, value) in writes {

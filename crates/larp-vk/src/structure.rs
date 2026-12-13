@@ -308,6 +308,7 @@ impl List {
         scratch: u64,
         compacted: Option<(&Buffer, u64)>,
     ) -> Result<()> {
+        self.flush_barriers();
         self.crumb("BuildRaytracingAccelerationStructure");
         let device = self.device.clone();
         let accel = structures(&device)?;
@@ -348,6 +349,7 @@ impl List {
         from: &Structure,
         mode: CopyMode,
     ) -> Result<()> {
+        self.flush_barriers();
         self.crumb("CopyRaytracingAccelerationStructure");
         let device = self.device.clone();
         let accel = structures(&device)?;
@@ -372,6 +374,7 @@ impl List {
         to: &Buffer,
         offset: u64,
     ) -> Result<()> {
+        self.flush_barriers();
         if of.is_empty() {
             return Ok(());
         }
@@ -424,6 +427,7 @@ impl List {
 
     /// Structure builds and copies before what reads the structures they wrote.
     fn structure_barrier(&mut self) {
+        self.flush_barriers();
         let s = vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR;
         let barrier = [vk::MemoryBarrier2::default()
             .src_stage_mask(s)

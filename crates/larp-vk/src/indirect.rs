@@ -161,6 +161,7 @@ impl List {
         offset: u64,
         count: Option<(&Buffer, u64)>,
     ) -> Result<()> {
+        self.flush_barriers();
         if max == 0 {
             return Ok(());
         }

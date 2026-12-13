@@ -913,7 +913,10 @@ impl HasCommon for Signature {
 
 impl Signature {
     pub(crate) fn new(device: &Arc<Device>, bytes: &[u8]) -> Result<Self> {
-        let desc = RootDesc::parse(bytes)?;
+        Self::of(device, RootDesc::parse(bytes)?)
+    }
+
+    fn of(device: &Arc<Device>, desc: RootDesc) -> Result<Self> {
         let samplers = desc
             .samplers
             .iter()
@@ -1145,6 +1148,24 @@ impl ID3D12Device {
     ) -> Result<T> {
         self.0.alive()?;
         ID3D12RootSignature(Arc::new(Signature::new(&self.0.lent(), blob)?).into()).cast()
+    }
+
+    /// A root signature made from its description, and the bytes
+    /// `D3D12SerializeVersionedRootSignature` gives for it: the signature is made from the
+    /// description, not from the bytes read back.
+    ///
+    /// # Safety
+    /// `desc` points at live parameters, ranges and samplers, as D3D12 asks.
+    pub unsafe fn create_root_signature(
+        &self,
+        desc: &D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
+    ) -> Result<(ID3D12RootSignature, Vec<u8>)> {
+        self.0.alive()?;
+        // SAFETY: the caller's description.
+        let desc = unsafe { RootDesc::from_versioned(desc) }?;
+        let bytes = desc.serialize();
+        let made = Signature::of(&self.0.lent(), desc)?;
+        Ok((ID3D12RootSignature(Arc::new(made).into()), bytes))
     }
 }
 

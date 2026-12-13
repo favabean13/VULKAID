@@ -456,6 +456,13 @@ first moved onto unchanged, goes away in steps, each built, tested and played:
    arguments and records the draw under one lock.
 4. Resources and memory, queues and fences, pipelines and root signatures (no RTS0 bytes made
    and read back), then the swap chain, the menu and the SDKs; then `larp-d3d` is deleted.
+   *Root signatures done:* `larp-gpu`'s are made from their description
+   (`ID3D12Device::create_root_signature`); the bytes, which name its pipelines in the cache,
+   are made alongside and not parsed back.
+   - Barriers: a list holds the barriers asked for since its last command and records them as
+     one `vkCmdPipelineBarrier2` before the next command (their stages and accesses joined,
+     which orders all each did; two layout changes of one image are never joined). The title's
+     runs of `ResourceBarrier` calls cost the card one wait instead of one each.
 5. Then the per-draw cost that remains, which is `larp-gpu`'s own: its work for the title's
    state (tables, title memory checks, tracking), which any design has. Measured first with its
    breakdown (`LARP_PAR_PARTS=1`, `series-s-profile.cmd`) on the title, then cut where the time

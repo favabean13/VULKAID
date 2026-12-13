@@ -9,7 +9,6 @@ use std::ffi::{CStr, CString};
 use std::sync::Arc;
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
-use larp_d3d::ID3DBlob;
 use larp_d3d::*;
 use larp_d3d::PCSTR;
 
@@ -1303,51 +1302,41 @@ fn root_signature(
             },
         },
     };
-    // SAFETY: the description points at live arrays; the blob is read in
-    // full before it is released.
-    unsafe {
-        let mut blob: Option<ID3DBlob> = None;
-        let mut error: Option<ID3DBlob> = None;
-        if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
-            if let Some(error) = error {
-                let text = std::slice::from_raw_parts(
-                    error.GetBufferPointer().cast::<u8>(),
-                    error.GetBufferSize(),
-                );
-                tracing::warn!("host root signature: not serialized: {}", String::from_utf8_lossy(text));
-            }
+    // Made from the description, with its bytes (the pipelines' names) serialized alongside and
+    // not read back. (counted as `par_made(9)` counts it)
+    device.par_made(9);
+    // SAFETY: the description points at live arrays.
+    let (root, bytes) = match unsafe { device.create_root_signature(&desc) } {
+        Ok(made) => made,
+        Err(e) => {
+            tracing::warn!(error = %e, "host root signature: refused");
             return Err(e);
         }
-        let blob = blob.ok_or_else(windows::core::Error::empty)?;
-        let bytes =
-            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        // bandaid (`LARP_ROOT_SHARE=1`, off by default): one root signature object per distinct blob, so that a
-        // bind between pipelines of one layout sets no root signature and sends no argument again
-        // (`crate::draw::State::bind`: `host_roots`, `Sent::begin`). Counted: blobs met again, of them answered by
-        // another object than the first (what the sharing saves).
-        if root_share() {
-            static SHARED: std::sync::Mutex<Option<std::collections::HashMap<Vec<u8>, ID3D12RootSignature>>> =
-                std::sync::Mutex::new(None);
-            let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-            let shared = shared.get_or_insert_with(Default::default);
-            if let Some(root) = shared.get(bytes) {
-                ROOT_SHARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return Ok((root.clone(), bytes.to_vec()));
-            }
-            let root: ID3D12RootSignature = device.par_made(9).CreateRootSignature(0, bytes)?;
-            shared.insert(bytes.to_vec(), root.clone());
-            let n = ROOT_DISTINCT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if n.is_power_of_two() && n >= 64 {
-                tracing::info!(
-                    distinct = n,
-                    shared = ROOT_SHARED.load(std::sync::atomic::Ordering::Relaxed),
-                    "host root signatures: one object per distinct blob (LARP_ROOT_SHARE=1)"
-                );
-            }
-            return Ok((root, bytes.to_vec()));
+    };
+    // bandaid (`LARP_ROOT_SHARE=1`, off by default): one root signature object per distinct blob, so that a
+    // bind between pipelines of one layout sets no root signature and sends no argument again
+    // (`crate::draw::State::bind`: `host_roots`, `Sent::begin`). Counted: blobs met again, of them answered by
+    // another object than the first (what the sharing saves).
+    if root_share() {
+        static SHARED: std::sync::Mutex<Option<std::collections::HashMap<Vec<u8>, ID3D12RootSignature>>> =
+            std::sync::Mutex::new(None);
+        let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = shared.get_or_insert_with(Default::default);
+        if let Some(root) = shared.get(&bytes) {
+            ROOT_SHARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok((root.clone(), bytes));
         }
-        Ok((device.par_made(9).CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        shared.insert(bytes.clone(), root.clone());
+        let n = ROOT_DISTINCT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n.is_power_of_two() && n >= 64 {
+            tracing::info!(
+                distinct = n,
+                shared = ROOT_SHARED.load(std::sync::atomic::Ordering::Relaxed),
+                "host root signatures: one object per distinct blob (LARP_ROOT_SHARE=1)"
+            );
+        }
     }
+    Ok((root, bytes))
 }
 
 // bandaid: host objects counted where they are made (`crate::parwaits::Made`).
