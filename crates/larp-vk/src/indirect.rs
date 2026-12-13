@@ -58,14 +58,22 @@ pub(crate) struct CountDispatch {
 }
 
 impl CountDispatch {
+    /// With descriptor heaps the pipeline has no layout and reads its push constants from push
+    /// data: a pipeline made with a layout may not run in a list that binds heaps (the
+    /// extension makes the two models exclusive, and the heaps read as poison after one ran).
     fn new(device: &Device) -> Result<Self> {
         let d = &device.raw;
-        let range = [vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::COMPUTE)
-            .size(size_of::<Push>() as u32)];
-        let info = vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range);
-        let layout = unsafe { d.create_pipeline_layout(&info, None) }
-            .map_err(vk_err("vkCreatePipelineLayout"))?;
+        let heaps = device.heap.is_some();
+        let layout = if heaps {
+            vk::PipelineLayout::null()
+        } else {
+            let range = [vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .size(size_of::<Push>() as u32)];
+            let info = vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range);
+            unsafe { d.create_pipeline_layout(&info, None) }
+                .map_err(vk_err("vkCreatePipelineLayout"))?
+        };
         let code = larp_spirv::module("vk.count_dispatch")
             .ok_or_else(|| Error::Other("vk.count_dispatch is not among the modules".into()))?;
         let mut module = vk::ShaderModuleCreateInfo::default().code(code);
@@ -73,16 +81,23 @@ impl CountDispatch {
             .stage(vk::ShaderStageFlags::COMPUTE)
             .name(c"main")
             .push_next(&mut module);
-        let info = vk::ComputePipelineCreateInfo::default()
+        let mut flags = vk::PipelineCreateFlags2CreateInfoKHR::default()
+            .flags(crate::heapapi::PIPELINE_CREATE_2_DESCRIPTOR_HEAP);
+        let mut info = vk::ComputePipelineCreateInfo::default()
             .stage(stage)
             .layout(layout);
+        if heaps {
+            info = info.push_next(&mut flags);
+        }
         match unsafe { d.create_compute_pipelines(device.pipeline_cache, &[info], None) } {
             Ok(p) => Ok(Self {
                 layout,
                 pipeline: p[0],
             }),
             Err((_, e)) => {
-                unsafe { d.destroy_pipeline_layout(layout, None) };
+                if !heaps {
+                    unsafe { d.destroy_pipeline_layout(layout, None) };
+                }
                 Err(vk_err("vkCreateComputePipelines")(e))
             }
         }
@@ -91,7 +106,9 @@ impl CountDispatch {
     pub(crate) fn destroy(&self, device: &ash::Device) {
         unsafe {
             device.destroy_pipeline(self.pipeline, None);
-            device.destroy_pipeline_layout(self.layout, None);
+            if self.layout != vk::PipelineLayout::null() {
+                device.destroy_pipeline_layout(self.layout, None);
+            }
         }
     }
 }
@@ -266,16 +283,26 @@ impl List {
                         &vk::DependencyInfo::default().memory_barriers(&before),
                     );
                     d.cmd_bind_pipeline(raw, vk::PipelineBindPoint::COMPUTE, pipeline);
-                    d.cmd_push_constants(
-                        raw,
-                        layout,
-                        vk::ShaderStageFlags::COMPUTE,
-                        0,
-                        std::slice::from_raw_parts(
-                            (&raw const push).cast::<u8>(),
-                            size_of::<Push>(),
-                        ),
+                    let bytes = std::slice::from_raw_parts(
+                        (&raw const push).cast::<u8>(),
+                        size_of::<Push>(),
                     );
+                    if let Some(heap) = &device.heap {
+                        // (the push data the bound program had, whose first bytes these replace,
+                        // is pushed again below)
+                        let info = crate::heapapi::PushDataInfo {
+                            s_type: crate::heapapi::st::PUSH_DATA_INFO,
+                            p_next: std::ptr::null(),
+                            offset: 0,
+                            data: crate::heapapi::HostAddressRangeConst {
+                                address: bytes.as_ptr().cast(),
+                                size: bytes.len(),
+                            },
+                        };
+                        (heap.fns.push_data)(raw, &info);
+                    } else {
+                        d.cmd_push_constants(raw, layout, vk::ShaderStageFlags::COMPUTE, 0, bytes);
+                    }
                     d.cmd_dispatch(raw, max.div_ceil(GROUP), 1, 1);
                     d.cmd_pipeline_barrier2(
                         raw,

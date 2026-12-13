@@ -421,13 +421,21 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
   - So a host heap that cannot hold the title's slots and the layer's own regions side by side
     maps them (`larp_shader::emit::view_map`, `descriptor/host.rs` `Slots`): a title slot is
     given a host slot when the title first writes a view there, and back when its record names
-    no view any more (after the submissions that may read it). Shaders read the host slot of a
-    slot they compute from a table of one dword per title slot (`SLOT_SLOTS`, a root SRV),
-    one load per distinct index in a block; table lists already hold host slots. The strides
-    and shifts tables are indexed by host slot. On NVIDIA that is room for 652,332 of the
-    title's views at once, written anywhere in its 1,245,184 slots; the log's `host view
-    heap: title slots` lines say how many are in use. Replacement shaders that index the heap
-    by title slots are set aside then (their translation runs).
+    no view any more (after the submissions that may read it). A title slot below the room is
+    its own host slot where that is free, as on a heap that holds them all; others take free
+    host slots from the top of the room down. Shaders read the host slot of a slot they compute
+    from a table of one dword per title slot (`SLOT_SLOTS`, a root SRV), one load per distinct
+    index in a block; table lists already hold host slots. The strides and shifts tables are
+    indexed by host slot. The heap stays at 1,000,000 views on NVIDIA even with descriptor
+    heaps (1,045,551 would fit): the replacement shaders name slots of that layout (the heap
+    view at 606,783, the null slot at 999,999), and index the heap by title slots read from
+    memory, which keep their numbers below 606,782. The title had at most 65,234 views at once
+    in a world load; the log's `host view heap: title slots` lines say how many are in use.
+  - A pipeline made with a layout may not run in a list that binds descriptor heaps (the
+    extension makes the two models exclusive; the heaps read as poison afterwards): the
+    layer's own count pass for dispatches with a count buffer is a heap pipeline there, its
+    constants in push data. It ran between the batch cull's indirect dispatches, which then
+    faulted at the world load.
   - The heap path (`VK_EXT_descriptor_heap`, on where the driver has it; `LARP_VK_HEAPS=0` keeps
     the set path above): each shader-visible heap is one host-visible buffer (the card's
     mapped memory where it has some) holding the view heap, the sampler heap, the ranges the

@@ -141,8 +141,6 @@ struct File {
     heap: bool,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
-    /// It indexes the view heap (set 2) by title slots of its own.
-    view_heap: bool,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -545,10 +543,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         return Err(format!("a program of execution model {model}, named {stage}"));
     }
     let bindings = bindings(&words, kind == ShaderKind::Pixel)?;
-    let view_heap = larp_d3d::reflect::bound(&words)
-        .is_some_and(|bound| bound.iter().any(|b| b.set == 2 && b.binding == 0 && b.count == 0));
-    let file =
-        File { path: path.to_owned(), words, bindings, views: Vec::new(), heap: false, interface: None, view_heap };
+    let file = File { path: path.to_owned(), words, bindings, views: Vec::new(), heap: false, interface: None };
     Ok(((hash, stage), file))
 }
 
@@ -699,21 +694,6 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
-    // A host heap that maps the title's slots onto its own
-    // (`larp_shader::emit::view_map`) shows no view at a title slot: a
-    // replacement indexing the heap by one reads another's.
-    crate::descriptor::host::probe_view_limit();
-    if file.view_heap && larp_shader::emit::view_map() {
-        REFUSED.fetch_add(1, Relaxed);
-        tracing::warn!(
-            hash,
-            stage,
-            file = %file.path.display(),
-            "shader replacement refused: it indexes the view heap by title slots, which this host heap maps onto its \
-             own; the translation is used"
-        );
-        return None;
-    }
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {

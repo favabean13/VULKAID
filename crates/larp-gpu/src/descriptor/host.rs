@@ -74,6 +74,9 @@ pub(crate) struct HostHeap {
     virt_null: u32,
     title_null: u32,
     slots: Option<std::sync::Arc<Slots>>,
+    /// With [`Slots`]: a slot of a heap of its own, never shader-visible,
+    /// that takes the views of title slots no host slot was left for.
+    sink: Option<(ID3D12DescriptorHeap, usize)>,
     sampler: bool,
     /// View heaps: the title memory the raw view at the first dynamic slot
     /// shows, its first address and its end (both 0: no view), and under
@@ -289,13 +292,12 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
-        let views = if fits(UNCAPPED_VIEWS) {
-            UNCAPPED_VIEWS
-        } else {
-            // The most the host takes (NVIDIA: 1,045,551 with descriptor heaps).
-            let most = larp_vk::DescriptorHeaps::most_views(host.device.vk());
-            if (PORTABLE_VIEWS..UNCAPPED_VIEWS).contains(&most) && fits(most) { most } else { PORTABLE_VIEWS }
-        };
+        // Not the most the host takes below that (NVIDIA: 1,045,551 with
+        // descriptor heaps): the replacement shaders name the slots of a
+        // heap of `PORTABLE_VIEWS` (the heap view at 606,783, the null slot
+        // at 999,999), and the title uses far fewer slots at once than its
+        // slots there ([`Slots`]).
+        let views = if fits(UNCAPPED_VIEWS) { UNCAPPED_VIEWS } else { PORTABLE_VIEWS };
         // A host heap that cannot hold the title's slots and the layer's
         // regions side by side gives the title's slots host slots only where
         // the title writes a view ([`Slots`]); shaders read the host slot of
@@ -334,9 +336,9 @@ const STAGED: u32 = 1 << 18;
 /// `size` slots whose last one is null. The slot there is null too, what
 /// an index a shader computes into the heap past the title's reads
 /// (`larp_shader::emit::set_view_title_limit`); the single slots and
-/// the staged views follow it, then the sink ([`HostHeap::sink`]).
+/// the staged views follow it.
 pub(super) fn title_end(size: u32) -> u32 {
-    size.saturating_sub(3 + SINGLES + STAGED)
+    size.saturating_sub(2 + SINGLES + STAGED)
 }
 
 /// The title's view slots on a host heap that cannot hold them all
@@ -346,9 +348,15 @@ pub(super) fn title_end(size: u32) -> u32 {
 pub(crate) struct Slots {
     /// Per title slot, its host slot plus one (0: none).
     host: Box<[std::sync::atomic::AtomicU32]>,
-    /// The host slots for the title's: below `end` (the title's null
-    /// slot); from `next` on never handed out, and those given back.
-    next: std::sync::atomic::AtomicU32,
+    /// The host slots for the title's, below `end` (the title's null slot):
+    /// per host slot, the title slot it is plus one (0: free). A title slot
+    /// below `end` is its own host slot where that is free, as it is on a
+    /// heap that holds every title slot: the replacement shaders index the
+    /// heap by title slots read from memory there. Others take free host
+    /// slots from `end` down (`cursor`, the lowest such slot looked at
+    /// yet), and those given back (`free`).
+    owner: Box<[std::sync::atomic::AtomicU32]>,
+    cursor: std::sync::atomic::AtomicU32,
     free: Mutex<Vec<u32>>,
     end: u32,
     /// In use now, the most ever, and title views left without one.
@@ -375,19 +383,32 @@ impl Slots {
         }
     }
 
-    /// A host slot for a title's, if one is left.
-    fn take(&self) -> Option<u32> {
-        use std::sync::atomic::Ordering::Relaxed;
-        let slot = match self.free.lock().unwrap_or_else(|e| e.into_inner()).pop() {
-            Some(slot) => slot,
-            None => {
-                let slot = self.next.fetch_add(1, Relaxed);
-                if slot >= self.end {
-                    self.next.store(self.end, Relaxed);
-                    return None;
-                }
-                slot
+    /// A host slot for title slot `index`, if one is left: its own where
+    /// that is free.
+    fn take(&self, index: u32) -> Option<u32> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+        let claim = |slot: u32| self.owner[slot as usize].compare_exchange(0, index + 1, AcqRel, Relaxed).is_ok();
+        let slot = 'found: {
+            if index < self.end && claim(index) {
+                break 'found index;
             }
+            loop {
+                let given = self.free.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                match given {
+                    Some(slot) if claim(slot) => break 'found slot,
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+            let mut at = self.cursor.load(Acquire);
+            while at > 0 {
+                match self.cursor.compare_exchange(at, at - 1, AcqRel, Acquire) {
+                    Ok(_) if claim(at - 1) => break 'found at - 1,
+                    Ok(_) => at -= 1,
+                    Err(now) => at = now,
+                }
+            }
+            return None;
         };
         let used = self.used.fetch_add(1, Relaxed) + 1;
         let most = self.most.fetch_max(used, Relaxed);
@@ -402,12 +423,17 @@ impl Slots {
 /// A host slot a title slot gave back, handed out again when dropped: once
 /// the submissions running when it was given back have finished
 /// (`crate::host::retire`).
-struct Freed(std::sync::Arc<Slots>, u32);
+struct Freed(std::sync::Arc<Slots>, u32, u32);
 
 impl Drop for Freed {
     fn drop(&mut self) {
-        self.0.used.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        self.0.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.1);
+        let Freed(slots, slot, index) = self;
+        slots.used.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        slots.owner[*slot as usize].store(0, std::sync::atomic::Ordering::Release);
+        // (A title slot's own is kept for it: the free ones are others'.)
+        if slot != index {
+            slots.free.lock().unwrap_or_else(|e| e.into_inner()).push(*slot);
+        }
     }
 }
 
@@ -589,7 +615,8 @@ impl HostHeap {
                 );
                 std::sync::Arc::new(Slots {
                     host: (0..count).map(none).collect(),
-                    next: Default::default(),
+                    owner: (0..title_null).map(none).collect(),
+                    cursor: std::sync::atomic::AtomicU32::new(title_null),
                     free: Mutex::default(),
                     end: title_null,
                     used: Default::default(),
@@ -598,6 +625,23 @@ impl HostHeap {
                     table,
                 })
             });
+        let sink = slots.as_ref().and_then(|_| {
+            // SAFETY: plain heap creation.
+            let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
+                host.device.par_made(6).CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })
+            };
+            // SAFETY: a live heap.
+            made.ok().map(|heap| {
+                let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+                (heap, at)
+            })
+        });
+        // (no sink, no map: the title's slots past the room read null)
+        let slots = slots.filter(|_| sink.is_some());
         let virt_null = if slots.is_some() { count } else { title_null };
         let (dynamic, dynamic_base) = if sampler { (0, count) } else { (SINGLES, virt_null + 1) };
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
@@ -614,6 +658,7 @@ impl HostHeap {
             virt_null,
             title_null,
             slots,
+            sink,
             sampler,
             heap_view: Default::default(),
             made: Made::new(count as usize),
@@ -1699,7 +1744,12 @@ impl HostHeap {
     /// Where slot `index` is written: a title slot's host slot, given now if
     /// it has none (a view is written there), or the sink if none is left.
     pub(crate) fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        self.at(self.host_slot(index, true).unwrap_or_else(|| self.sink()))
+        match (self.host_slot(index, true), &self.sink) {
+            (Some(slot), _) => self.at(slot),
+            (None, Some((_, at))) => D3D12_CPU_DESCRIPTOR_HANDLE { ptr: *at },
+            // (not reached: there are no `Slots` without a sink)
+            (None, None) => self.at(self.title_null),
+        }
     }
 
     /// [`HostHeap::cpu`] for a null written in slot `index`: none for a
@@ -1713,12 +1763,6 @@ impl HostHeap {
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu + slot as usize * self.step as usize,
         }
-    }
-
-    /// The host slot that takes the views of title slots no host slot was
-    /// left for: written, never read (the one before the last null slot).
-    fn sink(&self) -> u32 {
-        self.title_null + 1 + SINGLES + STAGED
     }
 
     /// The host slot of slot `index` (`make`: a title slot with none is
@@ -1736,7 +1780,7 @@ impl HostHeap {
         if had != 0 || !make {
             return had.checked_sub(1);
         }
-        let Some(slot) = slots.take() else {
+        let Some(slot) = slots.take(index) else {
             if slots.refused.fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(
                     room = slots.end,
@@ -1752,8 +1796,7 @@ impl HostHeap {
             }
             Err(had) => {
                 // (Another thread gave it one first.)
-                slots.used.fetch_sub(1, Relaxed);
-                slots.free.lock().unwrap_or_else(|e| e.into_inner()).push(slot);
+                drop(Freed(slots.clone(), slot, index));
                 Some(had - 1)
             }
         }
@@ -1776,7 +1819,7 @@ impl HostHeap {
         slots.show(index, self.title_null);
         write_shift(self.shifts.as_ref().map(|s| &*s.2), slot, 0);
         self.write_stride(slot, 0);
-        crate::host::retire(Freed(slots.clone(), slot));
+        crate::host::retire(Freed(slots.clone(), slot, index));
     }
 
     /// Host slot `slot`'s element stride in the table of strides.
