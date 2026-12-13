@@ -262,7 +262,13 @@ pub struct Device {
     pub(crate) crumb_lists: Mutex<Vec<std::sync::Weak<crate::breadcrumbs::Shared>>>,
     /// With breadcrumbs on: pipelines' names by raw handle ([`Device::name_pipeline`]).
     pub(crate) pipeline_names: Mutex<std::collections::HashMap<u64, String>>,
+    /// The root layouts whose user data sets read each ring buffer ([`Device::ring_gone`]).
+    rings: Mutex<RingReaders>,
 }
+
+/// Each ring buffer's readers: the user data sets of the root layouts that read it.
+type RingReaders =
+    std::collections::HashMap<vk::Buffer, Vec<std::sync::Weak<Mutex<crate::root::UserSets>>>>;
 
 /// A device opened ([`Device::open`]).
 struct Opened {
@@ -929,6 +935,7 @@ impl Device {
                     validation_errors,
                     crumb_lists: Mutex::default(),
                     pipeline_names: Mutex::default(),
+                    rings: Mutex::default(),
                 }))
             }
             Err(e) => {
@@ -1379,6 +1386,27 @@ impl Device {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(pipeline.as_raw(), name.to_owned());
+        }
+    }
+
+    /// A root layout's user data sets have one for `ring` ([`crate::RootLayout::user_set`]).
+    pub(crate) fn ring_used(&self, ring: vk::Buffer, sets: &Arc<Mutex<crate::root::UserSets>>) {
+        let mut rings = self.rings.lock().unwrap_or_else(|e| e.into_inner());
+        let readers = rings.entry(ring).or_default();
+        readers.retain(|r| r.strong_count() > 0);
+        readers.push(Arc::downgrade(sets));
+    }
+
+    /// Buffer `ring` is destroyed: the sets that read it are spare (its handle may name another
+    /// buffer next, which they must not be found for).
+    pub(crate) fn ring_gone(&self, ring: vk::Buffer) {
+        let readers = self
+            .rings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&ring);
+        for sets in readers.into_iter().flatten().filter_map(|r| r.upgrade()) {
+            sets.lock().unwrap_or_else(|e| e.into_inner()).forget(ring);
         }
     }
 

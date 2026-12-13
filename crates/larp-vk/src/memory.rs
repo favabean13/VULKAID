@@ -351,6 +351,8 @@ impl Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
+        // (a user data set read it: not found for the next buffer given its handle)
+        self.device.ring_gone(self.raw);
         unsafe { self.device.raw.destroy_buffer(self.raw, None) };
     }
 }

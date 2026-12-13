@@ -652,6 +652,8 @@ impl List {
         unsafe { self.device.raw.begin_command_buffer(self.raw, &info) }
             .map_err(vk_err("vkBeginCommandBuffer"))?;
         self.bound = None;
+        // (a ring of the last recording may be gone, and its handle another buffer's now)
+        self.user_cache = None;
         self.colors.clear();
         self.depth = None;
         self.rendering = false;

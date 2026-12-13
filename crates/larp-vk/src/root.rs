@@ -72,12 +72,29 @@ pub struct RootLayout {
     pub set0_layout: vk::DescriptorSetLayout,
     pub set1_layout: vk::DescriptorSetLayout,
     pub layout: vk::PipelineLayout,
-    /// Set 0 for each ring buffer the user data is read from, and the pools they are from (each
-    /// twice the last's sets).
-    user_sets: Mutex<(
-        HashMap<vk::Buffer, vk::DescriptorSet>,
-        Vec<vk::DescriptorPool>,
-    )>,
+    /// Set 0 for each ring buffer the user data is read from ([`RootLayout::user_set`]).
+    user_sets: Arc<Mutex<UserSets>>,
+}
+
+/// A root layout's sets 0, by the ring buffer each reads; the pools they are from (each twice
+/// the last's sets); and the sets of rings destroyed since, written again for the next ring.
+/// A ring's set goes when its buffer does ([`crate::Device::ring_gone`]): Vulkan gives a new
+/// buffer the handle of one destroyed, and a set found by that handle would read the old
+/// buffer's freed memory.
+#[derive(Default)]
+pub(crate) struct UserSets {
+    sets: HashMap<vk::Buffer, vk::DescriptorSet>,
+    pools: Vec<vk::DescriptorPool>,
+    spare: Vec<vk::DescriptorSet>,
+}
+
+impl UserSets {
+    /// `ring` is destroyed: its set is spare.
+    pub(crate) fn forget(&mut self, ring: vk::Buffer) {
+        if let Some(set) = self.sets.remove(&ring) {
+            self.spare.push(set);
+        }
+    }
 }
 
 /// The sets of a root layout's first pool of user data sets.
@@ -205,15 +222,15 @@ impl RootLayout {
             set0_layout,
             set1_layout,
             layout,
-            user_sets: Mutex::new((HashMap::new(), Vec::new())),
+            user_sets: Arc::default(),
         })
     }
 
-    /// Set 0 with the user data read from `ring` (made once per ring buffer); each draw binds
-    /// it at the offset of its user data.
+    /// Set 0 with the user data read from `ring` (made once per ring buffer, while it lives);
+    /// each draw binds it at the offset of its user data.
     pub fn user_set(&self, ring: vk::Buffer) -> Result<vk::DescriptorSet> {
         let mut held = self.user_sets.lock().unwrap_or_else(|e| e.into_inner());
-        let (sets, pools) = &mut *held;
+        let UserSets { sets, pools, spare } = &mut *held;
         if let Some(&s) = sets.get(&ring) {
             return Ok(s);
         }
@@ -224,7 +241,12 @@ impl RootLayout {
                 .set_layouts(&layouts);
             unsafe { self.device.raw.allocate_descriptor_sets(&info) }.map(|s| s[0])
         };
-        let set = match pools.last().map(|&p| allocate(p)) {
+        // (a spare set's ring is destroyed, so no list that may still run reads the set)
+        let set = match spare
+            .pop()
+            .map(Ok)
+            .or_else(|| pools.last().map(|&p| allocate(p)))
+        {
             Some(Ok(set)) => set,
             Some(Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL))
             | None => {
@@ -269,6 +291,8 @@ impl RootLayout {
             .collect();
         unsafe { self.device.raw.update_descriptor_sets(&writes, &[]) };
         sets.insert(ring, set);
+        drop(held);
+        self.device.ring_used(ring, &self.user_sets);
         Ok(set)
     }
 }
@@ -276,8 +300,8 @@ impl RootLayout {
 impl Drop for RootLayout {
     fn drop(&mut self) {
         unsafe {
-            let held = self.user_sets.get_mut().unwrap_or_else(|e| e.into_inner());
-            for &pool in &held.1 {
+            let held = self.user_sets.lock().unwrap_or_else(|e| e.into_inner());
+            for &pool in &held.pools {
                 self.device.raw.destroy_descriptor_pool(pool, None);
             }
             self.device.raw.destroy_pipeline_layout(self.layout, None);

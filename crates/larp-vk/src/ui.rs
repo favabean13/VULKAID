@@ -95,6 +95,14 @@ struct UiTexture {
 /// What a frame's commands use, kept until the frame's set comes round again.
 #[derive(Default)]
 struct Frame {
+    /// The upload buffer the frame's vertices, indices, user data and texels are written into,
+    /// one after another from the start: kept from one turn of the set to the next, and made
+    /// again larger when a frame outgrows it (rather than a buffer and its memory made for
+    /// each upload, each present).
+    arena: Option<Buffer>,
+    /// The bytes of the arena used so far this frame.
+    used: u64,
+    /// Arenas a frame outgrew, kept until the set comes round (lists of the frame read them).
     buffers: Vec<Buffer>,
     /// Textures destroyed in the frame, with their slots: the slots are emptied and used again
     /// only when the frame's set comes round (lists of earlier frames still read them: the heap
@@ -103,6 +111,10 @@ struct Frame {
 }
 
 const USER_BYTES: u64 = 256;
+/// Each upload starts on this many bytes: enough for a buffer's offset of any use.
+const UPLOAD_ALIGN: u64 = 256;
+/// The least size of an arena.
+const ARENA_LEAST: u64 = 64 << 10;
 
 pub struct Ui {
     device: Arc<Device>,
@@ -150,6 +162,7 @@ impl Ui {
         self.frame = (self.frame + 1) % self.frames.len();
         let f = &mut self.frames[self.frame];
         f.buffers.clear();
+        f.used = 0;
         for (slot, t) in f.retired.drain(..) {
             self.heaps.null_views(slot, 1);
             self.free.push(slot);
@@ -220,19 +233,40 @@ impl Ui {
         Ok(&self.pipelines.last().expect("pushed").1)
     }
 
-    /// Bytes on an upload buffer of the current frame's set.
-    fn upload(&mut self, bytes: &[u8]) -> Result<&Buffer> {
-        let b = Buffer::committed(
-            &self.device,
-            HeapKind::Upload,
-            (bytes.len() as u64).max(256),
-        )?;
-        // SAFETY: the buffer is new; no queue has it yet.
-        let m = unsafe { b.mapped() }.ok_or_else(|| Error::Other("an unmapped upload".into()))?;
-        m[..bytes.len()].copy_from_slice(bytes);
+    /// Bytes on the current frame's upload arena: the buffer and the offset they start at.
+    fn upload(&mut self, bytes: &[u8]) -> Result<(vk::Buffer, u64)> {
         let f = &mut self.frames[self.frame];
-        f.buffers.push(b);
-        Ok(f.buffers.last().expect("pushed"))
+        let need = bytes.len() as u64;
+        let at = f.used.next_multiple_of(UPLOAD_ALIGN);
+        let fits = f.arena.as_ref().is_some_and(|a| at + need <= a.size);
+        let at = if fits {
+            at
+        } else {
+            let grown = f.arena.as_ref().map_or(0, |a| a.size * 2);
+            let size = need.max(grown).max(ARENA_LEAST).next_power_of_two();
+            let arena = Buffer::committed(&self.device, HeapKind::Upload, size)?;
+            if let Some(old) = f.arena.replace(arena) {
+                f.buffers.push(old);
+            }
+            0
+        };
+        let a = f.arena.as_ref().expect("made");
+        // SAFETY: the frame's set, whose last frame has finished; the range is not yet used in
+        // this frame.
+        let m = unsafe { a.mapped() }.ok_or_else(|| Error::Other("an unmapped upload".into()))?;
+        m[at as usize..(at + need) as usize].copy_from_slice(bytes);
+        f.used = at + need;
+        Ok((a.raw, at))
+    }
+
+    /// The current frame's upload buffer `raw` ([`Ui::upload`]'s).
+    fn uploaded(&self, raw: vk::Buffer) -> &Buffer {
+        let f = &self.frames[self.frame];
+        f.arena
+            .iter()
+            .chain(&f.buffers)
+            .find(|b| b.raw == raw)
+            .expect("uploaded this frame")
     }
 
     /// `ImTextureStatus_WantCreate`: a texture of `pixels` (rows of `width` texels, packed), made
@@ -373,13 +407,9 @@ impl Ui {
                 .ok_or_else(|| Error::Other("too few texels for a menu texture".into()))?;
             staged[r * packed..r * packed + row].copy_from_slice(src);
         }
-        let staging = self.upload(&staged)?.raw;
+        let (staging, at) = self.upload(&staged)?;
         // (found again by its handle: `upload` borrowed the renderer)
-        let staging = self.frames[self.frame]
-            .buffers
-            .iter()
-            .find(|b| b.raw == staging)
-            .expect("just uploaded");
+        let staging = self.uploaded(staging);
         let t = &self.textures[&id];
         list.copy_buffer_to_image(
             &t.image,
@@ -391,7 +421,7 @@ impl Ui {
             },
             staging,
             Footprint {
-                offset: 0,
+                offset: at,
                 row_pitch: packed as u32,
                 width,
                 height,
@@ -461,13 +491,11 @@ impl Ui {
             at += USER_BYTES as usize;
         }
         let vertex_bytes = vertices.len() as u64;
-        let vb = self.upload(&vertices)?.raw;
-        let ib = self.upload(&indices)?.raw;
-        let ub = self.upload(&user)?.raw;
+        let (vb, vb_at) = self.upload(&vertices)?;
+        let (ib, ib_at) = self.upload(&indices)?;
+        let (ub, ub_at) = self.upload(&user)?;
         self.pipeline(target.format)?;
-        let buffers = &self.frames[self.frame].buffers;
-        let find = |raw| buffers.iter().find(|b| b.raw == raw).expect("uploaded");
-        let (vb, ib, ub) = (find(vb), find(ib), find(ub));
+        let (vb, ib, ub) = (self.uploaded(vb), self.uploaded(ib), self.uploaded(ub));
         let pipeline = &self
             .pipelines
             .iter()
@@ -485,13 +513,13 @@ impl Ui {
             max_depth: 1.0,
         }]);
         list.bind(pipeline, &self.heaps);
-        list.set_vertex_buffers(0, &[Some((vb, 0, vertex_bytes, 20))]);
-        list.set_index_buffer(Some((ib, 0, vk::IndexType::UINT16)));
+        list.set_vertex_buffers(0, &[Some((vb, vb_at, vertex_bytes, 20))]);
+        list.set_index_buffer(Some((ib, ib_at, vk::IndexType::UINT16)));
         let (mut base_vertex, mut base_index, mut n) = (0u32, 0u32, 0u64);
         let mut missing = 0;
         for l in frame.lists {
             for c in l.commands {
-                let at = n * USER_BYTES;
+                let at = ub_at + n * USER_BYTES;
                 n += 1;
                 if !self.textures.contains_key(&c.texture) {
                     missing += 1;

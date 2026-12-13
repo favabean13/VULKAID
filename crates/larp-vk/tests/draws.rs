@@ -493,3 +493,54 @@ fn draw_state_outlives_pipeline_and_pass_changes() {
     assert!(!texels.iter().any(|&t| t == RED || t == GREEN), "\n{pic}");
     common::no_validation_errors(&d);
 }
+
+#[test]
+fn a_destroyed_rings_user_data_set_is_written_again_for_the_next_ring() {
+    // Vulkan may give a new buffer the handle of one destroyed: the user data set made for the
+    // old ring must not be found for the new one, whose draw would read the old one's freed
+    // memory (the menu's panel, drawn from a new upload buffer each frame, flickered so).
+    let Some(mut s) = setup() else { return };
+    let rgba8 = s.target.desc.format;
+    let pipeline = Pipeline::graphics(
+        &s.d,
+        &s.root,
+        &GraphicsDesc {
+            vertex: Some(triangle_vs()),
+            pixel: Some(color_ps()),
+            targets: &[rgba8],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let draw = |s: &mut Setup, user: &Buffer| {
+        s.list.set_targets(&[Some(&s.rtv)], None);
+        s.whole_viewport();
+        s.list.bind(&pipeline, &s.heaps);
+        s.list.set_root(user, 0, &[], &[], &[]).unwrap();
+        s.list.draw(3, 1, 0, 0);
+    };
+    let red = ring(&s.d, &[([1.0, 0.0, 0.0, 1.0], 0.5)]);
+    draw(&mut s, &red);
+    let red_set = s.root.user_set(red.raw).unwrap();
+    s.list.end().unwrap();
+    let done = larp_vk::Fence::new(&s.d, 0).unwrap();
+    s.d.queue(larp_vk::QueueKind::Graphics)
+        .submit(&s.d, &[s.list.raw], &[], &[(&done, 1)])
+        .unwrap();
+    assert!(
+        done.wait(1, Some(std::time::Duration::from_secs(30)))
+            .unwrap()
+    );
+    drop(red);
+    // The red ring's set is spare: the next ring's, written for it (the drivers that give a
+    // destroyed buffer's handle again would otherwise find it, still reading the red ring; the
+    // validation layer gives each buffer a handle of its own, so it is asked for this way).
+    let green = ring(&s.d, &[([0.0, 1.0, 0.0, 1.0], 0.5)]);
+    assert_eq!(s.root.user_set(green.raw).unwrap(), red_set);
+    s.list.begin().unwrap();
+    draw(&mut s, &green);
+    let (d, texels) = s.finish();
+    let pic = picture(&texels);
+    assert_eq!(at(&texels, 0, 0), GREEN, "\n{pic}");
+    common::no_validation_errors(&d);
+}
