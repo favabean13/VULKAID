@@ -92,11 +92,38 @@ pub enum Pushed {
 /// A root layout's bindings mapped onto push data and the heaps (with descriptor heaps).
 pub(crate) struct RootHeap {
     pub mappings: Box<[crate::heapapi::SetAndBindingMapping]>,
-    /// Each set-1 binding, the offset of its entry in push data, and whether the entry is a
-    /// card address (else a heap slot's index), sorted by binding.
-    pub pushed: Box<[(u32, u32, bool)]>,
+    /// Each set-1 binding, the offset of its entry in push data, and what the entry holds,
+    /// sorted by binding.
+    pub pushed: Box<[(u32, u32, Word)]>,
     /// The bytes of push data the layout reads.
     pub push_bytes: u32,
+}
+
+/// What a set-1 entry of push data holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Word {
+    /// A card address (a buffer's or a structure's).
+    Address,
+    /// A slot of the view heap.
+    View,
+    /// A slot of the sampler heap.
+    Sampler,
+}
+
+impl Word {
+    /// The entry of a null descriptor with `views` and `samplers` bound: their zeros, or their
+    /// spare slot.
+    pub(crate) fn null(
+        self,
+        views: &crate::descriptor::HeapBind,
+        samplers: &crate::descriptor::HeapBind,
+    ) -> u64 {
+        match self {
+            Self::Address => views.zeros,
+            Self::View => u64::from(views.spare),
+            Self::Sampler => u64::from(samplers.spare),
+        }
+    }
 }
 
 /// Where each stage's user data address is in push data.
@@ -371,7 +398,7 @@ impl RootLayout {
                 mode.props.max_push_data_size
             )));
         }
-        let mut pushed: Vec<(u32, u32, bool)> = set1
+        let mut pushed: Vec<(u32, u32, Word)> = set1
             .iter()
             .enumerate()
             .map(|(i, &(binding, ty))| {
@@ -381,15 +408,19 @@ impl RootLayout {
                     vk::DescriptorType::STORAGE_BUFFER
                         | vk::DescriptorType::ACCELERATION_STRUCTURE_KHR
                 ) && shape.indexed.contains(&binding);
-                let by_address = pushed_as_address(ty) && !indexed;
-                mappings.push(if by_address {
-                    M::push_address(1, binding, at)
+                let word = if pushed_as_address(ty) && !indexed {
+                    Word::Address
                 } else if ty == vk::DescriptorType::SAMPLER {
-                    M::push_index(1, binding, at, mode.sampler_stride)
+                    Word::Sampler
                 } else {
-                    M::push_index(1, binding, at, mode.view_stride)
+                    Word::View
+                };
+                mappings.push(match word {
+                    Word::Address => M::push_address(1, binding, at),
+                    Word::Sampler => M::push_index(1, binding, at, mode.sampler_stride),
+                    Word::View => M::push_index(1, binding, at, mode.view_stride),
                 });
-                (binding, at, by_address)
+                (binding, at, word)
             })
             .collect();
         // (by binding, for the lookup at each push)

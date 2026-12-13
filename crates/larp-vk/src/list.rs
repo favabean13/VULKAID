@@ -449,6 +449,9 @@ pub(crate) struct HeapState {
     /// The bind point whose push data the command buffer holds (none after push constants or
     /// a vendor's recording).
     owner: Option<usize>,
+    /// Each bind point's root layout (its address) and view heap zeros that its data's entries
+    /// are for.
+    layout: [(usize, u64); 2],
 }
 
 impl Default for HeapState {
@@ -458,6 +461,7 @@ impl Default for HeapState {
             data: [[0; PUSH_WORDS]; 2],
             used: [0; 2],
             owner: None,
+            layout: [(0, 0); 2],
         }
     }
 }
@@ -473,6 +477,7 @@ impl HeapState {
     pub(crate) fn disturbed(&mut self) {
         self.owner = None;
         self.bound = None;
+        self.layout = [(0, 0); 2];
     }
 }
 
@@ -1073,6 +1078,18 @@ impl List {
                 }
                 let at = point_index(pipeline.bind_point);
                 heaps.used[at] = root.push_bytes;
+                // Another layout's (or other heaps') words are not this one's: each entry
+                // starts null, and every argument is applied again.
+                let key = (std::ptr::from_ref(root) as usize, views.zeros);
+                if heaps.layout[at] != key {
+                    heaps.layout[at] = key;
+                    let data = &mut heaps.data[at];
+                    for &(_, offset, kind) in &root.pushed {
+                        data[offset as usize / 8] = kind.null(&views, &samplers);
+                    }
+                    heaps.owner = None;
+                    self.root.layout_changed(at);
+                }
                 if heaps.owner != Some(at) {
                     self.push_data(at, 0, root.push_bytes);
                 }
@@ -1280,16 +1297,12 @@ impl List {
             let (views, samplers) = self.heaps.bound.unwrap_or_default();
             let data = &mut self.heaps.data[at];
             let (mut from, mut to) = (u32::MAX, 0);
-            for &(binding, ty, p) in pushed {
+            for &(binding, _, p) in pushed {
                 let Ok(found) = heap.pushed.binary_search_by_key(&binding, |e| e.0) else {
                     continue;
                 };
-                let (_, offset, by_address) = heap.pushed[found];
-                let spare = if ty == vk::DescriptorType::SAMPLER {
-                    samplers.spare
-                } else {
-                    views.spare
-                };
+                let (_, offset, kind) = heap.pushed[found];
+                let by_address = kind == crate::root::Word::Address;
                 // (what the mapping reads, whatever was pushed: an index is never taken for an
                 // address, nor the other way; descriptors by handle are the sets' alone, and
                 // null here)
@@ -1299,8 +1312,7 @@ impl List {
                     } if by_address && address != 0 => address + offset,
                     P::Structure(_, address) if by_address && address != 0 => address,
                     P::Slot(n) if !by_address && n != u32::MAX => u64::from(n),
-                    _ if by_address => views.zeros,
-                    _ => u64::from(spare),
+                    _ => kind.null(&views, &samplers),
                 };
                 let w = offset as usize / 8;
                 if data[w] != word {

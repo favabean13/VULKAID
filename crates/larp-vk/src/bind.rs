@@ -116,6 +116,14 @@ impl RootState {
         }
     }
 
+    /// Bind point `at`'s push data was made null for another layout: its arguments are applied
+    /// again.
+    pub(crate) fn layout_changed(&mut self, at: usize) {
+        let p = &mut self.points[at];
+        p.dirty = u64::MAX;
+        p.user_dirty = true;
+    }
+
     /// Every argument forgotten, as a new recording begins.
     pub(crate) fn reset(&mut self) {
         self.points = Default::default();
@@ -273,6 +281,9 @@ impl List {
             let arg = p.args.get(i).copied().unwrap_or_default();
             for t in targets.iter() {
                 let pushed = match arg {
+                    // (with descriptor heaps an unset argument reads null, not what an earlier
+                    // one left in its entry)
+                    RootArg::None if heaps => Pushed::Slot(u32::MAX),
                     RootArg::None => continue,
                     RootArg::Table { slot, .. } if heaps && table_by_slot(t.ty) => {
                         Pushed::Slot(if slot == u32::MAX {
@@ -285,7 +296,10 @@ impl List {
                         Ok(p) => p,
                         Err(e) => {
                             failed = Err(e);
-                            continue;
+                            if !heaps {
+                                continue;
+                            }
+                            Pushed::Slot(u32::MAX)
                         }
                     },
                     RootArg::Address(a)
@@ -297,7 +311,10 @@ impl List {
                         Ok(p) => p,
                         Err(e) => {
                             failed = Err(e);
-                            continue;
+                            if !heaps {
+                                continue;
+                            }
+                            Pushed::Slot(u32::MAX)
                         }
                     },
                 };
