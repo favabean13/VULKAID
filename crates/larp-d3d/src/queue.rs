@@ -148,6 +148,41 @@ impl Queue {
     }
 }
 
+/// The Vulkan queue for a new D3D12 queue of `kind`: one no live D3D12 queue has (the kind's
+/// first, then its spare queues). D3D12's queues run apart: one may wait at a fence another
+/// signals only later, which on one Vulkan queue stops both for good (the queue stands at the
+/// wait, and what would signal it is behind it). Only where the family has no queue left do two
+/// share one, said once.
+fn own_queue(
+    device: &larp_vk::Device,
+    kind: QueueKind,
+    made: &[std::sync::Weak<Queue>],
+) -> larp_vk::Queue {
+    let taken: Vec<vk::Queue> = made
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .filter(|q| q.kind == kind)
+        .map(|q| q.vk.raw)
+        .collect();
+    let first = device.queue(kind);
+    if let Some(q) = std::iter::once(first)
+        .chain(device.spare(kind))
+        .find(|q| !taken.contains(&q.raw))
+    {
+        return q.clone();
+    }
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            ?kind,
+            queues = taken.len() + 1,
+            "D3D12 queues of one kind share a Vulkan queue (the family has no more): a wait \
+             for a fence another of them signals later stops them both (said once)"
+        );
+    }
+    first.clone()
+}
+
 impl ID3D12Device {
     pub unsafe fn CreateCommandQueue<T: Interface>(
         &self,
@@ -163,12 +198,15 @@ impl ID3D12Device {
             t => return Err(invalid(format!("queue type {t}"))),
         };
         let timeline = self.0.check(larp_vk::Fence::new(&self.0.vk, 0))?;
+        // The kind's queues made, under their lock until this one is among them.
+        let mut queues = self.0.queues.lock().unwrap_or_else(|e| e.into_inner());
+        let vk = own_queue(&self.0.vk, kind, &queues);
         let queue = Arc::new(Queue {
             common: Common::default(),
             device: self.0.arc(),
             desc,
             kind,
-            vk: self.0.vk.queue(kind).clone(),
+            vk,
             timeline,
             state: Mutex::new(QState {
                 value: 0,
@@ -177,11 +215,9 @@ impl ID3D12Device {
                 init_lists: Vec::new(),
             }),
         });
-        self.0
-            .queues
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(Arc::downgrade(&queue));
+        queues.retain(|q| q.strong_count() > 0);
+        queues.push(Arc::downgrade(&queue));
+        drop(queues);
         ID3D12CommandQueue(queue.into()).cast()
     }
 

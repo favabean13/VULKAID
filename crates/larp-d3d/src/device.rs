@@ -286,6 +286,10 @@ pub fn use_pipeline_cache(data: Vec<u8>) {
     *PIPELINE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = data;
 }
 
+/// Vulkan queues opened beside each kind's first, for the D3D12 queues made past the first of
+/// their kind: an NVIDIA card's graphics family has 16, its compute family 8.
+const SPARE_QUEUES: u32 = 4;
+
 pub fn device_options() -> larp_vk::DeviceOptions {
     #[cfg(windows)]
     let mut o = larp_vk::DeviceOptions::for_display(raw_window_handle::RawDisplayHandle::Windows(
@@ -295,6 +299,12 @@ pub fn device_options() -> larp_vk::DeviceOptions {
     #[cfg(not(windows))]
     let mut o = larp_vk::DeviceOptions::headless();
     o.validation |= crate::debug::VALIDATION.load(Ordering::Relaxed);
+    // Each D3D12 queue past the first of its kind runs on a Vulkan queue of its own where the
+    // family has one (`CreateCommandQueue`).
+    o.spare_queues = larp_vk::SpareQueues {
+        graphics: SPARE_QUEUES,
+        compute: SPARE_QUEUES,
+    };
     o.breadcrumbs |= crate::debug::BREADCRUMBS.load(Ordering::Relaxed);
     let asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
     o.extra_instance_extensions.extend(asked.0.iter().cloned());

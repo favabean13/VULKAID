@@ -700,3 +700,46 @@ fn a_list_released_while_its_submission_runs_keeps_its_commands() {
         "validation errors (printed above)"
     );
 }
+
+#[test]
+fn a_queue_waits_for_a_fence_another_queue_of_its_kind_signals_later() {
+    let Some(device) = device() else { return };
+    // Two direct queues on one Vulkan queue would stop for good here: the device must have a
+    // second queue of the graphics family (lavapipe has one queue).
+    if device.vk().spare(larp_vk::QueueKind::Graphics).is_empty() {
+        eprintln!("skipped: the device has one graphics queue");
+        return;
+    }
+    let make = || -> ID3D12CommandQueue {
+        unsafe {
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+        }
+        .unwrap()
+    };
+    let (first, second) = (make(), make());
+    let gate: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    let done: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    unsafe {
+        // The first waits for what the second signals only afterwards.
+        first.Wait(&gate, 1).unwrap();
+        first.Signal(&done, 1).unwrap();
+        second.Signal(&gate, 1).unwrap();
+        let start = std::time::Instant::now();
+        while done.GetCompletedValue() < 1 {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "the first queue still waits: the two share a Vulkan queue"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    drop((first, second));
+    assert_eq!(
+        device.vk().validation_errors(),
+        0,
+        "validation errors (printed above)"
+    );
+}
