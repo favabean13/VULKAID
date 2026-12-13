@@ -381,7 +381,11 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     (`link::dual_source`), as Vulkan reads the second source.
   - A root SRV or UAV whose offset in its buffer is off `minStorageBufferOffsetAlignment` (16 on
     NVIDIA; D3D12 asks 4) is read from below by the program; such a binding is said once per
-    pipeline and binding, by name. Not yet mended where it is ours.
+    pipeline and binding, by name. The first it named was ours: the indirect clamp's output
+    slots were packed 12 bytes apart, so one at 24 was written from 16 and the dispatches it
+    drove read their group counts shifted (the card was lost some 45 s into the world's load,
+    in the same dispatches every run). A list's indirect slots are on 256 bytes now, and the
+    clamp's sources rebased past 4 GiB too.
     A pipeline the cache lacks takes the driver some 2 s to compile (one worker); the cache is
     saved every 30 s while the title is held at its menu for them, once when the hold ends, every
     2 minutes in play and at the end, so a first start closed early keeps what it compiled. Every

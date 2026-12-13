@@ -356,7 +356,7 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource,
     let base = unsafe { src.GetGPUVirtualAddress() };
     let (src_gpu, args_offset) = match src_offset.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
         Some(_) => (base, src_offset as u32),
-        None => (base + src_offset, 0),
+        None => ((base + src_offset) & !255, ((base + src_offset) & 255) as u32),
     };
     if !src_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
         return false;
@@ -449,7 +449,8 @@ fn record_clamp_at(
             let Some(rebased) = src_base.checked_add(src_offset) else {
                 return false;
             };
-            (rebased, 0)
+            // (a root view's address on 256 bytes, the rest in the constants: see `indirect_slot`)
+            (rebased & !255, (rebased & 255) as u32)
         }
     };
     let (count_gpu, has_count, count_offset) = match count {
@@ -465,7 +466,7 @@ fn record_clamp_at(
                     let Some(rebased) = base.checked_add(off) else {
                         return false;
                     };
-                    (rebased, 1u32, 0u32)
+                    (rebased & !255, 1u32, (rebased & 255) as u32)
                 }
             }
         }

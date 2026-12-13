@@ -11649,7 +11649,11 @@ impl HostList {
     /// where an earlier execution of the list fetches. The buffer and the
     /// offset.
     pub(crate) fn indirect_slot(&self, size: u64) -> Option<(ID3D12Resource, u64)> {
-        let at = self.deferred().indirect_used;
+        // On 256 bytes: the clamp writes the slot through a root UAV, which a Vulkan device
+        // binds only on its storage buffer alignment (16 on NVIDIA, 256 at most); a slot after
+        // two 12-byte dispatch records, at 24, was written from 16, and the dispatches it
+        // drove ran with groups shifted from the next words.
+        let at = self.deferred().indirect_used.next_multiple_of(256);
         let buffer = self.indirect_scratch(at.checked_add(size)?)?;
         self.deferred().indirect_used = at + size;
         Some((buffer, at))
