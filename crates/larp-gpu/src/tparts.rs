@@ -61,7 +61,7 @@ const NAMES: [&str; PARTS] = [
     "draw, draw_indexed, execute_indirect (with their bind)",
     "dispatch (with its bind)",
     "heap_buffers (with the pass where made inside)",
-    "the driver's draw/dispatch/indirect calls",
+    "larp-vk recording: queued binds, root flush and each draw/dispatch/indirect (Sent::run)",
     "whole translation of deferred lists",
     "list_entry where the forecast hit",
     "list_entry where it missed",

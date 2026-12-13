@@ -445,13 +445,24 @@ first moved onto unchanged, goes away in steps, each built, tested and played:
    addresses and root constants set per bind point, applied by `flush_root`). *Done:*
    `larp-d3d`'s lists only turn handles into slots.
 2. Descriptors: `larp-gpu` writes Vulkan views into the heaps without D3D12 view descriptions.
+   *Done:* the title's view words become a `larp_vk::TexView` (format, view type, levels,
+   layers, component mapping) in `larp-gpu` (`descriptor/host.rs`, `tex_view`), and buffer views
+   bytes and a format (`byteviews.rs`). With descriptor heaps, a shader-visible slot is encoded
+   from that description (`View::Image`, `View::Texel`): no `VkImageView` or `VkBufferView` is
+   made, looked up in the resource's view cache or kept, for the game's views or the layer's.
+   The set path still makes each view once per resource, as before.
 3. Draws, dispatches and indirect execution: `larp-gpu` binds, flushes and draws on the
-   `larp-vk` list.
+   `larp-vk` list. *Done:* `Sent::run` applies the queued heaps, root signatures, pipelines and
+   arguments and records the draw under one lock.
 4. Resources and memory, queues and fences, pipelines and root signatures (no RTS0 bytes made
    and read back), then the swap chain, the menu and the SDKs; then `larp-d3d` is deleted.
 5. Then the per-draw cost that remains, which is `larp-gpu`'s own: its work for the title's
    state (tables, title memory checks, tracking), which any design has. Measured first with its
-   breakdown (`LARP_PAR_PARTS=1`) on the title, then cut where the time is.
+   breakdown (`LARP_PAR_PARTS=1`, `series-s-profile.cmd`) on the title, then cut where the time
+   is. The line "bandaid translation parts" splits it: `State::bind` and its table walk are
+   `larp-gpu`'s Xbox-side work; "larp-vk recording" is everything `Sent::run` does for each
+   draw, dispatch, mesh draw and indirect execution; "views created" and "view slots made from
+   records" are the descriptor writes of step 2.
 
   - Next: the game on Windows 11 (an NVIDIA, AMD or Intel card with a Vulkan 1.3 driver), with
     `larp translate --pipelines` over the game's shaders first.

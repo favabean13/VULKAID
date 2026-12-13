@@ -27,7 +27,7 @@ use crate::device::Device;
 use crate::error::{Error, Result, vk_err};
 use crate::heapapi::{self as h, HeapMode};
 use crate::structure::Structure;
-use crate::view::{BufferView, ImageView};
+use crate::view::{BufferView, ImageView, ViewDesc};
 
 /// The kinds of view a view heap slot may hold (and ray-tracing structures, where the device
 /// has ray queries).
@@ -73,6 +73,38 @@ pub enum View {
     },
     /// A ray-tracing structure (an SRV of `RAYTRACING_ACCELERATION_STRUCTURE`).
     Structure(Arc<Structure>),
+    /// A texture SRV (`storage` false) or UAV by its description, with no Vulkan view: what
+    /// descriptor heaps encode ([`DescriptorHeaps::writes_described`]). Made by [`View::image`].
+    Image {
+        image: vk::Image,
+        desc: ViewDesc,
+        storage: bool,
+    },
+    /// A typed buffer SRV or UAV by its description: `range` bytes at card address `address`
+    /// as `format`, with no Vulkan view. Descriptor heaps only.
+    Texel {
+        format: vk::Format,
+        address: u64,
+        range: u64,
+        storage: bool,
+    },
+}
+
+impl View {
+    /// A texture view of `image` as `desc` says, by description ([`View::Image`]); refused if
+    /// it does not fit the image's levels and layers.
+    pub fn image(
+        image: &dyn crate::memory::Texture,
+        desc: ViewDesc,
+        storage: bool,
+    ) -> Result<Self> {
+        crate::view::check(image, &desc)?;
+        Ok(Self::Image {
+            image: image.image(),
+            desc,
+            storage,
+        })
+    }
 }
 
 impl std::fmt::Debug for View {
@@ -90,6 +122,22 @@ impl std::fmt::Debug for View {
                 ..
             } => write!(f, "Bytes({:#x}+{offset}, {range})", address),
             Self::Structure(s) => write!(f, "Structure({:#x})", s.address),
+            Self::Image {
+                image,
+                desc,
+                storage,
+            } => {
+                write!(f, "Image({image:?}, {desc:?}, storage {storage})")
+            }
+            Self::Texel {
+                format,
+                address,
+                range,
+                storage,
+            } => write!(
+                f,
+                "Texel({address:#x}, {range}, {format:?}, storage {storage})"
+            ),
         }
     }
 }
@@ -445,6 +493,16 @@ impl DescriptorHeaps {
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                     .buffer_info(&buffers)
             }
+            View::Image { .. } | View::Texel { .. } => {
+                tracing::warn!(
+                    slot,
+                    ?view,
+                    "a view by description in a descriptor set: null"
+                );
+                write
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&images)
+            }
             View::Structure(s) => {
                 structures = [s.raw];
                 structure = structure.acceleration_structures(&structures);
@@ -457,6 +515,13 @@ impl DescriptorHeaps {
         };
         let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         unsafe { self.device.raw.update_descriptor_sets(&[write], &[]) };
+    }
+
+    /// Whether views are written from their descriptions (descriptor heaps): [`View::Image`]
+    /// and [`View::Texel`] then stand for texture and typed buffer views, with no Vulkan view
+    /// made. Without, they are written as null views.
+    pub fn writes_described(&self) -> bool {
+        self.memory.is_some()
     }
 
     /// Null views in slots `from..from + n`.
@@ -742,78 +807,50 @@ impl HeapMemory {
 
     /// Slot `slot` of the view region as `view` describes.
     fn write_view(&self, device: &Device, slot: u32, view: &View) {
-        let mode = device.heap_mode();
-        let dst = h::HostAddressRange {
-            // SAFETY: a slot of the region (the caller bounds it).
-            address: unsafe { self.views.at.add(slot as usize * self.views.stride) }.cast(),
-            size: self.views.stride,
-        };
-        let mut texel = h::TexelBufferDescriptorInfo {
-            s_type: h::st::TEXEL_BUFFER_DESCRIPTOR_INFO,
-            p_next: std::ptr::null(),
-            format: vk::Format::UNDEFINED,
-            address_range: h::DeviceAddressRange::default(),
-        };
         let range: h::DeviceAddressRange;
-        let mut usage = vk::ImageViewUsageCreateInfo::default();
-        let mut view_info: vk::ImageViewCreateInfo<'static>;
-        let mut image = h::ImageDescriptorInfo {
-            s_type: h::st::IMAGE_DESCRIPTOR_INFO,
-            p_next: std::ptr::null(),
-            p_view: std::ptr::null(),
-            layout: vk::ImageLayout::GENERAL,
-        };
         let (ty, data) = match view {
             View::Null => {
-                // SAFETY: the null's bytes, a slot's size at most.
+                // SAFETY: a slot of the region (the caller bounds it); the null's bytes, a
+                // slot's size at most.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         self.null.as_ptr(),
-                        dst.address.cast::<u8>(),
+                        self.views.at.add(slot as usize * self.views.stride),
                         self.null.len(),
                     )
                 };
                 return;
             }
             View::Sampled(v) | View::Storage(v) => {
-                let storage = matches!(view, View::Storage(_));
-                usage.usage = if storage {
-                    vk::ImageUsageFlags::STORAGE
-                } else {
-                    vk::ImageUsageFlags::SAMPLED
-                };
-                view_info = v.create_info();
-                view_info.p_next = (&raw const usage).cast();
-                image.p_view = (&raw const view_info).cast();
-                let ty = if storage {
-                    vk::DescriptorType::STORAGE_IMAGE
-                } else {
-                    vk::DescriptorType::SAMPLED_IMAGE
-                };
-                (
-                    ty,
-                    h::ResourceDescriptorData {
-                        image: &raw const image,
-                    },
-                )
+                self.write_image(
+                    device,
+                    slot,
+                    v.create_info(),
+                    matches!(view, View::Storage(_)),
+                );
+                return;
+            }
+            &View::Image {
+                image,
+                ref desc,
+                storage,
+            } => {
+                self.write_image(device, slot, crate::view::info_of(image, desc), storage);
+                return;
+            }
+            &View::Texel {
+                format,
+                address,
+                range,
+                storage,
+            } => {
+                self.write_texel(device, slot, format, address, range, storage);
+                return;
             }
             View::UniformTexel(v) | View::StorageTexel(v) => {
-                texel.format = v.format;
-                texel.address_range = h::DeviceAddressRange {
-                    address: v.address,
-                    size: v.range,
-                };
-                let ty = if matches!(view, View::StorageTexel(_)) {
-                    vk::DescriptorType::STORAGE_TEXEL_BUFFER
-                } else {
-                    vk::DescriptorType::UNIFORM_TEXEL_BUFFER
-                };
-                (
-                    ty,
-                    h::ResourceDescriptorData {
-                        texel_buffer: &raw const texel,
-                    },
-                )
+                let storage = matches!(view, View::StorageTexel(_));
+                self.write_texel(device, slot, v.format, v.address, v.range, storage);
+                return;
             }
             View::Bytes {
                 address,
@@ -845,17 +882,108 @@ impl HeapMemory {
                 )
             }
         };
+        self.encode(device, slot, ty, data);
+    }
+
+    /// Slot `slot` of the view region as an image descriptor of the view `info` describes (its
+    /// usage added here): no Vulkan view is made.
+    fn write_image(
+        &self,
+        device: &Device,
+        slot: u32,
+        mut info: vk::ImageViewCreateInfo<'static>,
+        storage: bool,
+    ) {
+        let (usage, ty) = if storage {
+            (
+                vk::ImageUsageFlags::STORAGE,
+                vk::DescriptorType::STORAGE_IMAGE,
+            )
+        } else {
+            (
+                vk::ImageUsageFlags::SAMPLED,
+                vk::DescriptorType::SAMPLED_IMAGE,
+            )
+        };
+        let usage = vk::ImageViewUsageCreateInfo::default().usage(usage);
+        info.p_next = (&raw const usage).cast();
+        let image = h::ImageDescriptorInfo {
+            s_type: h::st::IMAGE_DESCRIPTOR_INFO,
+            p_next: std::ptr::null(),
+            p_view: (&raw const info).cast(),
+            layout: vk::ImageLayout::GENERAL,
+        };
+        self.encode(
+            device,
+            slot,
+            ty,
+            h::ResourceDescriptorData {
+                image: &raw const image,
+            },
+        );
+    }
+
+    /// Slot `slot` of the view region as a typed buffer descriptor of `range` bytes at
+    /// `address` as `format`: no Vulkan view is made.
+    fn write_texel(
+        &self,
+        device: &Device,
+        slot: u32,
+        format: vk::Format,
+        address: u64,
+        range: u64,
+        storage: bool,
+    ) {
+        let texel = h::TexelBufferDescriptorInfo {
+            s_type: h::st::TEXEL_BUFFER_DESCRIPTOR_INFO,
+            p_next: std::ptr::null(),
+            format,
+            address_range: h::DeviceAddressRange {
+                address,
+                size: range,
+            },
+        };
+        let ty = if storage {
+            vk::DescriptorType::STORAGE_TEXEL_BUFFER
+        } else {
+            vk::DescriptorType::UNIFORM_TEXEL_BUFFER
+        };
+        self.encode(
+            device,
+            slot,
+            ty,
+            h::ResourceDescriptorData {
+                texel_buffer: &raw const texel,
+            },
+        );
+    }
+
+    /// Writes one resource descriptor of type `ty` into view slot `slot`.
+    fn encode(
+        &self,
+        device: &Device,
+        slot: u32,
+        ty: vk::DescriptorType,
+        data: h::ResourceDescriptorData,
+    ) {
+        let dst = h::HostAddressRange {
+            // SAFETY: a slot of the region (the caller bounds it).
+            address: unsafe { self.views.at.add(slot as usize * self.views.stride) }.cast(),
+            size: self.views.stride,
+        };
         let info = h::ResourceDescriptorInfo {
             s_type: h::st::RESOURCE_DESCRIPTOR_INFO,
             p_next: std::ptr::null(),
             ty,
             data,
         };
-        // SAFETY: one description, whose pointers are to locals alive here, and one range in
-        // the heap's mapping.
-        let r = unsafe { (mode.fns.write_resources)(device.raw.handle(), 1, &info, &dst) };
+        // SAFETY: one description, whose pointers are to the caller's locals, alive through the
+        // call, and one range in the heap's mapping.
+        let r = unsafe {
+            (device.heap_mode().fns.write_resources)(device.raw.handle(), 1, &info, &dst)
+        };
         if r != vk::Result::SUCCESS {
-            tracing::warn!(?r, slot, ?view, "a view descriptor was not written");
+            tracing::warn!(?r, slot, ?ty, "a view descriptor was not written");
         }
     }
 }

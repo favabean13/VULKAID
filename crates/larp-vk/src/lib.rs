@@ -82,4 +82,4 @@ pub use structure::{
 };
 pub use swapchain::{BackBuffer, Hdr10Metadata, Surface, Swapchain, SwapchainDesc};
 pub use ui::{Ui, UiCommand, UiFormat, UiFrame, UiList, UiVertex};
-pub use view::{BufferView, ImageView, ViewDesc, ViewUse};
+pub use view::{BufferView, IDENTITY_MAPPING, ImageView, TexView, ViewDesc, ViewUse};

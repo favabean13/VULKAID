@@ -1535,16 +1535,8 @@ impl HostHeap {
                 },
             },
         };
-        // SAFETY: a slot of our heap and a live buffer covering the range.
-        unsafe {
-            host.device.CreateUnorderedAccessView(
-                buffer,
-                None::<&ID3D12Resource>,
-                Some(&desc),
-                self.cpu(index),
-            );
-            crate::shows::wrote(self.cpu(index), Some(buffer), "as a root view's raw buffer view")
-        };
+        crate::byteviews::uav(&host.device, buffer, &desc, 4, self.cpu(index));
+        crate::shows::wrote(self.cpu(index), Some(buffer), "as a root view's raw buffer view");
         self.set_shift(index, 0);
         self.keep_shown(index, buffer);
     }
@@ -2903,11 +2895,13 @@ fn buffer_uav(
         return None;
     }
     let host = host()?;
-    // SAFETY: a live buffer and a slot of our heap.
-    unsafe {
-        host.device
-            .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
+    // The bytes of an element, as `buffer_view_ok` took them.
+    let bytes = match () {
+        () if raw => 4,
+        () if stride > 0 => u64::from(stride),
+        () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
+    crate::byteviews::uav(&host.device, &shadow.buffer, &desc, bytes, at);
     crate::shows::wrote(at, Some(&shadow.buffer), "as an unordered buffer view");
     #[cfg(feature = "diagnostics")]
     made_how(
@@ -2972,6 +2966,89 @@ pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize,
         }
     }
     ok
+}
+
+/// The texture view the title's view words say (format, dimension, then the dimension's
+/// members from dword 4 for a shader view, 2 for an unordered access view), as larp-vk takes
+/// one; `None` for a dimension that is not a texture's.
+fn tex_view(words: &[u32; 10], unordered: bool) -> Option<larp_vk::TexView> {
+    use larp_vk::vk::ImageViewType as T;
+    let w = |i: usize| words[i];
+    let (dim, mips, layers) = if unordered {
+        let mip = (w(2), 1);
+        match w(1) {
+            2 => (T::TYPE_1D, mip, (0, 1)),
+            3 => (T::TYPE_1D_ARRAY, mip, (w(3), w(4))),
+            4 => (T::TYPE_2D, mip, (0, 1)),
+            5 => (T::TYPE_2D_ARRAY, mip, (w(3), w(4))),
+            // (a storage view of a 3D texture is of all its slices)
+            8 => (T::TYPE_3D, mip, (0, 1)),
+            _ => return None,
+        }
+    } else {
+        let mips = (w(4), w(5));
+        match w(1) {
+            2 => (T::TYPE_1D, mips, (0, 1)),
+            3 => (T::TYPE_1D_ARRAY, mips, (w(6), w(7))),
+            4 => (T::TYPE_2D, mips, (0, 1)),
+            5 => (T::TYPE_2D_ARRAY, mips, (w(6), w(7))),
+            6 => (T::TYPE_2D, (0, 1), (0, 1)),
+            7 => (T::TYPE_2D_ARRAY, (0, 1), (w(4), w(5))),
+            8 => (T::TYPE_3D, mips, (0, 1)),
+            9 => (T::CUBE, mips, (0, 6)),
+            10 => (T::CUBE_ARRAY, mips, (w(6), w(7).saturating_mul(6))),
+            _ => return None,
+        }
+    };
+    Some(larp_vk::TexView {
+        format: w(0),
+        dim,
+        mips,
+        layers,
+        mapping: if unordered { larp_vk::IDENTITY_MAPPING } else { w(2) },
+        used: if unordered { larp_vk::ViewUse::Storage } else { larp_vk::ViewUse::Sampled },
+    })
+}
+
+/// Writes the texture view of `texture` the title's words say (format in the host's numbering)
+/// into the slot `at`, as larp-vk takes it: in the host's view heap, encoded from the
+/// description with no Vulkan view made ([`larp_d3d::descriptor::write_texture`]). A null
+/// description (the whole texture) goes through the host's own view making. False: refused.
+fn texture_view(texture: &ID3D12Resource, words: Option<&[u32; 10]>, unordered: bool, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    let Some(view) = words.and_then(|w| tex_view(w, unordered)) else {
+        let Some(host) = host() else { return false };
+        // SAFETY: a live texture and a slot of our heap; a null description or the title's.
+        unsafe {
+            if unordered {
+                let desc = words.map(uav_from_words);
+                host.device
+                    .CreateUnorderedAccessView(texture, None::<&ID3D12Resource>, desc.as_ref().map(std::ptr::from_ref), at)
+            } else {
+                let desc = words.map(srv_from_words);
+                host.device.CreateShaderResourceView(texture, desc.as_ref().map(std::ptr::from_ref), at)
+            }
+        };
+        return true;
+    };
+    // SAFETY: a slot of our heap.
+    match unsafe { larp_d3d::descriptor::write_texture(at, texture, &view) } {
+        Ok(()) => true,
+        Err(e) => {
+            once!(error = %e, ?view, "texture view: refused, left null");
+            false
+        }
+    }
+}
+
+/// Host-layout words as the view descriptions they are.
+fn srv_from_words(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    // SAFETY: 40 bytes in the host's layout.
+    unsafe { std::ptr::from_ref(words).cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>().read_unaligned() }
+}
+
+fn uav_from_words(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    // SAFETY: 40 bytes in the host's layout.
+    unsafe { std::ptr::from_ref(words).cast::<D3D12_UNORDERED_ACCESS_VIEW_DESC>().read_unaligned() }
 }
 
 /// A view's description as dwords.
@@ -3264,19 +3341,15 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false, copy.casts()) {
                     return None;
                 }
-                if let Some(d) = &desc
-                    && !in_texture(texture, &view_words(d), 4, false)
+                let words = desc.as_ref().map(view_words);
+                if let Some(w) = &words
+                    && !in_texture(texture, w, 4, false)
                 {
                     return None;
                 }
-                // SAFETY: a live texture and a slot of our heap.
-                unsafe {
-                    device.CreateShaderResourceView(
-                        texture,
-                        desc.as_ref().map(std::ptr::from_ref),
-                        at,
-                    )
-                };
+                if !texture_view(texture, words.as_ref(), false, at) {
+                    return None;
+                }
                 crate::shows::wrote(at, Some(texture), "as a shader view of an object");
                 Some((Some(texture.clone()), 0))
             } else if let (Some((data, len)), Some(desc)) =
@@ -3331,20 +3404,15 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true, &[]) {
                 return None;
             }
-            if let Some(d) = &desc
-                && !in_texture(texture, &view_words(d), 2, true)
+            let words = desc.as_ref().map(view_words);
+            if let Some(w) = &words
+                && !in_texture(texture, w, 2, true)
             {
                 return None;
             }
-            // SAFETY: a live texture and a slot of our heap.
-            unsafe {
-                device.CreateUnorderedAccessView(
-                    texture,
-                    None::<&ID3D12Resource>,
-                    desc.as_ref().map(std::ptr::from_ref),
-                    at,
-                )
-            };
+            if !texture_view(texture, words.as_ref(), true, at) {
+                return None;
+            }
             crate::shows::wrote(at, Some(texture), "as an unordered view of an object");
             Some((Some(texture.clone()), 0))
         }
@@ -3426,7 +3494,7 @@ fn make_event_found(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     found: Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
-    let host = host()?;
+    host()?;
     let (hosted, words) = match found {
         Ok(found) => found,
         Err(_miss) => {
@@ -3448,15 +3516,15 @@ fn make_event_found(
         return None;
     };
     let mut desc = srv_desc(&words);
-    if !fits(texture, Some(&mut desc.Format), false, &[]) || !in_texture(texture, &view_words(&desc), 4, false) {
+    let fit = fits(texture, Some(&mut desc.Format), false, &[]);
+    let words = view_words(&desc);
+    if !fit || !in_texture(texture, &words, 4, false) || !texture_view(texture, Some(&words), false, at) {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
     }
     #[cfg(feature = "diagnostics")]
     crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });
-    // SAFETY: a live texture and a slot of our heap.
-    unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
     Some((Some(texture.clone()), hosted))
 }

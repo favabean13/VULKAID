@@ -271,7 +271,7 @@ fn slot_pushed(desc: &Desc, ty: vk::DescriptorType) -> Pushed {
                 range,
             },
             V::Structure(s) => Pushed::Structure(s.raw, s.address),
-            V::Null => null_pushed(ty),
+            V::Null | V::Image { .. } | V::Texel { .. } => null_pushed(ty),
         },
         &Desc::Cbv {
             buffer,

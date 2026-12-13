@@ -2068,6 +2068,7 @@ impl Sent {
     /// Applies what is pending, then records `f` (a draw or dispatch), under the list's one
     /// lock.
     fn run(&mut self, list: &HostList, f: impl FnOnce(&mut larp_d3d::list::Direct<'_>)) {
+        let _vk = crate::tparts::part(crate::tparts::DRIVER_DRAW);
         let p = &mut self.pending;
         list.list.direct(|d| {
             if let Some(heaps) = p.heaps.take() {
@@ -7055,9 +7056,7 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
-            let _driver = crate::tparts::part(crate::tparts::DRIVER_DRAW);
             self.sent.run(list, |d| d.draw(count, instances, from, first_instance));
-            drop(_driver);
             if hud.is_some() {
                 scissors(list, &self.scissors);
             }
@@ -7241,9 +7240,7 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
-            let _driver = crate::tparts::part(crate::tparts::DRIVER_DRAW);
             self.sent.run(list, |d| d.draw_indexed(indices, instances, first, base, first_instance));
-            drop(_driver);
             if hud.is_some() {
                 scissors(list, &self.scissors);
                 viewports(list, &self.viewports);
@@ -7474,7 +7471,6 @@ impl State {
         });
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
-        let _driver = crate::tparts::part(crate::tparts::DRIVER_DRAW);
         self.sent.run(list, |d| {
             if let Some(((param, dword), signature)) = &parts {
                 for part in 0..crate::indirect::SPLIT {
@@ -7497,7 +7493,6 @@ impl State {
         if let Some(((param, _), _)) = &parts {
             self.sent.forget(true, *param);
         }
-        drop(_driver);
         // bandaid (counted with `LARP_PAR_WAITS`): what one execution could have done with the one before.
         if crate::parwaits::on() {
             let adjacent = hostcalls::ADJACENT.get();

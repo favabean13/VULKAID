@@ -12,7 +12,7 @@ use crate::format::ViewFormat;
 use crate::memory::Texture;
 
 /// What a view is for: the usage its format must support.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ViewUse {
     /// A shader-resource view.
     Sampled,
@@ -55,44 +55,169 @@ pub struct ImageView {
     swizzle: vk::ComponentMapping,
 }
 
+/// A texture view as a title describes it: the format as DXGI numbers it (0: the image's own),
+/// the view type, first mip and layer and how many of each (`u32::MAX`: to the end), D3D12's
+/// component mapping (3 bits a component), and what for. [`TexView::resolve`] makes it a
+/// [`ViewDesc`] of an image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TexView {
+    pub format: u32,
+    pub dim: vk::ImageViewType,
+    pub mips: (u32, u32),
+    pub layers: (u32, u32),
+    pub mapping: u32,
+    pub used: ViewUse,
+}
+
+/// The identity component mapping, D3D12's `D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING`.
+pub const IDENTITY_MAPPING: u32 = 0x1688;
+
+impl TexView {
+    /// The view of `texture` this describes: its format (a depth format's depth aspect unless a
+    /// depth-stencil view; a format the image does not cast to: the image's own), its mapping
+    /// over the format's own swizzle (sampled views only), and counts to the end made counts.
+    pub fn resolve(&self, texture: &dyn Texture) -> ViewDesc {
+        let d = texture.desc();
+        let image_format = d.format;
+        let own = || crate::format::ViewFormat {
+            format: image_format,
+            aspect: if crate::format::is_depth(image_format) {
+                if self.used == ViewUse::Depth {
+                    texture.aspects()
+                } else {
+                    vk::ImageAspectFlags::DEPTH
+                }
+            } else {
+                vk::ImageAspectFlags::COLOR
+            },
+            swizzle: vk::ComponentMapping::default(),
+        };
+        let mut format = if self.format == 0 {
+            own()
+        } else {
+            crate::format::view(self.format, image_format).unwrap_or_else(own)
+        };
+        format.swizzle = if self.used == ViewUse::Sampled {
+            swizzle(self.mapping, format.swizzle)
+        } else {
+            vk::ComponentMapping::default()
+        };
+        let three_d = d.dim == vk::ImageType::TYPE_3D;
+        let mips_all = d.mips.max(1);
+        let layers_all = if three_d {
+            if self.used == ViewUse::Target {
+                (d.depth_or_layers >> self.mips.0).max(1)
+            } else {
+                1
+            }
+        } else {
+            d.depth_or_layers.max(1)
+        };
+        let to_end = |(first, n): (u32, u32), all: u32| {
+            (
+                first,
+                if n == u32::MAX {
+                    all.saturating_sub(first)
+                } else {
+                    n
+                },
+            )
+        };
+        ViewDesc {
+            format,
+            dim: self.dim,
+            mips: to_end(self.mips, mips_all),
+            layers: to_end(self.layers, layers_all),
+        }
+    }
+}
+
+/// D3D12's component mapping (3 bits a component: a channel 0 to 3, or 4 for zero, 5 for one)
+/// over a view format's own swizzle.
+fn swizzle(mapping: u32, own: vk::ComponentMapping) -> vk::ComponentMapping {
+    use vk::ComponentSwizzle as S;
+    let base = [(own.r, S::R), (own.g, S::G), (own.b, S::B), (own.a, S::A)]
+        .map(|(s, id)| if s == S::IDENTITY { id } else { s });
+    let pick = |k: u32| match (mapping >> (3 * k)) & 7 {
+        c @ 0..=3 => base[c as usize],
+        4 => S::ZERO,
+        _ => S::ONE,
+    };
+    vk::ComponentMapping {
+        r: pick(0),
+        g: pick(1),
+        b: pick(2),
+        a: pick(3),
+    }
+}
+
+/// The create info of a view of `image` as `desc` says, checked against the image (without
+/// its usage): what a view is made from, and what a descriptor heap's image descriptor is
+/// written from without one.
+pub(crate) fn view_info(
+    image: &dyn Texture,
+    desc: &ViewDesc,
+) -> Result<vk::ImageViewCreateInfo<'static>> {
+    check(image, desc)?;
+    Ok(info_of(image.image(), desc))
+}
+
+/// Whether `desc` fits `image`'s levels and layers.
+pub(crate) fn check(image: &dyn Texture, desc: &ViewDesc) -> Result<()> {
+    let d = image.desc();
+    let (mip, mips) = desc.mips;
+    let (base_layer, layers) = desc.layers;
+    let all_layers = if d.dim == vk::ImageType::TYPE_3D {
+        (d.depth_or_layers >> mip).max(1)
+    } else {
+        d.depth_or_layers.max(1)
+    };
+    if mip + mips > d.mips.max(1) || base_layer + layers > all_layers || mips == 0 {
+        return Err(Error::Other(format!(
+            "a view of mips {mip}+{mips}, layers {base_layer}+{layers} of an image of {} \
+             mips and {all_layers} layers",
+            d.mips
+        )));
+    }
+    Ok(())
+}
+
+/// The create info of a view of `image` as `desc` says (without its usage), unchecked.
+pub(crate) fn info_of(image: vk::Image, desc: &ViewDesc) -> vk::ImageViewCreateInfo<'static> {
+    let (mip, mips) = desc.mips;
+    let (base_layer, layers) = desc.layers;
+    vk::ImageViewCreateInfo::default()
+        .image(image)
+        .view_type(desc.dim)
+        .format(desc.format.format)
+        .components(desc.format.swizzle)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: desc.format.aspect,
+            base_mip_level: mip,
+            level_count: mips,
+            base_array_layer: base_layer,
+            layer_count: layers,
+        })
+}
+
+/// The usage a view for `used` asks of its format.
+pub(crate) fn view_usage(used: ViewUse) -> vk::ImageUsageFlags {
+    match used {
+        ViewUse::Sampled => vk::ImageUsageFlags::SAMPLED,
+        ViewUse::Storage => vk::ImageUsageFlags::STORAGE,
+        ViewUse::Target => vk::ImageUsageFlags::COLOR_ATTACHMENT,
+        ViewUse::Depth => vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+    }
+}
+
 impl ImageView {
     pub fn new(image: &dyn Texture, desc: ViewDesc, used: ViewUse) -> Result<Self> {
         let device = image.device();
         let d = image.desc();
         let (mip, mips) = desc.mips;
         let (base_layer, layers) = desc.layers;
-        let all_layers = if d.dim == vk::ImageType::TYPE_3D {
-            (d.depth_or_layers >> mip).max(1)
-        } else {
-            d.depth_or_layers.max(1)
-        };
-        if mip + mips > d.mips.max(1) || base_layer + layers > all_layers || mips == 0 {
-            return Err(Error::Other(format!(
-                "a view of mips {mip}+{mips}, layers {base_layer}+{layers} of an image of {} \
-                 mips and {all_layers} layers",
-                d.mips
-            )));
-        }
-        let usage = match used {
-            ViewUse::Sampled => vk::ImageUsageFlags::SAMPLED,
-            ViewUse::Storage => vk::ImageUsageFlags::STORAGE,
-            ViewUse::Target => vk::ImageUsageFlags::COLOR_ATTACHMENT,
-            ViewUse::Depth => vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
-        };
-        let mut usage_info = vk::ImageViewUsageCreateInfo::default().usage(usage);
-        let info = vk::ImageViewCreateInfo::default()
-            .image(image.image())
-            .view_type(desc.dim)
-            .format(desc.format.format)
-            .components(desc.format.swizzle)
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: desc.format.aspect,
-                base_mip_level: mip,
-                level_count: mips,
-                base_array_layer: base_layer,
-                layer_count: layers,
-            })
-            .push_next(&mut usage_info);
+        let mut usage_info = vk::ImageViewUsageCreateInfo::default().usage(view_usage(used));
+        let info = view_info(image, &desc)?.push_next(&mut usage_info);
         let raw = unsafe { device.raw.create_image_view(&info, None) }
             .map_err(vk_err("vkCreateImageView"))?;
         Ok(Self {
