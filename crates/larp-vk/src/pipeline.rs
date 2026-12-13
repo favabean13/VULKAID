@@ -417,10 +417,25 @@ impl Pipeline {
             spirv: dual.as_deref().or(linked.as_deref()).unwrap_or(p.spirv),
             ..p
         });
+        // The stage before the pixel program with an output at each location it reads.
+        let filled = match (desc.geometry.or(desc.vertex), desc.pixel) {
+            (Some(b), Some(p)) if desc.mesh.is_none() => {
+                crate::link::fill_outputs(b.spirv, p.spirv)
+            }
+            _ => None,
+        };
+        let before = desc.geometry.or(desc.vertex).map(|c| ShaderCode {
+            spirv: filled.as_deref().unwrap_or(c.spirv),
+            ..c
+        });
+        let (vertex, geometry) = match desc.geometry {
+            Some(_) => (desc.vertex, before),
+            None => (before, None),
+        };
         let programs = [
-            (vk::ShaderStageFlags::VERTEX, desc.vertex),
+            (vk::ShaderStageFlags::VERTEX, vertex),
             (vk::ShaderStageFlags::MESH_EXT, desc.mesh),
-            (vk::ShaderStageFlags::GEOMETRY, desc.geometry),
+            (vk::ShaderStageFlags::GEOMETRY, geometry),
             (vk::ShaderStageFlags::FRAGMENT, pixel),
         ];
         let mut sizes = Vec::new();

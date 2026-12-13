@@ -1,4 +1,5 @@
-//! Linking a mesh program's per-primitive outputs to the pixel program behind it, and a pixel
+//! Linking a mesh program's per-primitive outputs to the pixel program behind it, a vertex or
+//! geometry program's outputs to the pixel inputs it does not write ([`fill_outputs`]), and a pixel
 //! program's second output to the second source of dual-source blending.
 //!
 //! D3D12 links stages by semantic name; Vulkan by `Location`. The translator puts a mesh
@@ -217,6 +218,259 @@ pub(crate) fn dual_source(pixel: &[u32]) -> Option<Vec<u32>> {
     Some(out)
 }
 
+const OP_ENTRY_POINT: u32 = 15;
+const OP_TYPE_INT: u32 = 21;
+const OP_TYPE_FLOAT: u32 = 22;
+const OP_TYPE_VECTOR: u32 = 23;
+const OP_TYPE_MATRIX: u32 = 24;
+const OP_TYPE_ARRAY: u32 = 28;
+const OP_TYPE_POINTER: u32 = 32;
+const OP_CONSTANT: u32 = 43;
+const OP_FUNCTION: u32 = 54;
+const BUILT_IN: u32 = 11;
+
+/// A scalar or vector of 32-bit values: (component opcode and its operands, count).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Plain {
+    scalar: (u32, u32, u32),
+    count: u32,
+}
+
+/// The module's types, as far as an interface variable needs them.
+struct Types<'a> {
+    by_id: HashMap<u32, &'a [u32]>,
+}
+
+impl<'a> Types<'a> {
+    fn of(code: &[(u32, &'a [u32])]) -> Self {
+        let by_id = code
+            .iter()
+            .filter(|&&(op, w)| {
+                matches!(
+                    op,
+                    OP_TYPE_INT
+                        | OP_TYPE_FLOAT
+                        | OP_TYPE_VECTOR
+                        | OP_TYPE_MATRIX
+                        | OP_TYPE_ARRAY
+                        | OP_TYPE_POINTER
+                        | OP_CONSTANT
+                ) && w.len() >= 3
+            })
+            .map(|&(op, w)| (if op == OP_CONSTANT { w[2] } else { w[1] }, w))
+            .collect();
+        Types { by_id }
+    }
+
+    /// The type a pointer type points to.
+    fn pointee(&self, pointer: u32) -> Option<u32> {
+        let w = self.by_id.get(&pointer)?;
+        (w[0] & 0xFFFF == OP_TYPE_POINTER).then(|| w.get(3).copied())?
+    }
+
+    /// A 32-bit scalar or vector type's shape.
+    fn plain(&self, ty: u32) -> Option<Plain> {
+        let w = self.by_id.get(&ty)?;
+        match w[0] & 0xFFFF {
+            OP_TYPE_FLOAT if w.get(2) == Some(&32) => Some(Plain {
+                scalar: (OP_TYPE_FLOAT, 32, 0),
+                count: 1,
+            }),
+            OP_TYPE_INT if w.get(2) == Some(&32) => Some(Plain {
+                scalar: (OP_TYPE_INT, 32, *w.get(3)?),
+                count: 1,
+            }),
+            OP_TYPE_VECTOR => Some(Plain {
+                count: *w.get(3)?,
+                ..self.plain(*w.get(2)?)?
+            }),
+            _ => None,
+        }
+    }
+
+    /// The locations a type takes (32-bit components only; `None`: not known).
+    fn locations(&self, ty: u32) -> Option<u32> {
+        if self.plain(ty).is_some() {
+            return Some(1);
+        }
+        let w = self.by_id.get(&ty)?;
+        match w[0] & 0xFFFF {
+            OP_TYPE_MATRIX => Some(self.locations(*w.get(2)?)? * w.get(3)?),
+            OP_TYPE_ARRAY => {
+                let length = self.by_id.get(w.get(3)?)?;
+                (length[0] & 0xFFFF == OP_CONSTANT)
+                    .then(|| Some(self.locations(*w.get(2)?)? * length.get(3)?))?
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What [`fill_outputs`] adds to a module: ids past its bound, and the types and variables
+/// declared for them.
+struct Adds {
+    bound: u32,
+    words: Vec<u32>,
+    /// Each type the module declares: (opcode and operands, id).
+    declared: Vec<(Vec<u32>, u32)>,
+}
+
+impl Adds {
+    fn fresh(&mut self) -> u32 {
+        self.bound += 1;
+        self.bound - 1
+    }
+
+    /// The type of opcode `op` and `operands`: the module's, or one declared.
+    fn ty(&mut self, op: u32, operands: &[u32]) -> u32 {
+        let mut key = vec![op];
+        key.extend_from_slice(operands);
+        if let Some((_, id)) = self.declared.iter().find(|(k, _)| *k == key) {
+            return *id;
+        }
+        let id = self.fresh();
+        self.words.push(((2 + operands.len() as u32) << 16) | op);
+        self.words.push(id);
+        self.words.extend_from_slice(operands);
+        self.declared.push((key, id));
+        id
+    }
+}
+
+/// The last stage before the pixel program (a vertex or geometry program) with an output of its
+/// own for each pixel input it has none at: written never, so read as undefined, which is what
+/// D3D12 gives an input the stage before does not write, where Vulkan asks every input's
+/// location and components of the stage before. `None` where the pixel program reads nothing
+/// the stage does not write (or either module cannot be read, or an output's size is not
+/// known), and the stage is used as it is.
+pub(crate) fn fill_outputs(before: &[u32], pixel: &[u32]) -> Option<Vec<u32>> {
+    let code = instructions(before)?;
+    let b = Interface::of(&code);
+    let bt = Types::of(&code);
+    let pixel_code = instructions(pixel)?;
+    let p = Interface::of(&pixel_code);
+    let pt = Types::of(&pixel_code);
+    // (each variable's pointer type, a module's ids its own)
+    let pointers = |code: &[(u32, &[u32])]| -> HashMap<u32, u32> {
+        code.iter()
+            .filter(|&&(op, w)| op == OP_VARIABLE && w.len() >= 4)
+            .map(|&(_, w)| (w[2], w[1]))
+            .collect()
+    };
+    let (bp, pp) = (pointers(&code), pointers(&pixel_code));
+    // The components the stage writes, per location (a bit each).
+    let mut written: HashMap<u32, u32> = HashMap::new();
+    for (&id, _) in b.storage.iter().filter(|&(_, &s)| s == STORAGE_OUTPUT) {
+        if b.decoration(id, BUILT_IN).is_some() {
+            continue;
+        }
+        let Some(Some(location)) = b.decoration(id, LOCATION) else {
+            continue;
+        };
+        let ty = bt.pointee(bp[&id])?;
+        if let Some(plain) = bt.plain(ty) {
+            let component = b.decoration(id, COMPONENT).flatten().unwrap_or(0);
+            *written.entry(location).or_default() |= ((1 << plain.count) - 1) << component;
+        } else {
+            for l in location..location + bt.locations(ty)? {
+                written.insert(l, 0xF);
+            }
+        }
+    }
+    // The pixel inputs the stage writes none of: (location, component, shape).
+    let mut missing: Vec<(u32, u32, Plain)> = Vec::new();
+    for (&id, _) in p.storage.iter().filter(|&(_, &s)| s == STORAGE_INPUT) {
+        if p.decoration(id, BUILT_IN).is_some() {
+            continue;
+        }
+        let Some(Some(location)) = p.decoration(id, LOCATION) else {
+            continue;
+        };
+        // (inputs of other shapes, and those the stage writes a part of, are left)
+        let Some(plain) = pt.pointee(pp[&id]).and_then(|t| pt.plain(t)) else {
+            continue;
+        };
+        let component = p.decoration(id, COMPONENT).flatten().unwrap_or(0);
+        let mask = ((1 << plain.count) - 1) << component;
+        if written.get(&location).copied().unwrap_or(0) & mask == 0 {
+            *written.entry(location).or_default() |= mask;
+            missing.push((location, component, plain));
+        }
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    missing.sort_by_key(|m| (m.0, m.1));
+
+    // New ids past the module's bound; types the module has are used again (SPIR-V declares
+    // each scalar, vector and pointer type once).
+    let mut adds = Adds {
+        bound: before[3],
+        words: Vec::new(),
+        declared: code
+            .iter()
+            .filter(|&&(op, _)| {
+                matches!(
+                    op,
+                    OP_TYPE_INT | OP_TYPE_FLOAT | OP_TYPE_VECTOR | OP_TYPE_POINTER
+                )
+            })
+            .map(|&(op, w)| {
+                let mut key = vec![op];
+                key.extend_from_slice(&w[2..]);
+                (key, w[1])
+            })
+            .collect(),
+    };
+    let mut decorations: Vec<u32> = Vec::new();
+    let mut variables: Vec<u32> = Vec::new();
+    for &(location, component, plain) in &missing {
+        let (op, width, sign) = plain.scalar;
+        let scalar = if op == OP_TYPE_INT {
+            adds.ty(OP_TYPE_INT, &[width, sign])
+        } else {
+            adds.ty(OP_TYPE_FLOAT, &[width])
+        };
+        let value = if plain.count > 1 {
+            adds.ty(OP_TYPE_VECTOR, &[scalar, plain.count])
+        } else {
+            scalar
+        };
+        let pointer = adds.ty(OP_TYPE_POINTER, &[STORAGE_OUTPUT, value]);
+        let var = adds.fresh();
+        adds.words
+            .extend([4 << 16 | OP_VARIABLE, pointer, var, STORAGE_OUTPUT]);
+        variables.push(var);
+        decorations.extend([4 << 16 | OP_DECORATE, var, LOCATION, location]);
+        if component != 0 {
+            decorations.extend([4 << 16 | OP_DECORATE, var, COMPONENT, component]);
+        }
+    }
+    let (bound, types) = (adds.bound, adds.words);
+
+    let last_decoration = code.iter().rposition(|&(op, _)| op == OP_DECORATE)?;
+    let first_function = code.iter().position(|&(op, _)| op == OP_FUNCTION)?;
+    let mut out = before[..5].to_vec();
+    out[3] = bound;
+    out.reserve(before.len() + types.len() + decorations.len() + variables.len());
+    for (i, &(op, w)) in code.iter().enumerate() {
+        if i == first_function {
+            out.extend_from_slice(&types);
+        }
+        if op == OP_ENTRY_POINT {
+            out.push(w[0] + ((variables.len() as u32) << 16));
+            out.extend_from_slice(&w[1..]);
+            out.extend_from_slice(&variables);
+        } else {
+            out.extend_from_slice(w);
+        }
+        if i == last_decoration {
+            out.extend_from_slice(&decorations);
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,5 +557,57 @@ mod tests {
     fn modules_that_cannot_be_read_are_left_alone() {
         assert!(per_primitive(&[], &[]).is_none());
         assert!(per_primitive(&[0x0723_0203, 0, 0, 0, 0, 0], &[]).is_none());
+    }
+
+    #[test]
+    fn the_stage_before_gets_outputs_for_the_pixel_inputs_it_does_not_write() {
+        let vertex = words(include_bytes!("../tests/shaders/fill.vs.spv"));
+        let pixel = words(include_bytes!("../tests/shaders/fill.ps.spv"));
+        let filled = fill_outputs(&vertex, &pixel).unwrap();
+        if let Ok(path) = std::env::var("LARP_LINK_DUMP") {
+            let bytes: Vec<u8> = filled.iter().flat_map(|w| w.to_le_bytes()).collect();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let code = instructions(&filled).unwrap();
+        let i = Interface::of(&code);
+        let types = Types::of(&code);
+        let pointers: HashMap<u32, u32> = code
+            .iter()
+            .filter(|&&(op, w)| op == OP_VARIABLE && w.len() >= 4)
+            .map(|&(_, w)| (w[2], w[1]))
+            .collect();
+        // (location, component, components, integer) of each output with a location
+        let mut outputs: Vec<(u32, u32, u32, bool)> = i
+            .storage
+            .iter()
+            .filter(|&(_, &s)| s == STORAGE_OUTPUT)
+            .filter_map(|(&id, _)| {
+                let location = i.decoration(id, LOCATION)??;
+                let component = i.decoration(id, COMPONENT).flatten().unwrap_or(0);
+                let plain = types.plain(types.pointee(pointers[&id])?)?;
+                Some((
+                    location,
+                    component,
+                    plain.count,
+                    plain.scalar.0 == OP_TYPE_INT,
+                ))
+            })
+            .collect();
+        outputs.sort();
+        assert_eq!(
+            outputs,
+            [
+                (0, 0, 4, false),
+                (1, 0, 2, false),
+                (1, 2, 2, false),
+                (3, 0, 1, true)
+            ]
+        );
+        // the entry point names the new ones; the bound covers them
+        let entry = code.iter().find(|c| c.0 == OP_ENTRY_POINT).unwrap().1;
+        assert_eq!(entry.len(), 3 + 2 + 3 + 2);
+        assert!(filled[3] > vertex[3]);
+        // a pixel program that reads only what is written leaves the stage as it is
+        assert!(fill_outputs(&vertex, &vertex).is_none());
     }
 }
