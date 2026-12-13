@@ -74,6 +74,8 @@ pub struct RootLayout {
     pub layout: vk::PipelineLayout,
     /// Set 0 for each ring buffer the user data is read from ([`RootLayout::user_set`]).
     user_sets: Arc<Mutex<UserSets>>,
+    /// Set 0's static samplers, which its pools hold descriptors for as well.
+    set0_samplers: u32,
 }
 
 /// A root layout's sets 0, by the ring buffer each reads; the pools they are from (each twice
@@ -144,6 +146,7 @@ impl RootLayout {
                 );
             }
         }
+        let set0_samplers = (set0.len() - 2) as u32;
         let one = |binding: u32, ty| {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(binding)
@@ -223,6 +226,7 @@ impl RootLayout {
             set1_layout,
             layout,
             user_sets: Arc::default(),
+            set0_samplers,
         })
     }
 
@@ -251,13 +255,25 @@ impl RootLayout {
             Some(Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL))
             | None => {
                 let n = FIRST_RINGS << pools.len().min(16);
-                let sizes = [vk::DescriptorPoolSize {
-                    ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
-                    descriptor_count: 2 * n,
-                }];
+                // (immutable samplers take a pool's sampler descriptors too)
+                let sizes = [
+                    vk::DescriptorPoolSize {
+                        ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
+                        descriptor_count: 2 * n,
+                    },
+                    vk::DescriptorPoolSize {
+                        ty: vk::DescriptorType::SAMPLER,
+                        descriptor_count: self.set0_samplers * n,
+                    },
+                ];
+                let sizes = if self.set0_samplers == 0 {
+                    &sizes[..1]
+                } else {
+                    &sizes[..]
+                };
                 let info = vk::DescriptorPoolCreateInfo::default()
                     .max_sets(n)
-                    .pool_sizes(&sizes);
+                    .pool_sizes(sizes);
                 let pool = unsafe { self.device.raw.create_descriptor_pool(&info, None) }
                     .map_err(vk_err("vkCreateDescriptorPool"))?;
                 pools.push(pool);

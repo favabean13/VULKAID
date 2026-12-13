@@ -71,6 +71,9 @@ pub struct DescriptorHeaps {
     lock: Mutex<()>,
 }
 
+/// Samplers a pipeline layout keeps beside a sampler heap's for its static ones.
+const STATIC_SAMPLERS_ROOM: u32 = 2048;
+
 impl DescriptorHeaps {
     /// A view heap of `views` slots and a sampler heap of `samplers`. More than the device
     /// allows in one set updated after binding ([`Self::most_views`], [`Self::most_samplers`])
@@ -205,6 +208,9 @@ impl DescriptorHeaps {
         .unwrap_or(0)
     }
 
+    /// The most samplers a sampler heap may hold: what the device takes in one set updated
+    /// after binding, less room for a root signature's static samplers, which a pipeline
+    /// layout counts with the heap's (D3D12 allows 2032).
     pub fn most_samplers(device: &Device) -> u32 {
         let mut v12 = vk::PhysicalDeviceVulkan12Properties::default();
         let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut v12);
@@ -213,8 +219,11 @@ impl DescriptorHeaps {
                 .instance
                 .get_physical_device_properties2(device.physical, &mut p2)
         };
-        v12.max_descriptor_set_update_after_bind_samplers
-            .min(v12.max_per_stage_descriptor_update_after_bind_samplers)
+        let most = v12
+            .max_descriptor_set_update_after_bind_samplers
+            .min(v12.max_per_stage_descriptor_update_after_bind_samplers);
+        most.saturating_sub(STATIC_SAMPLERS_ROOM)
+            .max(most.min(2048))
     }
 
     /// `CreateShaderResourceView` / `CreateUnorderedAccessView` into slot `slot` of the view heap.

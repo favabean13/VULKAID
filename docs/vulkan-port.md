@@ -226,6 +226,19 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     is removed (with its fault report and breadcrumbs) and every event set, and
     `GetCompletedValue` removes it too. An event not set after 10 s is said once, with the
     fence's value and, with breadcrumbs on, the lists the GPU has begun and not ended.
+  - each D3D12 queue runs on a Vulkan queue of its own (the kind's first, then spare queues of
+    its family: `larp_d3d::device_options` opens four of each): D3D12's queues run apart, so one
+    may wait at a fence another signals only later; on one Vulkan queue that wait stops both for
+    good (the layer's graphics and compute host queues, both direct, shared one and deadlocked:
+    a fence one short, nothing running). Where a family has no queue left two share one, said
+    once. *Checked* on a device with a second graphics queue (lavapipe has one: skipped).
+  - validation's findings in play: a swap chain image's first move to presentable runs in its
+    first present's submission, once acquired (not at creation); a user data set's pool holds
+    descriptors for its static samplers; a sampler heap leaves 2048 of the device's samplers for
+    a root signature's static ones (a pipeline layout counts both); compute derivatives
+    (`VK_KHR_compute_shader_derivatives`, else NV's) are enabled for the replacement programs DXC
+    compiled; the translator decorates a pixel program's integer built-in `Flat` once, however
+    often it is loaded.
   - a barrier that discards an image's contents (from `State::Undefined`, as at a swap chain's
     acquire) changes its layout once the stages of the image's next use are done with it:
     with no source stages the change was ordered after nothing, the acquire's wait included.

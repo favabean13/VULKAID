@@ -2487,8 +2487,10 @@ impl Cx<'_> {
 
     fn load_builtin(&mut self, bi: u32, num: Num) -> Result<u32, String> {
         let t = self.num_ty(num);
+        // (decorated once, as the variable is made: a built-in loaded twice is one variable)
+        let new = !self.builtins.contains_key(&(bi * 4));
         let var = self.builtin_var(bi, storage::INPUT, t);
-        if matches!(self.io.stage, Stage::Pixel) && num != Num::F32 {
+        if new && matches!(self.io.stage, Stage::Pixel) && num != Num::F32 {
             self.b.decorate(var, deco::FLAT, &[]);
         }
         Ok(self.e(op::LOAD, t, &[var]))

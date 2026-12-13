@@ -310,6 +310,9 @@ const SUBGROUP_OPS: vk::SubgroupFeatureFlags = vk::SubgroupFeatureFlags::from_ra
 );
 
 /// A physical device's features as queried, kept to enable them again.
+/// `VK_KHR_compute_shader_derivatives` (newer than ash's registry).
+const KHR_COMPUTE_SHADER_DERIVATIVES: &CStr = c"VK_KHR_compute_shader_derivatives";
+
 #[derive(Clone, Copy, Default)]
 struct Features {
     core: vk::PhysicalDeviceFeatures,
@@ -328,6 +331,8 @@ struct Features {
     bias: vk::PhysicalDeviceDepthBiasControlFeaturesEXT<'static>,
     divisor: vk::PhysicalDeviceVertexAttributeDivisorFeaturesEXT<'static>,
     maintenance5: vk::PhysicalDeviceMaintenance5FeaturesKHR<'static>,
+    /// (`VK_KHR_compute_shader_derivatives`' structure is NV's, promoted: one type, one layout)
+    derivatives: vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV<'static>,
     border: vk::PhysicalDeviceCustomBorderColorFeaturesEXT<'static>,
     fault: vk::PhysicalDeviceFaultFeaturesEXT<'static>,
     present_id: vk::PhysicalDevicePresentIdFeaturesKHR<'static>,
@@ -349,6 +354,9 @@ struct Optional {
     border: bool,
     /// (required: its features are read only where the device has it)
     maintenance5: bool,
+    /// `VK_KHR_compute_shader_derivatives`, else NV's: derivatives in compute programs (the
+    /// replacement programs DXC compiled ask for them).
+    derivatives: Option<&'static CStr>,
     swapchain: bool,
     hdr_metadata: bool,
     /// `VK_NV_low_latency2` and the `VK_KHR_present_id` it needs.
@@ -381,6 +389,12 @@ impl Optional {
             conservative: has(ash::ext::conservative_rasterization::NAME),
             border: has(ash::ext::custom_border_color::NAME),
             maintenance5: has(ash::khr::maintenance5::NAME),
+            derivatives: [
+                KHR_COMPUTE_SHADER_DERIVATIVES,
+                ash::nv::compute_shader_derivatives::NAME,
+            ]
+            .into_iter()
+            .find(|n| has(n)),
             swapchain: has(ash::khr::swapchain::NAME),
             hdr_metadata: has(ash::ext::hdr_metadata::NAME),
             low_latency: has(ash::nv::low_latency2::NAME) && has(ash::khr::present_id::NAME),
@@ -435,6 +449,7 @@ impl Optional {
             &[ash::ext::conservative_rasterization::NAME],
         );
         add(self.border, &[ash::ext::custom_border_color::NAME]);
+        add(self.derivatives.is_some(), self.derivatives.as_slice());
         add(self.swapchain, &[ash::khr::swapchain::NAME]);
         add(self.marker, &[ash::amd::buffer_marker::NAME]);
         add(
@@ -474,6 +489,7 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
     let mut bias = vk::PhysicalDeviceDepthBiasControlFeaturesEXT::default();
     let mut divisor = vk::PhysicalDeviceVertexAttributeDivisorFeaturesEXT::default();
     let mut maintenance5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
+    let mut derivatives = vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default();
     let mut border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
     let mut fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
     let mut present_id = vk::PhysicalDevicePresentIdFeaturesKHR::default();
@@ -511,6 +527,9 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
         if opt.maintenance5 {
             f2 = f2.push_next(&mut maintenance5);
         }
+        if opt.derivatives.is_some() {
+            f2 = f2.push_next(&mut derivatives);
+        }
         if opt.border {
             f2 = f2.push_next(&mut border);
         }
@@ -543,6 +562,7 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
     f.bias = unlinked(bias, |t| t.p_next = null);
     f.divisor = unlinked(divisor, |t| t.p_next = null);
     f.maintenance5 = unlinked(maintenance5, |t| t.p_next = null);
+    f.derivatives = unlinked(derivatives, |t| t.p_next = null);
     f.border = unlinked(border, |t| t.p_next = null);
     f.fault = unlinked(fault, |t| t.p_next = null);
     f.present_id = unlinked(present_id, |t| t.p_next = null);
@@ -1182,6 +1202,7 @@ impl Device {
         bias.least_representable_value_force_unorm_representation = vk::FALSE;
         bias.float_representation = vk::FALSE;
         let (mut maintenance5, mut border, mut fault) = (f.maintenance5, f.border, f.fault);
+        let mut derivatives = f.derivatives;
         let mut present_id = f.present_id;
         // (the vendor's binary dump is for its own tools)
         fault.device_fault_vendor_binary = vk::FALSE;
@@ -1229,6 +1250,9 @@ impl Device {
         }
         if opt.maintenance5 {
             f2 = f2.push_next(&mut maintenance5);
+        }
+        if opt.derivatives.is_some() {
+            f2 = f2.push_next(&mut derivatives);
         }
         if opt.border {
             f2 = f2.push_next(&mut border);

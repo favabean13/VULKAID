@@ -139,6 +139,12 @@ pub struct Swapchain {
     /// Presents' submissions, counted.
     timeline: Fence,
     submitted: u64,
+    /// One per image until its first present: its move from no layout to presentable, run in
+    /// that present's submission ahead of the caller's lists (an image may be used, its layout
+    /// moved included, only once acquired).
+    first: Vec<Option<List>>,
+    /// The first moves submitted, kept until the swap chain is retired.
+    spent: Vec<List>,
 }
 
 impl Swapchain {
@@ -181,6 +187,8 @@ impl Swapchain {
             current: None,
             timeline: Fence::new(device, 0)?,
             submitted: 0,
+            first: Vec::new(),
+            spent: Vec::new(),
         };
         s.make(desc)?;
         Ok(s)
@@ -363,30 +371,26 @@ impl Swapchain {
         };
         tracing::info!(made = ?self.made, ?mode, ?space, "swap chain: made");
 
-        // DXGI's buffers start out presentable: so do these.
-        let mut list = List::new(d, QueueKind::Graphics)?;
-        list.begin()?;
-        let barriers: Vec<_> = self
+        // DXGI's buffers start out presentable: so do these, from their first present on (the
+        // move is in its submission, once the image is acquired).
+        self.spent.clear();
+        self.first = self
             .images
             .iter()
-            .map(|b| Barrier::Image {
-                image: b,
-                before: State::Undefined,
-                after: State::Present,
-                mips: None,
-                layers: None,
+            .map(|b| {
+                let mut list = List::new(d, QueueKind::Graphics)?;
+                list.begin()?;
+                list.barrier(&[Barrier::Image {
+                    image: b,
+                    before: State::Undefined,
+                    after: State::Present,
+                    mips: None,
+                    layers: None,
+                }]);
+                list.end()?;
+                Ok(Some(list))
             })
-            .collect();
-        list.barrier(&barriers);
-        list.end()?;
-        self.submitted += 1;
-        d.queue(QueueKind::Graphics).submit(
-            d,
-            &[list.raw],
-            &[],
-            &[(&self.timeline, self.submitted)],
-        )?;
-        self.timeline.wait(self.submitted, None)?;
+            .collect::<Result<_>>()?;
         Ok(())
     }
 
@@ -408,6 +412,8 @@ impl Swapchain {
             self.raw = vk::SwapchainKHR::null();
         }
         self.images.clear();
+        self.first.clear();
+        self.spent.clear();
         self.current = None;
         self.next = 0;
     }
@@ -540,10 +546,15 @@ impl Swapchain {
                 .semaphore(self.rendered[index as usize])
                 .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
         );
-        let list_infos: Vec<_> = lists
+        // (the image's move to presentable first, at its first present)
+        let first = self.first.get_mut(index as usize).and_then(Option::take);
+        let list_infos: Vec<_> = first
             .iter()
-            .map(|&c| vk::CommandBufferSubmitInfo::default().command_buffer(c))
+            .map(|l| l.raw)
+            .chain(lists.iter().copied())
+            .map(|c| vk::CommandBufferSubmitInfo::default().command_buffer(c))
             .collect();
+        self.spent.extend(first);
         let mut submitted_id =
             vk::LatencySubmissionPresentIdNV::default().present_id(id.unwrap_or(0));
         let mut submit = vk::SubmitInfo2::default()
