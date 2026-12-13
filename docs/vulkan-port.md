@@ -365,6 +365,11 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
   - Pipelines are kept between runs in a `VkPipelineCache` (`vulkan.cache`, with `vulkan.names`
     for warming), checked against the device's cache id and dropped whole when the card or driver
     changed. The D3D12 blob folders of earlier builds are named in the log as deletable.
+    With `warm_up = used` (the default, `LARP_WARM=used`) the start makes compute pipelines and
+    the graphics ones earlier runs drew with (some 7,000 of the title's ~94,000 listed, ~108,000
+    with quad mask variants); the others are made at their first draw, which is skipped meanwhile,
+    and are made at the start from then on. `warm_up = all` makes every listed one at the start.
+    The log's `queued` is what the workers were handed, `not_queued_until_drawn` what waits.
   - No D3D12 or DXGI of the system in the build: no Agility SDK, no PIX, the ImGui bridge draws
     through `larp_vk::Ui` only (the menu preview on a headless device), the launcher's window
     through `larp-d3d`, and `larp translate --pipelines` makes its pipelines from SPIR-V through

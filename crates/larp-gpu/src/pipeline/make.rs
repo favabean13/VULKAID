@@ -1020,20 +1020,22 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
-/// shaders is skipped (`LARP_SKIP_PIPELINES`).
-fn queue(p: &Arc<Pending>) {
+/// shaders is skipped (`LARP_SKIP_PIPELINES`); whether it was handed.
+fn queue(p: &Arc<Pending>) -> bool {
     // One made and released already has its blob: its first draw makes it.
     if p.warmed.load(Ordering::Relaxed) {
-        return;
+        return false;
     }
     // bandaid (`LARP_WARM=used`): a graphics pipeline no draw of an earlier run asked for is made at its first draw.
     if !p.computes() && warm_used().is_some_and(|used| !used.contains(&p.key)) {
         WARM_PASSED.fetch_add(1, Ordering::Relaxed);
-        return;
+        return false;
     }
-    if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
+    let handed = super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty();
+    if handed {
         start(p, QUEUED);
     }
+    handed
 }
 
 /// At the title's creation of a pipeline: the one with its key, queued for
@@ -1156,19 +1158,19 @@ fn listed() {
             if used.contains(&p.key) && p.asked.compare_exchange(u64::MAX, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
                 preloaded += 1;
             }
-            queue(&p);
-            queued += 1;
+            queued += u64::from(queue(&p));
             if variant {
                 let q = shared(Pending::quad_of(&p));
                 if used.contains(&q.key) && q.asked.compare_exchange(u64::MAX, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
                     preloaded += 1;
                 }
-                queue(&q);
+                queued += u64::from(queue(&q));
                 variants += 1;
             }
         }
         tracing::info!(
             listed = list.len(),
+            // Handed to the workers now (variants included); the rest wait for their first draw (`LARP_WARM=used`) or are made.
             queued,
             quad_mask_variants = variants,
             their_target_sets = target_sets.len(),
