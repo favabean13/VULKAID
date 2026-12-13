@@ -2,13 +2,22 @@
 //! `ResourceDescriptorHeap` and `SamplerDescriptorHeap`, which the translated programs read as
 //! set 2 and set 3, binding 0).
 //!
-//! The view heap is one array of mutable descriptors (`VK_EXT_mutable_descriptor_type`): a
-//! slot holds whatever kind of view the title made there, as a D3D12 slot does, and each
-//! program reads the slot as the kind it declares. Writes and copies are allowed while lists
-//! that read the heap are recorded or running (update-after-bind), as they are on D3D12.
+//! Two ways, by what the device has:
 //!
-//! shortcut: updates take a lock (Vulkan has a descriptor set updated by one thread at a time);
-//! `VK_EXT_descriptor_buffer` would let threads write slots apart.
+//! - **Descriptor heaps** (`VK_EXT_descriptor_heap`, [`crate::Caps::descriptor_heap`]): each heap
+//!   is memory the CPU writes and the programs read through, bound by its address
+//!   (`vkCmdBindResourceHeapEXT`), as D3D12's are. A slot is [`HeapMode::view_stride`] bytes,
+//!   written by the driver's encoding (`vkWriteResourceDescriptorsEXT`) straight into it; copies
+//!   are copies of bytes. Its size is the driver's heap limit, not one descriptor set's. The
+//!   pipelines map set 2 and 3 onto the heaps ([`crate::root`]).
+//! - **Descriptor sets**: the view heap is one array of mutable descriptors
+//!   (`VK_EXT_mutable_descriptor_type`): a slot holds whatever kind of view the title made
+//!   there, and each program reads the slot as the kind it declares. Writes and copies are
+//!   allowed while lists that read the heap are recorded or running (update-after-bind). Updates
+//!   take a lock (a set is updated by one thread at a time).
+//!
+//! Each heap of either kind has a spare slot past the title's: a null view, and a sampler, for
+//! descriptors pushed without one ([`DescriptorHeaps::null_slot`]).
 
 use std::sync::{Arc, Mutex};
 
@@ -16,6 +25,9 @@ use ash::vk;
 
 use crate::device::Device;
 use crate::error::{Error, Result, vk_err};
+use crate::heapapi::{self as h, HeapMode};
+use crate::structure::Structure;
+use crate::view::{BufferView, ImageView};
 
 /// The kinds of view a view heap slot may hold (and ray-tracing structures, where the device
 /// has ray queries).
@@ -36,39 +48,122 @@ fn view_types(device: &Device) -> &'static [vk::DescriptorType] {
     }
 }
 
-/// What a view heap slot holds: a D3D12 SRV, UAV or a null view.
-#[derive(Debug, Clone, Copy)]
+/// What a view heap slot holds: a D3D12 SRV, UAV or a null view. It keeps the Vulkan object
+/// it names (the heap path writes from the object's description).
+#[derive(Clone, Default)]
 pub enum View {
     /// A null view: reads give zeros, writes are dropped (`robustness2`'s null descriptors).
+    #[default]
     Null,
     /// A texture SRV.
-    Sampled(vk::ImageView),
+    Sampled(Arc<ImageView>),
     /// A texture UAV.
-    Storage(vk::ImageView),
+    Storage(Arc<ImageView>),
     /// A typed buffer SRV.
-    UniformTexel(vk::BufferView),
+    UniformTexel(Arc<BufferView>),
     /// A typed buffer UAV.
-    StorageTexel(vk::BufferView),
-    /// A raw or structured buffer SRV or UAV: bytes `offset..offset + range` of `buffer`.
+    StorageTexel(Arc<BufferView>),
+    /// A raw or structured buffer SRV or UAV (or a CBV): bytes `offset..offset + range` of
+    /// `buffer`, whose first byte is at `address`.
     Bytes {
         buffer: vk::Buffer,
+        address: u64,
         offset: u64,
         range: u64,
     },
     /// A ray-tracing structure (an SRV of `RAYTRACING_ACCELERATION_STRUCTURE`).
-    Structure(vk::AccelerationStructureKHR),
+    Structure(Arc<Structure>),
 }
+
+impl std::fmt::Debug for View {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Null => f.write_str("Null"),
+            Self::Sampled(v) => write!(f, "Sampled({:?})", v.raw),
+            Self::Storage(v) => write!(f, "Storage({:?})", v.raw),
+            Self::UniformTexel(v) => write!(f, "UniformTexel({:?})", v.raw),
+            Self::StorageTexel(v) => write!(f, "StorageTexel({:?})", v.raw),
+            Self::Bytes {
+                address,
+                offset,
+                range,
+                ..
+            } => write!(f, "Bytes({:#x}+{offset}, {range})", address),
+            Self::Structure(s) => write!(f, "Structure({:#x})", s.address),
+        }
+    }
+}
+
+/// What a list binds for a heap: its descriptor set, or (with descriptor heaps) its memory.
+/// Any heap's is bound with any other's ([`crate::List::bind_sets`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HeapBind {
+    pub(crate) set: vk::DescriptorSet,
+    /// The heap's range, and its range reserved for the driver (offset, size).
+    pub(crate) address: u64,
+    pub(crate) size: u64,
+    pub(crate) reserved: (u64, u64),
+    /// The spare slot ([`DescriptorHeaps::null_slot`]).
+    pub(crate) spare: u32,
+    /// The card address of zeroed bytes ([`ZEROS`]) that null buffers pushed by address read.
+    pub(crate) zeros: u64,
+}
+
+/// Bytes kept zero beside each heap's memory, read by null buffers pushed by address (a
+/// pushed address has no null; D3D12's null root views read zeros).
+const ZEROS: u64 = 65536;
+
+impl HeapBind {
+    pub(crate) fn info(&self) -> h::BindHeapInfo {
+        h::BindHeapInfo {
+            s_type: h::st::BIND_HEAP_INFO,
+            p_next: std::ptr::null(),
+            heap_range: h::DeviceAddressRange {
+                address: self.address,
+                size: self.size,
+            },
+            reserved_range_offset: self.reserved.0,
+            reserved_range_size: self.reserved.1,
+        }
+    }
+}
+
+/// One heap's memory with descriptor heaps: mapped, and bound by its address.
+struct Region {
+    /// The CPU's address of slot 0.
+    at: *mut u8,
+    stride: usize,
+    bind: HeapBind,
+}
+
+/// A buffer of descriptor heap memory holding a view region and a sampler region.
+struct HeapMemory {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    views: Region,
+    samplers: Region,
+    /// A null view's bytes, copied into slots made null.
+    null: Box<[u8]>,
+}
+
+// SAFETY: the mapping is plain memory; slots are written as D3D12's are (a slot by one thread).
+unsafe impl Send for HeapMemory {}
+// SAFETY: as above.
+unsafe impl Sync for HeapMemory {}
 
 pub struct DescriptorHeaps {
     device: Arc<Device>,
+    /// The sets' layouts (null with descriptor heaps).
     pub view_layout: vk::DescriptorSetLayout,
     pub sampler_layout: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
-    pub view_set: vk::DescriptorSet,
-    pub sampler_set: vk::DescriptorSet,
+    view_set: vk::DescriptorSet,
+    sampler_set: vk::DescriptorSet,
+    /// The title's slots (the spare slot is past them).
     pub views: u32,
     pub samplers: u32,
     lock: Mutex<()>,
+    memory: Option<HeapMemory>,
 }
 
 /// Samplers a pipeline layout keeps beside a sampler heap's for its static ones.
@@ -76,9 +171,9 @@ const STATIC_SAMPLERS_ROOM: u32 = 2048;
 
 impl DescriptorHeaps {
     /// A view heap of `views` slots and a sampler heap of `samplers`. More than the device
-    /// allows in one set updated after binding ([`Self::most_views`], [`Self::most_samplers`])
-    /// is refused, as D3D12 refuses a shader-visible heap past its limit: callers size their
-    /// heaps by what is made (`larp-gpu` asks for 2^21 views, then for 1,000,000).
+    /// allows ([`Self::most_views`], [`Self::most_samplers`]) is refused, as D3D12 refuses a
+    /// shader-visible heap past its limit: callers size their heaps by what is made (`larp-gpu`
+    /// asks for 2^21 views, then for 1,000,000).
     pub fn new(device: &Arc<Device>, views: u32, samplers: u32) -> Result<Self> {
         let (most_views, most_samplers) = (Self::most_views(device), Self::most_samplers(device));
         if views > most_views || samplers > most_samplers {
@@ -89,6 +184,25 @@ impl DescriptorHeaps {
         }
         let views = views.max(1);
         let samplers = samplers.max(1);
+        if let Some(mode) = &device.heap {
+            let memory = HeapMemory::new(device, mode, views + 1, samplers + 1)?;
+            let heaps = Self {
+                device: device.clone(),
+                view_layout: vk::DescriptorSetLayout::null(),
+                sampler_layout: vk::DescriptorSetLayout::null(),
+                pool: vk::DescriptorPool::null(),
+                view_set: vk::DescriptorSet::null(),
+                sampler_set: vk::DescriptorSet::null(),
+                views,
+                samplers,
+                lock: Mutex::new(()),
+                memory: Some(memory),
+            };
+            heaps.null_views(0, views + 1);
+            // (the spare sampler: Vulkan has no null sampler)
+            heaps.write_sampler(samplers, device.sampler(&crate::SamplerDesc::default())?);
+            return Ok(heaps);
+        }
         let lists =
             [vk::MutableDescriptorTypeListEXT::default().descriptor_types(view_types(device))];
         let flags = [vk::DescriptorBindingFlags::UPDATE_AFTER_BIND
@@ -165,6 +279,7 @@ impl DescriptorHeaps {
             views,
             samplers,
             lock: Mutex::new(()),
+            memory: None,
         };
         // every slot starts null, as a D3D12 heap's reads of unwritten slots are taken to be
         // (the title's are not defined; ours read zeros)
@@ -172,9 +287,43 @@ impl DescriptorHeaps {
         Ok(heaps)
     }
 
-    /// The most view slots one set may have on `device`: a mutable slot counts against the
-    /// limit of every kind it may hold.
+    /// Slots past the title's: with descriptor heaps, one (a null view, a default sampler) that
+    /// pushed nulls name, since Vulkan has no null sampler and a pushed index no null.
+    fn spare(&self) -> u32 {
+        u32::from(self.memory.is_some())
+    }
+
+    /// What a list binds for the view heap ([`crate::List::bind_sets`]).
+    pub fn view_bind(&self) -> HeapBind {
+        match &self.memory {
+            Some(m) => m.views.bind,
+            None => HeapBind {
+                set: self.view_set,
+                spare: self.views,
+                ..HeapBind::default()
+            },
+        }
+    }
+
+    /// What a list binds for the sampler heap.
+    pub fn sampler_bind(&self) -> HeapBind {
+        match &self.memory {
+            Some(m) => m.samplers.bind,
+            None => HeapBind {
+                set: self.sampler_set,
+                spare: self.samplers,
+                ..HeapBind::default()
+            },
+        }
+    }
+
+    /// The most view slots a heap may have on `device`: with descriptor heaps the driver's heap
+    /// size; with sets, one set's (a mutable slot counts against the limit of every kind it may
+    /// hold). With descriptor heaps one slot is kept spare.
     pub fn most_views(device: &Device) -> u32 {
+        if let Some(mode) = &device.heap {
+            return mode.most_views().saturating_sub(1);
+        }
         let mut v12 = vk::PhysicalDeviceVulkan12Properties::default();
         let mut accel = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
         let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut v12);
@@ -208,10 +357,14 @@ impl DescriptorHeaps {
         .unwrap_or(0)
     }
 
-    /// The most samplers a sampler heap may hold: what the device takes in one set updated
-    /// after binding, less room for a root signature's static samplers, which a pipeline
-    /// layout counts with the heap's (D3D12 allows 2032).
+    /// The most samplers a sampler heap may hold: with descriptor heaps the driver's heap size;
+    /// with sets, what the device takes in one set updated after binding, less room for a root
+    /// signature's static samplers, which a pipeline layout counts with the heap's (D3D12 allows
+    /// 2032). With descriptor heaps one slot is kept spare.
     pub fn most_samplers(device: &Device) -> u32 {
+        if let Some(mode) = &device.heap {
+            return mode.most_samplers().saturating_sub(1);
+        }
         let mut v12 = vk::PhysicalDeviceVulkan12Properties::default();
         let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut v12);
         unsafe {
@@ -227,7 +380,14 @@ impl DescriptorHeaps {
     }
 
     /// `CreateShaderResourceView` / `CreateUnorderedAccessView` into slot `slot` of the view heap.
-    pub fn write_view(&self, slot: u32, view: View) {
+    pub fn write_view(&self, slot: u32, view: &View) {
+        if let Some(m) = &self.memory {
+            if slot <= self.views {
+                // (with descriptor heaps, the spare slot past the title's is ours too)
+                m.write_view(&self.device, slot, view);
+            }
+            return;
+        }
         let image = |v: vk::ImageView, layout| {
             [vk::DescriptorImageInfo::default()
                 .image_view(v)
@@ -248,25 +408,25 @@ impl DescriptorHeaps {
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .image_info(&images),
             View::Sampled(v) => {
-                images = image(v, vk::ImageLayout::GENERAL);
+                images = image(v.raw, vk::ImageLayout::GENERAL);
                 write
                     .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                     .image_info(&images)
             }
             View::Storage(v) => {
-                images = image(v, vk::ImageLayout::GENERAL);
+                images = image(v.raw, vk::ImageLayout::GENERAL);
                 write
                     .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                     .image_info(&images)
             }
             View::UniformTexel(v) => {
-                texels = [v];
+                texels = [v.raw];
                 write
                     .descriptor_type(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
                     .texel_buffer_view(&texels)
             }
             View::StorageTexel(v) => {
-                texels = [v];
+                texels = [v.raw];
                 write
                     .descriptor_type(vk::DescriptorType::STORAGE_TEXEL_BUFFER)
                     .texel_buffer_view(&texels)
@@ -275,17 +435,18 @@ impl DescriptorHeaps {
                 buffer,
                 offset,
                 range,
+                ..
             } => {
                 buffers = [vk::DescriptorBufferInfo::default()
-                    .buffer(buffer)
-                    .offset(offset)
-                    .range(range)];
+                    .buffer(*buffer)
+                    .offset(*offset)
+                    .range(*range)];
                 write
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                     .buffer_info(&buffers)
             }
             View::Structure(s) => {
-                structures = [s];
+                structures = [s.raw];
                 structure = structure.acceleration_structures(&structures);
                 let mut write = write
                     .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
@@ -300,6 +461,20 @@ impl DescriptorHeaps {
 
     /// Null views in slots `from..from + n`.
     pub fn null_views(&self, from: u32, n: u32) {
+        let n = n.min((self.views + self.spare()).saturating_sub(from));
+        if let Some(m) = &self.memory {
+            for slot in from..from + n {
+                // SAFETY: a slot of the region (`n` is bounded by it), the null's size.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        m.null.as_ptr(),
+                        m.views.at.add(slot as usize * m.views.stride),
+                        m.null.len(),
+                    )
+                };
+            }
+            return;
+        }
         const CHUNK: u32 = 4096;
         let nulls = vec![vk::DescriptorImageInfo::default(); n.min(CHUNK) as usize];
         let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -319,6 +494,32 @@ impl DescriptorHeaps {
 
     /// `CreateSampler` into slot `slot` of the sampler heap.
     pub fn write_sampler(&self, slot: u32, sampler: vk::Sampler) {
+        if slot >= self.samplers + self.spare() {
+            return;
+        }
+        if let Some(m) = &self.memory {
+            let made = self.device.with_sampler_info(sampler, true, |info| {
+                let range = h::HostAddressRange {
+                    // SAFETY: a slot of the region.
+                    address: unsafe { m.samplers.at.add(slot as usize * m.samplers.stride) }.cast(),
+                    size: m.samplers.stride,
+                };
+                // SAFETY: one create info and one range in the heap's mapping.
+                unsafe {
+                    (self.device.heap_mode().fns.write_samplers)(
+                        self.device.raw.handle(),
+                        1,
+                        info,
+                        &range,
+                    )
+                }
+            });
+            match made {
+                Some(vk::Result::SUCCESS) => {}
+                other => tracing::warn!(?other, slot, "a sampler descriptor was not written"),
+            }
+            return;
+        }
         let info = [vk::DescriptorImageInfo::default().sampler(sampler)];
         let write = vk::WriteDescriptorSet::default()
             .dst_set(self.sampler_set)
@@ -332,12 +533,26 @@ impl DescriptorHeaps {
 
     /// `CopyDescriptorsSimple` within the view heap: `n` slots from `from` to `to`.
     pub fn copy_views(&self, to: u32, from: u32, n: u32) {
-        self.copy(self.view_set, to, from, n);
+        let end = self.views;
+        if to.max(from).saturating_add(n) > end {
+            return;
+        }
+        match &self.memory {
+            Some(m) => m.views.copy(to, from, n),
+            None => self.copy(self.view_set, to, from, n),
+        }
     }
 
     /// `CopyDescriptorsSimple` within the sampler heap.
     pub fn copy_samplers(&self, to: u32, from: u32, n: u32) {
-        self.copy(self.sampler_set, to, from, n);
+        let end = self.samplers;
+        if to.max(from).saturating_add(n) > end {
+            return;
+        }
+        match &self.memory {
+            Some(m) => m.samplers.copy(to, from, n),
+            None => self.copy(self.sampler_set, to, from, n),
+        }
     }
 
     fn copy(&self, set: vk::DescriptorSet, to: u32, from: u32, n: u32) {
@@ -376,9 +591,284 @@ impl DescriptorHeaps {
     }
 }
 
+impl Region {
+    /// `n` slots from `from` to `to`, overlapping or not (`memmove`).
+    fn copy(&self, to: u32, from: u32, n: u32) {
+        if n == 0 || to == from {
+            return;
+        }
+        // SAFETY: slots of the region (the caller bounds them).
+        unsafe {
+            std::ptr::copy(
+                self.at.add(from as usize * self.stride),
+                self.at.add(to as usize * self.stride),
+                n as usize * self.stride,
+            )
+        };
+    }
+}
+
+impl HeapMemory {
+    /// A buffer of heap memory with `views` view slots and `samplers` sampler slots, each
+    /// region followed by the driver's reserved range, card memory the CPU writes where there
+    /// is some (resizable BAR), else the system's.
+    fn new(device: &Arc<Device>, mode: &HeapMode, views: u32, samplers: u32) -> Result<Self> {
+        let p = &mode.props;
+        let align = p
+            .resource_heap_alignment
+            .max(p.sampler_heap_alignment)
+            .max(256);
+        let view_bytes = u64::from(views) * u64::from(mode.view_stride);
+        let view_reserved = p.min_resource_heap_reserved_range;
+        let view_size = (view_bytes + view_reserved).next_multiple_of(align);
+        let sampler_bytes = u64::from(samplers) * u64::from(mode.sampler_stride);
+        // (the reserved range for embedded samplers: root signatures' static samplers are)
+        let sampler_reserved = p.min_sampler_heap_reserved_range_with_embedded;
+        let sampler_size = (sampler_bytes + sampler_reserved).next_multiple_of(align);
+        // (room to align the first region's address by hand: buffers' addresses should be
+        // aligned to the heaps', and need not be)
+        let size = view_size + sampler_size + ZEROS + align;
+        let info =
+            device.shared_buffer(vk::BufferCreateInfo::default().size(size).usage(
+                h::BUFFER_USAGE_DESCRIPTOR_HEAP | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
+            ));
+        let d = &device.raw;
+        let buffer =
+            unsafe { d.create_buffer(&info, None) }.map_err(vk_err("vkCreateBuffer (heap)"))?;
+        let req = unsafe { d.get_buffer_memory_requirements(buffer) };
+        let types = &device.memory.memory_types[..device.memory.memory_type_count as usize];
+        let mut memory = Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        for kind in [crate::HeapKind::CardUpload, crate::HeapKind::Upload] {
+            let Some(t) = crate::memory::choose(types, req.memory_type_bits, 0, kind) else {
+                continue;
+            };
+            let info = vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(t)
+                .push_next(&mut flags);
+            memory = unsafe { d.allocate_memory(&info, None) };
+            if memory.is_ok() {
+                break;
+            }
+        }
+        let memory = match memory {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { d.destroy_buffer(buffer, None) };
+                return Err(vk_err("vkAllocateMemory (heap)")(e));
+            }
+        };
+        let mapped = unsafe {
+            d.bind_buffer_memory(buffer, memory, 0)
+                .and_then(|()| d.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()))
+        };
+        let mapped: *mut u8 = match mapped {
+            Ok(p) => p.cast(),
+            Err(e) => {
+                unsafe {
+                    d.destroy_buffer(buffer, None);
+                    d.free_memory(memory, None);
+                }
+                return Err(vk_err("vkMapMemory (heap)")(e));
+            }
+        };
+        let base = unsafe {
+            d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
+        };
+        let first = base.next_multiple_of(align);
+        let skip = (first - base) as usize;
+        let zeros = first + view_size + sampler_size;
+        // SAFETY: the last `ZEROS` bytes counted in, within the mapping.
+        unsafe {
+            std::ptr::write_bytes(
+                mapped.add(skip + (zeros - first) as usize),
+                0,
+                ZEROS as usize,
+            )
+        };
+        let region = |at: u64, bytes: u64, size: u64, stride: u32, spare: u32| Region {
+            // SAFETY: within the mapping (`size` was counted in).
+            at: unsafe { mapped.add(skip + (at - first) as usize) },
+            stride: stride as usize,
+            bind: HeapBind {
+                set: vk::DescriptorSet::null(),
+                address: at,
+                size,
+                reserved: (bytes, size - bytes),
+                spare,
+                zeros,
+            },
+        };
+        let views_region = region(first, view_bytes, view_size, mode.view_stride, views - 1);
+        let samplers_region = region(
+            first + view_size,
+            sampler_bytes,
+            sampler_size,
+            mode.sampler_stride,
+            samplers - 1,
+        );
+        // the null view's bytes, from the driver
+        let mut null = vec![0u8; mode.view_stride as usize].into_boxed_slice();
+        let info = h::ResourceDescriptorInfo {
+            s_type: h::st::RESOURCE_DESCRIPTOR_INFO,
+            p_next: std::ptr::null(),
+            ty: vk::DescriptorType::SAMPLED_IMAGE,
+            data: h::ResourceDescriptorData {
+                image: std::ptr::null(),
+            },
+        };
+        let range = h::HostAddressRange {
+            address: null.as_mut_ptr().cast(),
+            size: null.len(),
+        };
+        // SAFETY: one description, one range of `null`.
+        let r = unsafe { (mode.fns.write_resources)(d.handle(), 1, &info, &range) };
+        if r != vk::Result::SUCCESS {
+            tracing::warn!(
+                ?r,
+                "the null view's descriptor was not written: zeros stand in"
+            );
+        }
+        Ok(Self {
+            buffer,
+            memory,
+            views: views_region,
+            samplers: samplers_region,
+            null,
+        })
+    }
+
+    /// Slot `slot` of the view region as `view` describes.
+    fn write_view(&self, device: &Device, slot: u32, view: &View) {
+        let mode = device.heap_mode();
+        let dst = h::HostAddressRange {
+            // SAFETY: a slot of the region (the caller bounds it).
+            address: unsafe { self.views.at.add(slot as usize * self.views.stride) }.cast(),
+            size: self.views.stride,
+        };
+        let mut texel = h::TexelBufferDescriptorInfo {
+            s_type: h::st::TEXEL_BUFFER_DESCRIPTOR_INFO,
+            p_next: std::ptr::null(),
+            format: vk::Format::UNDEFINED,
+            address_range: h::DeviceAddressRange::default(),
+        };
+        let range: h::DeviceAddressRange;
+        let mut usage = vk::ImageViewUsageCreateInfo::default();
+        let mut view_info: vk::ImageViewCreateInfo<'static>;
+        let mut image = h::ImageDescriptorInfo {
+            s_type: h::st::IMAGE_DESCRIPTOR_INFO,
+            p_next: std::ptr::null(),
+            p_view: std::ptr::null(),
+            layout: vk::ImageLayout::GENERAL,
+        };
+        let (ty, data) = match view {
+            View::Null => {
+                // SAFETY: the null's bytes, a slot's size at most.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        self.null.as_ptr(),
+                        dst.address.cast::<u8>(),
+                        self.null.len(),
+                    )
+                };
+                return;
+            }
+            View::Sampled(v) | View::Storage(v) => {
+                let storage = matches!(view, View::Storage(_));
+                usage.usage = if storage {
+                    vk::ImageUsageFlags::STORAGE
+                } else {
+                    vk::ImageUsageFlags::SAMPLED
+                };
+                view_info = v.create_info();
+                view_info.p_next = (&raw const usage).cast();
+                image.p_view = (&raw const view_info).cast();
+                let ty = if storage {
+                    vk::DescriptorType::STORAGE_IMAGE
+                } else {
+                    vk::DescriptorType::SAMPLED_IMAGE
+                };
+                (
+                    ty,
+                    h::ResourceDescriptorData {
+                        image: &raw const image,
+                    },
+                )
+            }
+            View::UniformTexel(v) | View::StorageTexel(v) => {
+                texel.format = v.format;
+                texel.address_range = h::DeviceAddressRange {
+                    address: v.address,
+                    size: v.range,
+                };
+                let ty = if matches!(view, View::StorageTexel(_)) {
+                    vk::DescriptorType::STORAGE_TEXEL_BUFFER
+                } else {
+                    vk::DescriptorType::UNIFORM_TEXEL_BUFFER
+                };
+                (
+                    ty,
+                    h::ResourceDescriptorData {
+                        texel_buffer: &raw const texel,
+                    },
+                )
+            }
+            View::Bytes {
+                address,
+                offset,
+                range: bytes,
+                ..
+            } => {
+                range = h::DeviceAddressRange {
+                    address: address + offset,
+                    size: *bytes,
+                };
+                (
+                    vk::DescriptorType::STORAGE_BUFFER,
+                    h::ResourceDescriptorData {
+                        address_range: &raw const range,
+                    },
+                )
+            }
+            View::Structure(s) => {
+                range = h::DeviceAddressRange {
+                    address: s.address,
+                    size: 0,
+                };
+                (
+                    vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
+                    h::ResourceDescriptorData {
+                        address_range: &raw const range,
+                    },
+                )
+            }
+        };
+        let info = h::ResourceDescriptorInfo {
+            s_type: h::st::RESOURCE_DESCRIPTOR_INFO,
+            p_next: std::ptr::null(),
+            ty,
+            data,
+        };
+        // SAFETY: one description, whose pointers are to locals alive here, and one range in
+        // the heap's mapping.
+        let r = unsafe { (mode.fns.write_resources)(device.raw.handle(), 1, &info, &dst) };
+        if r != vk::Result::SUCCESS {
+            tracing::warn!(?r, slot, ?view, "a view descriptor was not written");
+        }
+    }
+}
+
 impl Drop for DescriptorHeaps {
     fn drop(&mut self) {
         unsafe {
+            if let Some(m) = &self.memory {
+                self.device.raw.destroy_buffer(m.buffer, None);
+                self.device.raw.unmap_memory(m.memory);
+                self.device.raw.free_memory(m.memory, None);
+                return;
+            }
             self.device.raw.destroy_descriptor_pool(self.pool, None);
             self.device
                 .raw

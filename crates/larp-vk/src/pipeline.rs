@@ -286,6 +286,12 @@ fn wave_size_fits(device: &Device, stage: vk::ShaderStageFlags, w: u32) -> Resul
     Ok(false)
 }
 
+/// The flags of a pipeline made with descriptor heaps (its layout null).
+fn heap_flags() -> vk::PipelineCreateFlags2CreateInfoKHR<'static> {
+    vk::PipelineCreateFlags2CreateInfoKHR::default()
+        .flags(crate::heapapi::PIPELINE_CREATE_2_DESCRIPTOR_HEAP)
+}
+
 impl Pipeline {
     /// A compute pipeline of `spirv` (entry point `main`) bound as `root` lays out. With
     /// `wave_size`, the program runs in subgroups of exactly that many lanes, every one full
@@ -317,9 +323,20 @@ impl Pipeline {
                 stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
             }
         }
-        let info = vk::ComputePipelineCreateInfo::default()
+        let mut mapping = root
+            .heap
+            .as_ref()
+            .map(|h| crate::heapapi::ShaderMappingInfo::new(&h.mappings));
+        if let Some(m) = &mut mapping {
+            stage = stage.push_next(m);
+        }
+        let mut flags = heap_flags();
+        let mut info = vk::ComputePipelineCreateInfo::default()
             .stage(stage)
             .layout(root.layout);
+        if root.heap.is_some() {
+            info = info.push_next(&mut flags);
+        }
         let made = unsafe {
             device
                 .raw
@@ -417,18 +434,30 @@ impl Pipeline {
             };
             stages.push((stage, module, fits));
         }
+        let mut mappings: Vec<_> = stages
+            .iter()
+            .filter_map(|_| {
+                root.heap
+                    .as_ref()
+                    .map(|h| crate::heapapi::ShaderMappingInfo::new(&h.mappings))
+            })
+            .collect();
         sizes.extend(stages.iter().map(|&(_, _, w)| {
             vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
                 .required_subgroup_size(w.unwrap_or(0))
         }));
+        let mut mapping_iter = mappings.iter_mut();
         let stage_infos: Vec<_> = stages
             .iter()
             .zip(sizes.iter_mut())
             .map(|(&(stage, module, w), size)| {
-                let info = vk::PipelineShaderStageCreateInfo::default()
+                let mut info = vk::PipelineShaderStageCreateInfo::default()
                     .stage(stage)
                     .module(module)
                     .name(c"main");
+                if let Some(m) = mapping_iter.next() {
+                    info = info.push_next(m);
+                }
                 if w.is_some() {
                     info.push_next(size)
                 } else {
@@ -654,6 +683,10 @@ impl Pipeline {
             .dynamic_state(&dynamic)
             .layout(root.layout)
             .push_next(&mut rendering);
+        let mut flags = heap_flags();
+        if root.heap.is_some() {
+            info = info.push_next(&mut flags);
+        }
         if !mesh {
             info = info
                 .vertex_input_state(&vertex_input)

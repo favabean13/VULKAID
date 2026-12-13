@@ -172,8 +172,9 @@ fn a_translated_compute_program_adds_and_stores() {
     const OUT_SLOT: u32 = 7;
     heaps.write_view(
         OUT_SLOT,
-        View::Bytes {
+        &View::Bytes {
             buffer: out.raw,
+            address: out.address,
             offset: 0,
             range: 256,
         },
@@ -346,7 +347,7 @@ fn translated_samples_take_offsets_known_at_run_time() {
     let level0: Vec<u32> = (1..=8).map(|n| (10.0 * n as f32).to_bits()).collect();
     let level1: Vec<u32> = (1..=4).map(|n| (100.0 * n as f32).to_bits()).collect();
     let texels = upload(&d, &[level0, vec![0; 120], level1].concat(), 1024);
-    let srv = ImageView::whole(&texture, 0, ViewUse::Sampled).unwrap();
+    let srv = std::sync::Arc::new(ImageView::whole(&texture, 0, ViewUse::Sampled).unwrap());
     let sampler = SamplerDesc {
         filter: 0,
         ..Default::default()
@@ -356,7 +357,7 @@ fn translated_samples_take_offsets_known_at_run_time() {
     let out = run_image_program(
         &d,
         &shader,
-        View::Sampled(srv.raw),
+        View::Sampled(srv.clone()),
         Some(&sampler),
         constants,
         |list| {
@@ -424,13 +425,14 @@ fn run_image_program(
     const SAMPLER_SLOT: u32 = 3;
     heaps.write_view(
         OUT_SLOT,
-        View::Bytes {
+        &View::Bytes {
             buffer: out.raw,
+            address: out.address,
             offset: 0,
             range: 256,
         },
     );
-    heaps.write_view(IMAGE_SLOT, view);
+    heaps.write_view(IMAGE_SLOT, &view);
     if let Some(desc) = sampler {
         heaps.write_sampler(SAMPLER_SLOT, d.sampler(desc).unwrap());
     }
@@ -527,40 +529,47 @@ fn translated_image_atomics_add() {
         },
     )
     .unwrap();
-    let uav = ImageView::whole(&texture, 0, ViewUse::Storage).unwrap();
+    let uav = std::sync::Arc::new(ImageView::whole(&texture, 0, ViewUse::Storage).unwrap());
     let texels = upload(&d, &[100, 200, 300, 400], 256);
-    let out = run_image_program(&d, &shader, View::Storage(uav.raw), None, [5, 7], |list| {
-        list.barrier(&[Barrier::Image {
-            image: &texture,
-            before: State::Undefined,
-            after: State::CopyDest,
-            mips: None,
-            layers: None,
-        }]);
-        let footprint = Footprint {
-            offset: 0,
-            row_pitch: 256,
-            width: 4,
-            height: 1,
-            depth: 1,
-            slice_height: 0,
-        };
-        list.copy_buffer_to_image(
-            &texture,
-            (0, 0, vk::ImageAspectFlags::COLOR),
-            vk::Offset3D::default(),
-            &texels,
-            footprint,
-        )
-        .unwrap();
-        list.barrier(&[Barrier::Image {
-            image: &texture,
-            before: State::CopyDest,
-            after: State::UnorderedAccess,
-            mips: None,
-            layers: None,
-        }]);
-    });
+    let out = run_image_program(
+        &d,
+        &shader,
+        View::Storage(uav.clone()),
+        None,
+        [5, 7],
+        |list| {
+            list.barrier(&[Barrier::Image {
+                image: &texture,
+                before: State::Undefined,
+                after: State::CopyDest,
+                mips: None,
+                layers: None,
+            }]);
+            let footprint = Footprint {
+                offset: 0,
+                row_pitch: 256,
+                width: 4,
+                height: 1,
+                depth: 1,
+                slice_height: 0,
+            };
+            list.copy_buffer_to_image(
+                &texture,
+                (0, 0, vk::ImageAspectFlags::COLOR),
+                vk::Offset3D::default(),
+                &texels,
+                footprint,
+            )
+            .unwrap();
+            list.barrier(&[Barrier::Image {
+                image: &texture,
+                before: State::CopyDest,
+                after: State::UnorderedAccess,
+                mips: None,
+                layers: None,
+            }]);
+        },
+    );
     assert_eq!(
         out[..3],
         [200, 205, 212],

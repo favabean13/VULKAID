@@ -42,9 +42,11 @@ pub enum Desc {
         uav: bool,
         kept: Option<Kept>,
     },
-    /// A constant buffer view.
+    /// A constant buffer view: bytes `offset..offset + size` of the buffer at card address
+    /// `address`.
     Cbv {
         buffer: vk::Buffer,
+        address: u64,
         offset: u64,
         size: u64,
     },
@@ -101,15 +103,17 @@ impl Heap {
     pub(crate) fn write(&self, index: u32, desc: Desc) {
         if let Some(sets) = &self.vk {
             match &desc {
-                Desc::View { view, .. } => sets.write_view(index, *view),
+                Desc::View { view, .. } => sets.write_view(index, view),
                 Desc::Cbv {
                     buffer,
+                    address,
                     offset,
                     size,
                 } => sets.write_view(
                     index,
-                    larp_vk::View::Bytes {
+                    &larp_vk::View::Bytes {
                         buffer: *buffer,
+                        address: *address,
                         offset: *offset,
                         range: *size,
                     },
@@ -576,6 +580,7 @@ impl ID3D12Device {
             let b = r.buffer()?;
             Some(Desc::Cbv {
                 buffer: b.raw,
+                address: b.address,
                 offset,
                 size: u64::from(d.SizeInBytes).min(b.size - offset),
             })
@@ -619,7 +624,7 @@ impl ID3D12Device {
             };
             let s = r.structure(offset, larp_vk::Level::Top)?;
             return Ok(Desc::View {
-                view: larp_vk::View::Structure(s.raw),
+                view: larp_vk::View::Structure(s.clone()),
                 uav: false,
                 kept: Some(Kept::Structure(s)),
             });
@@ -632,6 +637,7 @@ impl ID3D12Device {
                 return Ok(Desc::View {
                     view: larp_vk::View::Bytes {
                         buffer: b.raw,
+                        address: b.address,
                         offset: 0,
                         range: b.size,
                     },
@@ -654,6 +660,7 @@ impl ID3D12Device {
                 None => Desc::View {
                     view: larp_vk::View::Bytes {
                         buffer: b.raw,
+                        address: b.address,
                         offset,
                         range,
                     },
@@ -663,7 +670,7 @@ impl ID3D12Device {
                 Some(f) => {
                     let view = r.buffer_view(f, offset, range, false)?;
                     Desc::View {
-                        view: larp_vk::View::UniformTexel(view.raw),
+                        view: larp_vk::View::UniformTexel(view.clone()),
                         uav: false,
                         kept: Some(Kept::Buffer(view)),
                     }
@@ -756,7 +763,7 @@ impl ID3D12Device {
         };
         let view = r.image_view(v)?;
         Ok(Desc::View {
-            view: larp_vk::View::Sampled(view.raw),
+            view: larp_vk::View::Sampled(view.clone()),
             uav: false,
             kept: Some(Kept::Image(view)),
         })
@@ -798,6 +805,7 @@ impl ID3D12Device {
                 return Ok(Desc::View {
                     view: larp_vk::View::Bytes {
                         buffer: b.raw,
+                        address: b.address,
                         offset: 0,
                         range: b.size,
                     },
@@ -820,6 +828,7 @@ impl ID3D12Device {
                 None => Desc::View {
                     view: larp_vk::View::Bytes {
                         buffer: b.raw,
+                        address: b.address,
                         offset,
                         range,
                     },
@@ -829,7 +838,7 @@ impl ID3D12Device {
                 Some(f) => {
                     let view = r.buffer_view(f, offset, range, true)?;
                     Desc::View {
-                        view: larp_vk::View::StorageTexel(view.raw),
+                        view: larp_vk::View::StorageTexel(view.clone()),
                         uav: true,
                         kept: Some(Kept::Buffer(view)),
                     }
@@ -891,7 +900,7 @@ impl ID3D12Device {
         };
         let view = r.image_view(v)?;
         Ok(Desc::View {
-            view: larp_vk::View::Storage(view.raw),
+            view: larp_vk::View::Storage(view.clone()),
             uav: true,
             kept: Some(Kept::Image(view)),
         })

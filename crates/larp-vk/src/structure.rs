@@ -441,35 +441,16 @@ impl List {
     /// Root SRVs of structures (`SetComputeRootShaderResourceView` of a structure's address),
     /// each `(root parameter, structure)`, for the bound pipeline.
     pub fn set_root_structures(&mut self, of: &[(u8, &Structure)]) -> Result<()> {
-        let Some((point, root)) = self.bound.clone() else {
-            return Err(Error::Other("root arguments before a pipeline".into()));
-        };
-        let raw: Vec<[vk::AccelerationStructureKHR; 1]> = of.iter().map(|s| [s.1.raw]).collect();
-        let mut infos: Vec<_> = raw
+        let pushed: Vec<_> = of
             .iter()
-            .map(|r| {
-                vk::WriteDescriptorSetAccelerationStructureKHR::default().acceleration_structures(r)
+            .map(|&(slot, s)| {
+                (
+                    SHIFT_SRV + u32::from(slot),
+                    vk::DescriptorType::ACCELERATION_STRUCTURE_KHR,
+                    crate::root::Pushed::Structure(s.raw, s.address),
+                )
             })
             .collect();
-        let writes: Vec<_> = infos
-            .iter_mut()
-            .zip(of)
-            .map(|(info, &(slot, _))| {
-                let mut w = vk::WriteDescriptorSet::default()
-                    .dst_binding(SHIFT_SRV + u32::from(slot))
-                    .descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
-                    .push_next(info);
-                w.descriptor_count = 1;
-                w
-            })
-            .collect();
-        if !writes.is_empty() {
-            unsafe {
-                self.device
-                    .push
-                    .cmd_push_descriptor_set(self.raw, point, root.layout, 1, &writes)
-            };
-        }
-        Ok(())
+        self.push_root(&pushed)
     }
 }

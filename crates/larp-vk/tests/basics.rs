@@ -123,8 +123,9 @@ fn the_view_heap_takes_views_copies_and_nulls() {
     for slot in 0..64 {
         heaps.write_view(
             slot,
-            View::Bytes {
+            &View::Bytes {
                 buffer: buffer.raw,
+                address: buffer.address,
                 offset: u64::from(slot) * 256,
                 range: 256,
             },

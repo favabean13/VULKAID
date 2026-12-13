@@ -281,12 +281,18 @@ impl List {
                         &vk::DependencyInfo::default().memory_barriers(&after),
                     );
                     // the program the title bound, back (its descriptor sets stay bound: binding
-                    // a pipeline disturbs none)
+                    // a pipeline disturbs none; its push data, which the constants replaced, is
+                    // pushed again)
                     if let Some(p) = self.compute_pipeline {
                         d.cmd_bind_pipeline(raw, vk::PipelineBindPoint::COMPUTE, p);
                     }
+                }
+                self.push_compute_again();
+                unsafe {
                     for i in 0..u64::from(max) {
-                        d.cmd_dispatch_indirect(raw, scratch, to + i * 12);
+                        self.device
+                            .raw
+                            .cmd_dispatch_indirect(raw, scratch, to + i * 12);
                     }
                 }
             }

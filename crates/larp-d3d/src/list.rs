@@ -16,7 +16,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
 use larp_vk::vk;
-use larp_vk::{Pushed, QueueKind, State as VkState};
+use larp_vk::{HeapBind, Pushed, QueueKind, State as VkState};
 
 use crate::com::*;
 use crate::descriptor::{self, Desc, INCREMENT};
@@ -42,6 +42,10 @@ pub(crate) struct Ring {
     /// Typed buffer views the lists pushed, held until they have run (a slot may be given
     /// another view before then, which retires the one the list has).
     held: Vec<Arc<larp_vk::BufferView>>,
+    /// The pipeline states the lists bound, held until they have run: a state the title lets go
+    /// of while a list that ran it is in flight would otherwise free the code the card runs (an
+    /// instruction fault), and a new state at its address would pass for it.
+    pipelines: Vec<ID3D12PipelineState>,
 }
 
 // SAFETY: the pointers are the chunks' own mappings, used by one list at a time.
@@ -52,14 +56,16 @@ impl Ring {
         self.chunk = 0;
         self.used = 0;
         self.held.clear();
+        self.pipelines.clear();
     }
 
-    /// `bytes` of upload memory: the buffer, the offset in it and the CPU's pointer there.
+    /// `bytes` of upload memory: the buffer, its card address, the offset in it and the CPU's
+    /// pointer there.
     fn alloc(
         &mut self,
         device: &Arc<larp_vk::Device>,
         bytes: u64,
-    ) -> larp_vk::Result<(vk::Buffer, u32, *mut u8)> {
+    ) -> larp_vk::Result<(vk::Buffer, u64, u32, *mut u8)> {
         let bytes = bytes.max(16).next_multiple_of(RING_ALIGN);
         loop {
             if let Some((b, p)) = self.chunks.get(self.chunk) {
@@ -67,7 +73,7 @@ impl Ring {
                     let at = self.used;
                     self.used += bytes;
                     // SAFETY: inside the chunk's mapping.
-                    return Ok((b.raw, at as u32, unsafe { p.add(at as usize) }));
+                    return Ok((b.raw, b.address, at as u32, unsafe { p.add(at as usize) }));
                 }
                 self.chunk += 1;
                 self.used = 0;
@@ -190,8 +196,15 @@ pub(crate) struct Rec {
     allocator: Option<ID3D12CommandAllocator>,
     ring: Ring,
     pub(crate) open: bool,
-    view_set: vk::DescriptorSet,
-    sampler_set: vk::DescriptorSet,
+    /// The bound heaps: what the Vulkan list binds for them, and (with descriptor heaps) the
+    /// addresses of their D3D12 slots, which tables name.
+    views: HeapBind,
+    samplers: HeapBind,
+    view_slots: (usize, usize),
+    sampler_slots: (usize, usize),
+    /// Descriptor heaps are on: a table's images, texel buffers and samplers are pushed as slot
+    /// indices of the bound heaps, its buffers and root views by address.
+    heaps: bool,
     gfx: Bind,
     cmp: Bind,
     gfx_pso: Option<ID3D12PipelineState>,
@@ -278,7 +291,8 @@ fn misaligned(device: &Device, pipeline: &crate::com::Common, binding: u32, va: 
     );
 }
 
-/// The null descriptor of a type (robustness2's null descriptors).
+/// The null descriptor of a type (robustness2's null descriptors; with descriptor heaps, a
+/// heap's spare slot or the zeroed bytes of a null address).
 fn null_pushed(ty: vk::DescriptorType) -> Pushed {
     use vk::DescriptorType as T;
     match ty {
@@ -286,33 +300,75 @@ fn null_pushed(ty: vk::DescriptorType) -> Pushed {
         T::SAMPLED_IMAGE | T::STORAGE_IMAGE => {
             Pushed::Image(vk::ImageView::null(), vk::ImageLayout::GENERAL)
         }
-        T::ACCELERATION_STRUCTURE_KHR => Pushed::Structure(vk::AccelerationStructureKHR::null()),
+        T::ACCELERATION_STRUCTURE_KHR => Pushed::Structure(vk::AccelerationStructureKHR::null(), 0),
         T::SAMPLER => Pushed::Sampler(vk::Sampler::null()),
-        _ => Pushed::Buffer(vk::Buffer::null(), 0, vk::WHOLE_SIZE),
+        _ => Pushed::Buffer {
+            buffer: vk::Buffer::null(),
+            address: 0,
+            offset: 0,
+            range: vk::WHOLE_SIZE,
+        },
     }
 }
 
-/// A slot's descriptor as pushed for a binding of type `ty`.
+/// Whether a binding of type `ty` reads a heap slot by index under descriptor heaps (its other
+/// types are pushed by address).
+fn by_index(ty: vk::DescriptorType) -> bool {
+    use vk::DescriptorType as T;
+    matches!(
+        ty,
+        T::SAMPLED_IMAGE
+            | T::STORAGE_IMAGE
+            | T::UNIFORM_TEXEL_BUFFER
+            | T::STORAGE_TEXEL_BUFFER
+            | T::SAMPLER
+    )
+}
+
+/// The index of the slot at address `at` in a heap whose slots span `slots`; the spare slot's
+/// (`u32::MAX`) for a slot of another heap, which D3D12 leaves undefined.
+fn slot_index(at: usize, slots: (usize, usize)) -> u32 {
+    if (slots.0..slots.1).contains(&at) {
+        ((at - slots.0) / INCREMENT as usize) as u32
+    } else {
+        u32::MAX
+    }
+}
+
+/// A slot's descriptor as pushed for a binding of type `ty` (without descriptor heaps, or a
+/// buffer's with them).
 fn slot_pushed(desc: &Desc, ty: vk::DescriptorType) -> Pushed {
     use larp_vk::View as V;
     let general = vk::ImageLayout::GENERAL;
     match desc {
-        Desc::View { view, .. } => match *view {
-            V::Sampled(v) | V::Storage(v) => Pushed::Image(v, general),
-            V::UniformTexel(v) | V::StorageTexel(v) => Pushed::Texel(v),
-            V::Bytes {
+        Desc::View { view, .. } => match view {
+            V::Sampled(v) | V::Storage(v) => Pushed::Image(v.raw, general),
+            V::UniformTexel(v) | V::StorageTexel(v) => Pushed::Texel(v.raw),
+            &V::Bytes {
                 buffer,
+                address,
                 offset,
                 range,
-            } => Pushed::Buffer(buffer, offset, range),
-            V::Structure(s) => Pushed::Structure(s),
+            } => Pushed::Buffer {
+                buffer,
+                address,
+                offset,
+                range,
+            },
+            V::Structure(s) => Pushed::Structure(s.raw, s.address),
             V::Null => null_pushed(ty),
         },
-        Desc::Cbv {
+        &Desc::Cbv {
             buffer,
+            address,
             offset,
             size,
-        } => Pushed::Buffer(*buffer, *offset, *size),
+        } => Pushed::Buffer {
+            buffer,
+            address,
+            offset,
+            range: size,
+        },
         Desc::Sampler(s) => Pushed::Sampler(*s),
         Desc::Empty | Desc::Target { .. } => null_pushed(ty),
     }
@@ -367,10 +423,11 @@ impl Rec {
             },
             Shared::as_ptr(state) as usize,
         );
-        let (view_set, sampler_set) = (self.view_set, self.sampler_set);
+        let (views, samplers) = (self.views, self.samplers);
         if self.bound != want {
-            self.vk()?.bind_sets(&state.vk, view_set, sampler_set);
+            self.vk()?.bind_sets(&state.vk, views, samplers);
             self.bound = want;
+            self.ring.pipelines.push(pso.clone());
             let bind = if compute {
                 &mut self.cmp
             } else {
@@ -421,6 +478,22 @@ impl Rec {
                     Arg::None => continue,
                     Arg::Table(base) => {
                         let at = base as usize + t.index as usize * INCREMENT as usize;
+                        // (a table's storage buffers and structures too: through the slot's
+                        // descriptor, whose bounds are checked and which may be null)
+                        if self.heaps
+                            && (by_index(t.ty)
+                                || t.ty == vk::DescriptorType::STORAGE_BUFFER
+                                || t.ty == vk::DescriptorType::ACCELERATION_STRUCTURE_KHR)
+                        {
+                            // (the bound heap holds the slot's descriptor: no need to read it)
+                            let slots = if t.ty == vk::DescriptorType::SAMPLER {
+                                self.sampler_slots
+                            } else {
+                                self.view_slots
+                            };
+                            pushes.push((t.binding, t.ty, Pushed::Slot(slot_index(at, slots))));
+                            continue;
+                        }
                         // SAFETY: a table of a live heap, as D3D12 asks of the caller.
                         let desc = unsafe { descriptor::read(at) };
                         if let Desc::View {
@@ -432,20 +505,53 @@ impl Rec {
                         }
                         slot_pushed(&desc, t.ty)
                     }
+                    Arg::View(va) if self.heaps => match t.ty {
+                        vk::DescriptorType::ACCELERATION_STRUCTURE_KHR => {
+                            match self.buffer_at(device, va) {
+                                None => null_pushed(t.ty),
+                                Some((r, offset)) => {
+                                    let s = r.structure(offset, larp_vk::Level::Top)?;
+                                    Pushed::Structure(s.raw, s.address)
+                                }
+                            }
+                        }
+                        // (by address: any alignment and no lookup; a null address reads zeros)
+                        vk::DescriptorType::UNIFORM_BUFFER => Pushed::Buffer {
+                            buffer: vk::Buffer::null(),
+                            address: va,
+                            offset: 0,
+                            range: 65536,
+                        },
+                        _ => Pushed::Buffer {
+                            buffer: vk::Buffer::null(),
+                            address: va,
+                            offset: 0,
+                            range: vk::WHOLE_SIZE,
+                        },
+                    },
                     Arg::View(va) => match self.buffer_at(device, va) {
                         None => null_pushed(t.ty),
                         Some((r, offset)) => {
                             let Some(b) = r.buffer() else { continue };
                             match t.ty {
                                 vk::DescriptorType::ACCELERATION_STRUCTURE_KHR => {
-                                    Pushed::Structure(r.structure(offset, larp_vk::Level::Top)?.raw)
+                                    let s = r.structure(offset, larp_vk::Level::Top)?;
+                                    Pushed::Structure(s.raw, s.address)
                                 }
-                                vk::DescriptorType::UNIFORM_BUFFER => {
-                                    Pushed::Buffer(b.raw, offset, (b.size - offset).min(65536))
-                                }
+                                vk::DescriptorType::UNIFORM_BUFFER => Pushed::Buffer {
+                                    buffer: b.raw,
+                                    address: b.address,
+                                    offset,
+                                    range: (b.size - offset).min(65536),
+                                },
                                 _ => {
                                     misaligned(device, &state.common, t.binding, va, offset);
-                                    Pushed::Buffer(b.raw, offset, vk::WHOLE_SIZE)
+                                    Pushed::Buffer {
+                                        buffer: b.raw,
+                                        address: b.address,
+                                        offset,
+                                        range: vk::WHOLE_SIZE,
+                                    }
                                 }
                             }
                         }
@@ -462,20 +568,22 @@ impl Rec {
     /// Binds the user data: each stage's from its root constants (copied into the ring) or its
     /// constant buffer.
     fn bind_user(&mut self, device: &Device, compute: bool, layout: &Layout) -> Result<()> {
-        let mut buffer = vk::Buffer::null();
-        let mut offsets = [0u32; 2];
-        let mut written: Option<(u32, u32)> = None;
+        let heaps = self.heaps;
+        // each stage's buffer, the card address of its first byte, and the offset there
+        let mut found = [(vk::Buffer::null(), 0u64, 0u32); 2];
+        let mut written: Option<(u32, (vk::Buffer, u64, u32))> = None;
         for i in 0..2 {
             let source = layout.user[i];
             let bytes = u64::from(layout.user_bytes[i]);
-            let (b, at) = match source {
+            found[i] = match source {
                 User::None | User::Constants(_) => {
                     if let (User::Constants(p), Some((q, at))) = (source, written)
                         && p == q
                     {
-                        (buffer, at)
+                        at
                     } else {
-                        let (b, at, ptr) = device.check(self.ring.alloc(&device.vk, bytes))?;
+                        let (b, address, at, ptr) =
+                            device.check(self.ring.alloc(&device.vk, bytes))?;
                         if let User::Constants(p) = source {
                             let bind = if compute { &self.cmp } else { &self.gfx };
                             let root = bind
@@ -496,9 +604,9 @@ impl Rec {
                                     count * 4,
                                 )
                             };
-                            written = Some((p, at));
+                            written = Some((p, (b, address, at)));
                         }
-                        (b, at)
+                        (b, address, at)
                     }
                 }
                 User::Cbv { param, index } => {
@@ -508,25 +616,55 @@ impl Rec {
                         self.gfx.args[param as usize]
                     };
                     match arg {
+                        // (with descriptor heaps the address is what is pushed: no lookup)
+                        Arg::View(va) if heaps => (vk::Buffer::null(), va, 0),
                         Arg::View(va) => match self.buffer_at(device, va) {
-                            Some((r, offset)) => (
-                                r.buffer().map_or(vk::Buffer::null(), |b| b.raw),
-                                offset as u32,
-                            ),
-                            None => (vk::Buffer::null(), 0),
+                            Some((r, offset)) => {
+                                r.buffer().map_or((vk::Buffer::null(), 0, 0), |b| {
+                                    (b.raw, b.address, offset as u32)
+                                })
+                            }
+                            None => (vk::Buffer::null(), 0, 0),
                         },
                         Arg::Table(base) => {
                             let at = base as usize + index as usize * INCREMENT as usize;
                             // SAFETY: a table of a live heap.
                             match unsafe { descriptor::read(at) } {
-                                Desc::Cbv { buffer, offset, .. } => (buffer, offset as u32),
-                                _ => (vk::Buffer::null(), 0),
+                                Desc::Cbv {
+                                    buffer,
+                                    address,
+                                    offset,
+                                    ..
+                                } => (buffer, address, offset as u32),
+                                _ => (vk::Buffer::null(), 0, 0),
                             }
                         }
-                        Arg::None => (vk::Buffer::null(), 0),
+                        Arg::None => (vk::Buffer::null(), 0, 0),
                     }
                 }
             };
+        }
+        if heaps {
+            // Each stage's address on its own (no set ties them to one buffer); none read
+            // zeros from the ring.
+            let mut addresses = found.map(|(_, a, at)| a + u64::from(at));
+            if addresses.contains(&0) {
+                let (_, address, at, ptr) = device.check(self.ring.alloc(&device.vk, 256))?;
+                // SAFETY: 256 bytes of the ring at `ptr`.
+                unsafe { std::ptr::write_bytes(ptr, 0, 256) };
+                for a in &mut addresses {
+                    if *a == 0 {
+                        *a = address + u64::from(at);
+                    }
+                }
+            }
+            let l = self.vk()?;
+            return device.check(l.user_addresses(addresses));
+        }
+        let mut buffer = vk::Buffer::null();
+        let mut address = 0;
+        let mut offsets = [0u32; 2];
+        for (i, &(b, a, at)) in found.iter().enumerate() {
             if i == 1 && buffer != vk::Buffer::null() && b != buffer {
                 // Both stages' user data come from one buffer (one set); the pixel stage's from
                 // another is read from the first's.
@@ -541,16 +679,18 @@ impl Rec {
             }
             if b != vk::Buffer::null() {
                 buffer = b;
+                address = a;
             }
             offsets[i] = at;
         }
         if buffer == vk::Buffer::null() {
-            let (b, at, _) = device.check(self.ring.alloc(&device.vk, 256))?;
+            let (b, a, at, _) = device.check(self.ring.alloc(&device.vk, 256))?;
             buffer = b;
+            address = a;
             offsets = [at, at];
         }
         let l = self.vk()?;
-        device.check(l.bind_user(buffer, offsets))
+        device.check(l.bind_user(buffer, address, offsets))
     }
 }
 
@@ -622,8 +762,11 @@ impl ID3D12Device {
                     allocator: None,
                     ring: Ring::default(),
                     open: false,
-                    view_set: layouts.view_set,
-                    sampler_set: layouts.sampler_set,
+                    views: layouts.view_bind(),
+                    samplers: layouts.sampler_bind(),
+                    view_slots: (0, 0),
+                    sampler_slots: (0, 0),
+                    heaps: self.0.vk.caps.descriptor_heap,
                     gfx: Bind::default(),
                     cmp: Bind::default(),
                     gfx_pso: None,
@@ -1052,8 +1195,9 @@ impl ID3D12GraphicsCommandList {
         rec.gfx = Bind::default();
         rec.cmp = Bind::default();
         rec.bound = (Bound::None, 0);
-        rec.view_set = self.0.device.layouts.view_set;
-        rec.sampler_set = self.0.device.layouts.sampler_set;
+        let layouts = &self.0.device.layouts;
+        (rec.views, rec.samplers) = (layouts.view_bind(), layouts.sampler_bind());
+        (rec.view_slots, rec.sampler_slots) = ((0, 0), (0, 0));
         rec.gfx_pso = None;
         rec.cmp_pso = None;
         if let Some(p) = initial.param() {
@@ -1221,10 +1365,14 @@ impl ID3D12GraphicsCommandList {
         self.0.record("SetDescriptorHeaps", |rec, _| {
             for h in heaps.iter().flatten() {
                 let Some(sets) = &h.0.vk else { continue };
+                let slots = (
+                    h.0.base(),
+                    h.0.base() + h.0.slots.len() * INCREMENT as usize,
+                );
                 if h.0.is_sampler() {
-                    rec.sampler_set = sets.sampler_set;
+                    (rec.samplers, rec.sampler_slots) = (sets.sampler_bind(), slots);
                 } else {
-                    rec.view_set = sets.view_set;
+                    (rec.views, rec.view_slots) = (sets.view_bind(), slots);
                 }
             }
             rec.bound = (Bound::None, 0);

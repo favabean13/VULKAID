@@ -88,7 +88,7 @@ impl UiFormat {
 
 struct UiTexture {
     image: Image,
-    _view: ImageView,
+    _view: Arc<ImageView>,
     format: UiFormat,
 }
 
@@ -333,7 +333,7 @@ impl Ui {
                     )?
                 }
             };
-            Ok::<_, Error>((image, view))
+            Ok::<_, Error>((image, Arc::new(view)))
         })();
         let (image, view) = match made {
             Ok(m) => m,
@@ -342,7 +342,7 @@ impl Ui {
                 return Err(e);
             }
         };
-        self.heaps.write_view(slot, View::Sampled(view.raw));
+        self.heaps.write_view(slot, &View::Sampled(view.clone()));
         let texture = UiTexture {
             image,
             _view: view,

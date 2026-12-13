@@ -1004,6 +1004,9 @@ impl Signature {
                                 index,
                             });
                             shape.pushed.push((b.binding, b.ty));
+                            if matches!(params[param as usize].kind, Kind::Table(_)) {
+                                shape.indexed.push(b.binding);
+                            }
                         }
                         None => tracing::warn!(
                             class,

@@ -30,6 +30,7 @@ mod device;
 mod error;
 mod fence;
 pub mod format;
+mod heapapi;
 pub mod host;
 mod indirect;
 mod latency;
@@ -54,7 +55,7 @@ pub use alloc::{HeapBytes, How, PlacedImage, Placement, SMALL_MOST, TextureHeaps
 pub use ash::vk;
 pub use breadcrumbs::Breadcrumbs;
 pub use copy::{Box3, Subresource};
-pub use descriptor::{DescriptorHeaps, View};
+pub use descriptor::{DescriptorHeaps, HeapBind, View};
 pub use device::{
     Caps, Device, DeviceOptions, Handles, MemoryBudget, Queue, QueueKind, SpareQueues,
 };

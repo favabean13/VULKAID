@@ -106,7 +106,7 @@ fn samplers_are_made_once_and_sample_through_the_heap() {
         },
     )
     .unwrap();
-    let srv = ImageView::whole(&texture, 0, ViewUse::Sampled).unwrap();
+    let srv = std::sync::Arc::new(ImageView::whole(&texture, 0, ViewUse::Sampled).unwrap());
     let texels = upload(&d, &bytes_of(&[RED, GREEN]));
     s.list.barrier(&[Barrier::Image {
         image: &texture,
@@ -138,7 +138,7 @@ fn samplers_are_made_once_and_sample_through_the_heap() {
         mips: None,
         layers: None,
     }]);
-    s.heaps.write_view(0, View::Sampled(srv.raw));
+    s.heaps.write_view(0, &View::Sampled(srv.clone()));
     s.heaps.write_sampler(1, sampler);
 
     let pipeline = Pipeline::graphics(
@@ -193,10 +193,12 @@ fn typed_buffer_views_read_and_write_formats() {
     let from = upload(&d, &bytes_of(&input));
     let to = Buffer::committed(&d, HeapKind::Default, 256).unwrap();
     let back = Buffer::committed(&d, HeapKind::Readback, 256).unwrap();
-    let srv = BufferView::new(&from, vk::Format::R8G8B8A8_UNORM, 0, 16, false).unwrap();
-    let uav = BufferView::new(&to, vk::Format::R32_UINT, 0, 16, true).unwrap();
-    heaps.write_view(0, View::UniformTexel(srv.raw));
-    heaps.write_view(1, View::StorageTexel(uav.raw));
+    let srv = std::sync::Arc::new(
+        BufferView::new(&from, vk::Format::R8G8B8A8_UNORM, 0, 16, false).unwrap(),
+    );
+    let uav = std::sync::Arc::new(BufferView::new(&to, vk::Format::R32_UINT, 0, 16, true).unwrap());
+    heaps.write_view(0, &View::UniformTexel(srv.clone()));
+    heaps.write_view(1, &View::StorageTexel(uav.clone()));
     let program = words(include_bytes!("shaders/texel.cs.spv"));
     let pipeline = Pipeline::compute(&d, &root, &program, None).unwrap();
     let user = upload(&d, &[0; 16]);
@@ -396,8 +398,9 @@ fn indirect_dispatches_take_their_counts() {
     for slot in 0..3 {
         heaps.write_view(
             slot,
-            View::Bytes {
+            &View::Bytes {
                 buffer: counters.raw,
+                address: counters.address,
                 offset: u64::from(slot) * 256,
                 range: 4,
             },

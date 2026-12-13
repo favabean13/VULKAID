@@ -141,7 +141,12 @@ impl Rays {
 
     /// Rays along +z from `origins` through `top` (from the heap, or as a root SRV): what each
     /// hit.
-    fn trace(&mut self, top: &Structure, origins: [[f32; 3]; 4], root_srv: bool) -> Vec<[u32; 4]> {
+    fn trace(
+        &mut self,
+        top: &std::sync::Arc<Structure>,
+        origins: [[f32; 3]; 4],
+        root_srv: bool,
+    ) -> Vec<[u32; 4]> {
         let d = self.d.clone();
         let hits = Buffer::committed(&d, HeapKind::Default, 256).unwrap();
         let back = Buffer::committed(&d, HeapKind::Readback, 256).unwrap();
@@ -150,11 +155,12 @@ impl Rays {
             .flat_map(|o| [o[0], o[1], o[2], 0.0])
             .collect();
         let user = upload(&d, &f32s(&user));
-        self.heaps.write_view(0, View::Structure(top.raw));
+        self.heaps.write_view(0, &View::Structure(top.clone()));
         self.heaps.write_view(
             1,
-            View::Bytes {
+            &View::Bytes {
                 buffer: hits.raw,
+                address: hits.address,
                 offset: 0,
                 range: 64,
             },
@@ -177,7 +183,7 @@ impl Rays {
         l.bind(&pipeline, &self.heaps);
         l.set_root(&user, 0, &[], &[], &[]).unwrap();
         if root_srv {
-            l.set_root_structures(&[(0, top)]).unwrap();
+            l.set_root_structures(&[(0, top.as_ref())]).unwrap();
         }
         l.dispatch(1, 1, 1);
         l.barrier(&[Barrier::Buffer {
@@ -196,7 +202,11 @@ impl Rays {
     }
 
     /// A top level of `of`, built.
-    fn top(&mut self, of: &[(u32, [f32; 3], u64)], scratch: u64) -> (Buffer, Buffer, Structure) {
+    fn top(
+        &mut self,
+        of: &[(u32, [f32; 3], u64)],
+        scratch: u64,
+    ) -> (Buffer, Buffer, std::sync::Arc<Structure>) {
         let d = self.d.clone();
         let records = instances(&d, of);
         let inputs = BuildInputs::Top {
@@ -212,7 +222,7 @@ impl Rays {
         self.list
             .build_structure(&top, &inputs, None, scratch, None)
             .unwrap();
-        (records, buffer, top)
+        (records, buffer, std::sync::Arc::new(top))
     }
 }
 

@@ -176,8 +176,9 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     pipeline changes (every graphics pipeline has them as dynamic state), the vertex input is
     set after each, and none of it allocates;
   - device and three queues, timeline-semaphore fences, heaps with placed buffers and images, the
-    view and sampler heaps (mutable descriptors), root layouts (user data in a dynamic uniform
-    block, root views pushed), barriers from D3D12 resource states;
+    view and sampler heaps (mutable descriptors, or `VK_EXT_descriptor_heap`'s heaps), root
+    layouts (user data in a dynamic uniform block, root views pushed; or mapped onto pushed
+    data), barriers from D3D12 resource states;
   - compute pipelines (a translated GFX10 program runs and its stores are read back), graphics and
     mesh pipelines from a D3D12 pipeline description's state with dynamic rendering, image views,
     clears, viewports kept in D3D12's orientation, vertex and index buffers, texture copies, DXGI
@@ -416,5 +417,23 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     heap, and vkd3d-proton keeps its heaps at 1,000,000 with it. Only `VK_EXT_descriptor_heap`
     (heaps sized by `maxResourceHeapSize`, shaders' sets and bindings mapped onto heap offsets)
     does; the log's `Vulkan driver` line says whether the driver has it.
+  - The heap path (`VK_EXT_descriptor_heap`, on where the driver has it; `LARP_VK_HEAPS=0` keeps
+    the set path above): each shader-visible heap is one host-visible buffer (the card's
+    mapped memory where it has some) holding the view heap, the sampler heap, the ranges the
+    driver reserves and 64 KiB of zeros. Views are written there with `vkWriteResourceDescriptorsEXT`
+    and copied as bytes; heaps are bound by address (`vkCmdBindResourceHeapEXT`) only when they
+    change. Pipelines have no layout: each shader's sets and bindings are mapped
+    (`VkShaderDescriptorSetAndBindingMappingInfoEXT`) onto the heaps (sets 2 and 3), onto the
+    pushed data (`vkCmdPushDataEXT`; the user data's address per stage, then 8 bytes per
+    pushed descriptor) and, for static samplers, onto samplers embedded in the pipeline. A
+    table's images, texel buffers, samplers and storage buffers are pushed as their slot's index
+    in the bound heap, so a draw reads no descriptor on the CPU and a table's buffers keep
+    their bounds; root views and CBVs are pushed as addresses (any alignment, so the
+    misaligned root views of the set path read right; a null one reads zeros). A heap holds
+    as many views as the title asks, up to the driver's heap size, plus a spare null view.
+  - A list holds each pipeline state it binds until its allocator is reset (after the card has
+    run it): Vulkan pipelines are destroyed when released, so a state let go of while a list
+    that ran it was in flight freed the code the card was running (an instruction-pointer
+    fault), and a new state made at its address passed for the bound one.
   - Next: the game on Windows 11 (an NVIDIA, AMD or Intel card with a Vulkan 1.3 driver), with
     `larp translate --pipelines` over the game's shaders first.

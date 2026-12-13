@@ -49,6 +49,10 @@ pub struct ImageView {
     /// How many mip levels it sees from `mip`.
     pub mip_count: u32,
     pub base_layer: u32,
+    /// What the view was made of, for descriptors written from its description
+    /// ([`ImageView::create_info`]).
+    view_type: vk::ImageViewType,
+    swizzle: vk::ComponentMapping,
 }
 
 impl ImageView {
@@ -106,7 +110,26 @@ impl ImageView {
             mip,
             mip_count: mips,
             base_layer,
+            view_type: desc.dim,
+            swizzle: desc.format.swizzle,
         })
+    }
+
+    /// The view's description, as it was made (but its usage): what a descriptor heap's image
+    /// descriptors are written from.
+    pub(crate) fn create_info(&self) -> vk::ImageViewCreateInfo<'static> {
+        vk::ImageViewCreateInfo::default()
+            .image(self.image)
+            .view_type(self.view_type)
+            .format(self.format)
+            .components(self.swizzle)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: self.aspect,
+                base_mip_level: self.mip,
+                level_count: self.mip_count,
+                base_array_layer: self.base_layer,
+                layer_count: self.layers,
+            })
     }
 
     /// A view of one mip level of a 2D image (or of all its layers) as its own format: what a
@@ -166,6 +189,10 @@ impl Drop for ImageView {
 pub struct BufferView {
     device: Arc<Device>,
     pub raw: vk::BufferView,
+    pub format: vk::Format,
+    /// The card address of its first element, and its bytes.
+    pub address: u64,
+    pub range: u64,
 }
 
 impl BufferView {
@@ -197,6 +224,9 @@ impl BufferView {
         Ok(Self {
             device: device.clone(),
             raw,
+            format,
+            address: buffer.address + offset,
+            range,
         })
     }
 }

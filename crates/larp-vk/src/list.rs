@@ -414,6 +414,51 @@ pub struct List {
     written: Vec<Written>,
     /// The stages and accesses its queue's family has ([`queue_masks`]).
     masks: (vk::PipelineStageFlags2, vk::AccessFlags2),
+    /// With descriptor heaps: the heaps bound and each bind point's push data.
+    pub(crate) heaps: HeapState,
+}
+
+/// Push data kept per bind point: D3D12 keeps graphics and compute root arguments apart, and
+/// Vulkan's push data is one for both.
+const PUSH_WORDS: usize = 64;
+
+/// What a list has bound with descriptor heaps ([`List::bind_sets`]).
+pub(crate) struct HeapState {
+    /// The view and sampler heaps the command buffer has bound (none after descriptor sets
+    /// were, which unbind them).
+    bound: Option<(crate::descriptor::HeapBind, crate::descriptor::HeapBind)>,
+    /// Each bind point's push data (graphics, compute), as its root arguments set it.
+    data: [[u64; PUSH_WORDS]; 2],
+    /// The bytes of each bind point's push data its pipeline reads.
+    used: [u32; 2],
+    /// The bind point whose push data the command buffer holds (none after push constants or
+    /// a vendor's recording).
+    owner: Option<usize>,
+}
+
+impl Default for HeapState {
+    fn default() -> Self {
+        Self {
+            bound: None,
+            data: [[0; PUSH_WORDS]; 2],
+            used: [0; 2],
+            owner: None,
+        }
+    }
+}
+
+impl HeapState {
+    /// The command buffer's push data and heaps are no longer known (a vendor's library
+    /// recorded, or the list's own program pushed constants).
+    pub(crate) fn disturbed(&mut self) {
+        self.owner = None;
+        self.bound = None;
+    }
+}
+
+/// A bind point's index in [`HeapState::data`].
+fn point_index(point: vk::PipelineBindPoint) -> usize {
+    usize::from(point == vk::PipelineBindPoint::COMPUTE)
 }
 
 /// The stages and accesses barriers on a queue of a family with `flags` may name: all of them
@@ -635,6 +680,7 @@ impl List {
             events: 0,
             crumbs,
             masks,
+            heaps: HeapState::default(),
         })
     }
 
@@ -664,6 +710,7 @@ impl List {
         self.temporary_views.clear();
         self.written.clear();
         self.events = 0;
+        self.heaps.disturbed();
         for p in self.pools.drain(..) {
             unsafe { self.device.raw.destroy_query_pool(p, None) };
         }
@@ -925,28 +972,51 @@ impl List {
 
     /// `SetPipelineState` with `SetDescriptorHeaps`: binds the pipeline and the heaps it reads.
     pub fn bind(&mut self, pipeline: &Pipeline, heaps: &DescriptorHeaps) {
-        self.bind_sets(pipeline, heaps.view_set, heaps.sampler_set);
+        self.bind_sets(pipeline, heaps.view_bind(), heaps.sampler_bind());
     }
 
-    /// [`List::bind`] with the view set of one heap and the sampler set of another (every
+    /// [`List::bind`] with the view heap of one heap and the sampler heap of another (every
     /// heap's layouts are alike: [`DescriptorHeaps::new`]).
     pub fn bind_sets(
         &mut self,
         pipeline: &Pipeline,
-        view_set: vk::DescriptorSet,
-        sampler_set: vk::DescriptorSet,
+        views: crate::descriptor::HeapBind,
+        samplers: crate::descriptor::HeapBind,
     ) {
         let d = &self.device.raw;
-        unsafe {
-            d.cmd_bind_pipeline(self.raw, pipeline.bind_point, pipeline.raw);
-            d.cmd_bind_descriptor_sets(
-                self.raw,
-                pipeline.bind_point,
-                pipeline.root.layout,
-                2,
-                &[view_set, sampler_set],
-                &[],
-            );
+        unsafe { d.cmd_bind_pipeline(self.raw, pipeline.bind_point, pipeline.raw) };
+        match &pipeline.root.heap {
+            Some(root) => {
+                let heaps = &mut self.heaps;
+                if heaps.bound != Some((views, samplers)) {
+                    let fns = &self.device.heap_mode().fns;
+                    let (v, s) = (views.info(), samplers.info());
+                    // SAFETY: the heaps' ranges, alive while lists that bind them are.
+                    unsafe {
+                        (fns.bind_resource_heap)(self.raw, &v);
+                        (fns.bind_sampler_heap)(self.raw, &s);
+                    }
+                    heaps.bound = Some((views, samplers));
+                }
+                let at = point_index(pipeline.bind_point);
+                heaps.used[at] = root.push_bytes;
+                if heaps.owner != Some(at) {
+                    self.push_data(at, 0, root.push_bytes);
+                }
+            }
+            None => {
+                unsafe {
+                    d.cmd_bind_descriptor_sets(
+                        self.raw,
+                        pipeline.bind_point,
+                        pipeline.root.layout,
+                        2,
+                        &[views.set, samplers.set],
+                        &[],
+                    )
+                };
+                self.heaps.disturbed();
+            }
         }
         self.bound = Some((pipeline.bind_point, pipeline.root.clone()));
         if let Some(c) = &mut self.crumbs {
@@ -965,6 +1035,48 @@ impl List {
         }
     }
 
+    /// Bytes `from..to` of bind point `at`'s push data to the command buffer, which then holds
+    /// that point's (the whole of it is pushed where it held another's).
+    fn push_data(&mut self, at: usize, from: u32, to: u32) {
+        let heaps = &mut self.heaps;
+        let (from, to) = if heaps.owner == Some(at) {
+            (from, to)
+        } else {
+            (0, heaps.used[at].max(to))
+        };
+        heaps.owner = Some(at);
+        let to = to.min((PUSH_WORDS * 8) as u32);
+        if from >= to {
+            return;
+        }
+        let bytes = heaps.data[at].as_ptr().cast::<u8>();
+        let info = crate::heapapi::PushDataInfo {
+            s_type: crate::heapapi::st::PUSH_DATA_INFO,
+            p_next: std::ptr::null(),
+            offset: from,
+            data: crate::heapapi::HostAddressRangeConst {
+                // SAFETY: within the point's data.
+                address: unsafe { bytes.add(from as usize) }.cast(),
+                size: (to - from) as usize,
+            },
+        };
+        // SAFETY: the data lives through the call, which copies it.
+        unsafe { (self.device.heap_mode().fns.push_data)(self.raw, &info) };
+    }
+
+    /// With descriptor heaps, the bound compute pipeline's push data again, after the list's
+    /// own program pushed constants.
+    pub(crate) fn push_compute_again(&mut self) {
+        if self.device.heap.is_none() {
+            return;
+        }
+        self.heaps.owner = None;
+        if matches!(&self.bound, Some((vk::PipelineBindPoint::COMPUTE, r)) if r.heap.is_some()) {
+            let used = self.heaps.used[1];
+            self.push_data(1, 0, used);
+        }
+    }
+
     /// The root arguments of the next draw or dispatch: the user data at `user_offset` in
     /// `ring` (a multiple of the device's `minUniformBufferOffsetAlignment`), and the root views,
     /// each `(root parameter, buffer, offset, bytes)`.
@@ -976,7 +1088,7 @@ impl List {
         srvs: &[(u8, &Buffer, u64, u64)],
         uavs: &[(u8, &Buffer, u64, u64)],
     ) -> Result<()> {
-        self.bind_user(ring.raw, [user_offset; 2])?;
+        self.bind_user(ring.raw, ring.address, [user_offset; 2])?;
         if cbvs.is_empty() && srvs.is_empty() && uavs.is_empty() {
             return Ok(());
         }
@@ -988,7 +1100,12 @@ impl List {
         .into_iter()
         .flat_map(|(shift, ty, views)| {
             views.iter().map(move |&(slot, buffer, offset, range)| {
-                let p = crate::root::Pushed::Buffer(buffer.raw, offset, range);
+                let p = crate::root::Pushed::Buffer {
+                    buffer: buffer.raw,
+                    address: buffer.address,
+                    offset,
+                    range,
+                };
                 (shift + u32::from(slot), ty, p)
             })
         })
@@ -997,28 +1114,34 @@ impl List {
     }
 
     /// The root arguments of the next draw or dispatch, in their general form: the user data at
-    /// `user[0]` in `ring` for every stage but the pixel stage and at `user[1]` for the pixel
-    /// stage (multiples of `minUniformBufferOffsetAlignment`), and descriptors pushed to set 1,
-    /// each `(binding, type, descriptor)`.
+    /// `user[0]` in `ring` (whose first byte is at card address `address`) for every stage but
+    /// the pixel stage and at `user[1]` for the pixel stage (multiples of
+    /// `minUniformBufferOffsetAlignment`), and descriptors pushed to set 1, each
+    /// `(binding, type, descriptor)`.
     pub fn set_root_pushed(
         &mut self,
         ring: vk::Buffer,
+        address: u64,
         user: [u32; 2],
         pushed: &[(u32, vk::DescriptorType, crate::root::Pushed)],
     ) -> Result<()> {
-        self.bind_user(ring, user)?;
+        self.bind_user(ring, address, user)?;
         self.push_root(pushed)
     }
 
-    /// Binds set 0, the user data, read from `ring` at `user[0]` for every stage but the pixel
-    /// stage and `user[1]` for the pixel stage. The set of a layout and ring is looked up once
-    /// while they stay the same.
-    pub fn bind_user(&mut self, ring: vk::Buffer, user: [u32; 2]) -> Result<()> {
+    /// Binds the user data, read from `ring` (at card address `address`) at `user[0]` for
+    /// every stage but the pixel stage and `user[1]` for the pixel stage. With sets, the set of
+    /// a layout and ring is looked up once while they stay the same; with descriptor heaps the
+    /// addresses are pushed.
+    pub fn bind_user(&mut self, ring: vk::Buffer, address: u64, user: [u32; 2]) -> Result<()> {
         let Some((point, root)) = &self.bound else {
             return Err(crate::Error::Other(
                 "root arguments before a pipeline".into(),
             ));
         };
+        if root.heap.is_some() {
+            return self.user_addresses(user.map(|u| address + u64::from(u)));
+        }
         let set = match &self.user_cache {
             Some((r, b, set)) if Arc::ptr_eq(r, root) && *b == ring => *set,
             _ => {
@@ -1040,8 +1163,32 @@ impl List {
         Ok(())
     }
 
+    /// With descriptor heaps, the user data's card addresses: every stage's but the pixel
+    /// stage's, and the pixel stage's.
+    pub fn user_addresses(&mut self, addresses: [u64; 2]) -> Result<()> {
+        let Some((point, root)) = &self.bound else {
+            return Err(crate::Error::Other(
+                "root arguments before a pipeline".into(),
+            ));
+        };
+        if root.heap.is_none() {
+            return Err(crate::Error::Other(
+                "user data by address with descriptor sets".into(),
+            ));
+        }
+        let at = point_index(*point);
+        let first = crate::root::PUSH_USER[0] as usize / 8;
+        let data = &mut self.heaps.data[at];
+        if data[first..first + 2] != addresses || self.heaps.owner != Some(at) {
+            data[first..first + 2].copy_from_slice(&addresses);
+            self.push_data(at, 0, 16);
+        }
+        Ok(())
+    }
+
     /// Pushes descriptors to set 1, each `(binding, type, descriptor)`, with no allocation: in
-    /// pushes of up to [`PUSH_CHUNK`] each.
+    /// pushes of up to [`PUSH_CHUNK`] each. With descriptor heaps, each is an address or a heap
+    /// slot in push data, pushed as one range.
     pub fn push_root(
         &mut self,
         pushed: &[(u32, vk::DescriptorType, crate::root::Pushed)],
@@ -1055,6 +1202,48 @@ impl List {
                 "root arguments before a pipeline".into(),
             ));
         };
+        if let Some(heap) = &root.heap {
+            let at = point_index(*point);
+            let (views, samplers) = self.heaps.bound.unwrap_or_default();
+            let data = &mut self.heaps.data[at];
+            let (mut from, mut to) = (u32::MAX, 0);
+            for &(binding, ty, p) in pushed {
+                let Some(&(_, offset, by_address)) = heap.pushed.iter().find(|e| e.0 == binding)
+                else {
+                    continue;
+                };
+                let spare = if ty == vk::DescriptorType::SAMPLER {
+                    samplers.spare
+                } else {
+                    views.spare
+                };
+                // (what the mapping reads, whatever was pushed: an index is never taken for an
+                // address, nor the other way; descriptors by handle are the sets' alone, and
+                // null here)
+                let word = match p {
+                    P::Buffer {
+                        address, offset, ..
+                    } if by_address && address != 0 => address + offset,
+                    P::Structure(_, address) if by_address && address != 0 => address,
+                    P::Slot(n) if !by_address && n != u32::MAX => u64::from(n),
+                    _ if by_address => views.zeros,
+                    _ => u64::from(spare),
+                };
+                let w = offset as usize / 8;
+                if data[w] != word {
+                    data[w] = word;
+                    from = from.min(offset);
+                    to = to.max(offset + 8);
+                }
+            }
+            if self.heaps.owner != Some(at) {
+                let used = self.heaps.used[at];
+                self.push_data(at, 0, used);
+            } else if from < to {
+                self.push_data(at, from, to);
+            }
+            return Ok(());
+        }
         let (point, layout) = (*point, root.layout);
         for chunk in pushed.chunks(PUSH_CHUNK) {
             let mut buffers = [vk::DescriptorBufferInfo::default(); PUSH_CHUNK];
@@ -1063,9 +1252,14 @@ impl List {
             let mut structures = [vk::AccelerationStructureKHR::null(); PUSH_CHUNK];
             for (i, &(_, _, p)) in chunk.iter().enumerate() {
                 match p {
-                    P::Buffer(b, offset, range) => {
+                    P::Buffer {
+                        buffer,
+                        offset,
+                        range,
+                        ..
+                    } => {
                         buffers[i] = vk::DescriptorBufferInfo {
-                            buffer: b,
+                            buffer,
                             offset,
                             range,
                         }
@@ -1079,7 +1273,17 @@ impl List {
                         images[i] = vk::DescriptorImageInfo::default().sampler(sampler)
                     }
                     P::Texel(view) => texels[i] = view,
-                    P::Structure(s) => structures[i] = s,
+                    P::Structure(s, _) => structures[i] = s,
+                    // (a heap's slot is for descriptor heaps: a null descriptor here)
+                    P::Slot(_) => {
+                        images[i] = vk::DescriptorImageInfo::default()
+                            .image_layout(vk::ImageLayout::GENERAL);
+                        buffers[i] = vk::DescriptorBufferInfo {
+                            buffer: vk::Buffer::null(),
+                            offset: 0,
+                            range: vk::WHOLE_SIZE,
+                        };
+                    }
                 }
             }
             let mut structure_infos: [vk::WriteDescriptorSetAccelerationStructureKHR<'_>;
@@ -1097,17 +1301,24 @@ impl List {
                 let base = vk::WriteDescriptorSet::default()
                     .dst_binding(binding)
                     .descriptor_type(ty);
-                *w = match p {
-                    P::Buffer(..) => base.buffer_info(std::slice::from_ref(&buffers[i])),
-                    P::Image(..) | P::Sampler(_) => {
-                        base.image_info(std::slice::from_ref(&images[i]))
-                    }
-                    P::Texel(_) => base.texel_buffer_view(std::slice::from_ref(&texels[i])),
-                    P::Structure(_) => {
+                *w = match (p, ty) {
+                    (_, vk::DescriptorType::ACCELERATION_STRUCTURE_KHR) => {
                         let mut w = base.push_next(s);
                         w.descriptor_count = 1;
                         w
                     }
+                    (P::Buffer { .. }, _)
+                    | (
+                        P::Slot(_),
+                        vk::DescriptorType::UNIFORM_BUFFER | vk::DescriptorType::STORAGE_BUFFER,
+                    ) => base.buffer_info(std::slice::from_ref(&buffers[i])),
+                    (P::Texel(_), _)
+                    | (
+                        P::Slot(_),
+                        vk::DescriptorType::UNIFORM_TEXEL_BUFFER
+                        | vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+                    ) => base.texel_buffer_view(std::slice::from_ref(&texels[i])),
+                    _ => base.image_info(std::slice::from_ref(&images[i])),
                 };
             }
             unsafe {
@@ -1606,6 +1817,7 @@ impl List {
         self.crumb(what);
         self.end_pass();
         let r = record(self.raw);
+        self.heaps.disturbed();
         self.bound = None;
         self.compute_pipeline = None;
         self.draw.dirty = DIRTY_ALL;
