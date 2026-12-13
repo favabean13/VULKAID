@@ -221,6 +221,28 @@ impl HasCommon for List {
     }
 }
 
+impl Drop for List {
+    /// The Vulkan list goes back to its allocator: on D3D12 what a list recorded is the
+    /// allocator's memory, and an application may release a list it submitted while the queue
+    /// still runs it (only the allocator must outlive that); dropped here, its command pool and
+    /// breadcrumbs would be destroyed under the running submission.
+    fn drop(&mut self) {
+        let rec = self.rec.get_mut().unwrap_or_else(|e| e.into_inner());
+        let (vk, ring) = (rec.vk.take(), std::mem::take(&mut rec.ring));
+        let Some(allocator) = rec.allocator.take() else {
+            return;
+        };
+        let mut pool = allocator.0.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(l) = vk {
+            pool.used.push(l);
+        }
+        // (released while open: the allocator records again with its ring)
+        if rec.open {
+            pool.ring = Some(ring);
+        }
+    }
+}
+
 /// The null descriptor of a type (robustness2's null descriptors).
 fn null_pushed(ty: vk::DescriptorType) -> Pushed {
     use vk::DescriptorType as T;

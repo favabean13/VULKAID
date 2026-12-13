@@ -2,12 +2,14 @@
 # and waits for it to end. Started by series-x.cmd (the game sees an Xbox Series X) and series-s.cmd
 # (which passes -SeriesS); both hand on -Intro, which keeps the game's intro video. series-s-debug.cmd
 # passes -Diagnostics too: crash diagnostics on (the GPU's breadcrumbs, every barrier in the log).
+# series-s-validate.cmd passes -Validation as well: the Khronos validation layer (the Vulkan SDK's)
+# checks every Vulkan call, and what it finds goes to the log.
 #
 # The game's program is read from game-dir.txt (configure.cmd writes it), the rest from options.ini,
 # both in this folder, at each launch. The log is logs\play.log here (written anew at each launch).
 # The shader cache and the game's saves and settings go where options.ini says: by default larp's
 # own folders (%LOCALAPPDATA%\larp\cache and \data), so a cache larp made is used as it is.
-param([switch]$Intro, [switch]$SeriesS, [switch]$Diagnostics)
+param([switch]$Intro, [switch]$SeriesS, [switch]$Diagnostics, [switch]$Validation)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $PSScriptRoot
 # A release keeps bandaid.exe beside this script (bin\); a source tree builds it into target\release.
@@ -129,6 +131,17 @@ if ($Diagnostics) {
     $env:LARP_VK_BREADCRUMBS = '1'
     $env:LARP_VK_BARRIER_LOG = '1'
     Write-Host 'diagnostics: on (LARP_VK_BREADCRUMBS, LARP_VK_BARRIER_LOG); the game runs slower'
+}
+# -Validation: the Khronos validation layer checks every Vulkan call (installed with the Vulkan SDK).
+if ($Validation) {
+    $env:LARP_VK_VALIDATION = '1'
+    $layer = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Khronos\Vulkan\ExplicitLayers' -ErrorAction SilentlyContinue
+    $found = $layer -and ($layer.PSObject.Properties.Name | Where-Object { $_ -like '*VkLayer_khronos_validation.json' })
+    if ($found -or $env:VULKAN_SDK) {
+        Write-Host 'validation: on (LARP_VK_VALIDATION); the game runs much slower'
+    } else {
+        Write-Host 'validation: asked for, but no Vulkan SDK found (https://vulkan.lunarg.com): the layer may not load'
+    }
 }
 # A folder given relative (as libs\dlss in a release) is under this folder, wherever bandaid is started from.
 foreach ($k in 'cache_dir', 'data_dir', 'dlss_dir', 'fsr_dir') {

@@ -651,3 +651,52 @@ fn shader_visible_heaps_past_the_devices_limit_are_refused() {
     let heap = make(1_000_000).unwrap();
     assert_eq!(unsafe { heap.GetDesc() }.NumDescriptors, 1_000_000);
 }
+
+#[test]
+fn a_list_released_while_its_submission_runs_keeps_its_commands() {
+    let Some(device) = device() else { return };
+    let queue: ID3D12CommandQueue = unsafe {
+        device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        })
+    }
+    .unwrap();
+    let from = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, 4096, false);
+    let to = buffer(&device, D3D12_HEAP_TYPE_READBACK, 4096, false);
+    unsafe { std::slice::from_raw_parts_mut(mapped(&from), 1024).fill(7) };
+    let allocator: ID3D12CommandAllocator =
+        unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+    let gate: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    let done: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    unsafe {
+        let list: ID3D12GraphicsCommandList = device
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+            .unwrap();
+        list.CopyBufferRegion(&to, 0, &from, 0, 4096);
+        list.Close().unwrap();
+        // Held at the gate: the list is released while its submission waits to run, as an
+        // application may (what it recorded is the allocator's).
+        queue.Wait(&gate, 1).unwrap();
+        queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+        queue.Signal(&done, 1).unwrap();
+        drop(list);
+        gate.Signal(1).unwrap();
+        done.SetEventOnCompletion(1, HANDLE::default()).unwrap();
+        assert_eq!(done.GetCompletedValue(), 1);
+        let out = std::slice::from_raw_parts(mapped(&to), 1024);
+        assert!(out.iter().all(|&b| b == 7));
+        // The allocator, reset, records the next list on the commands it got back.
+        allocator.Reset().unwrap();
+        let again: ID3D12GraphicsCommandList = device
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+            .unwrap();
+        again.Close().unwrap();
+    }
+    drop(queue);
+    assert_eq!(
+        device.vk().validation_errors(),
+        0,
+        "validation errors (printed above)"
+    );
+}

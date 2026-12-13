@@ -206,6 +206,11 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     were running, and `VK_EXT_device_fault` gives the fault's addresses (or the driver's reason
     for giving none). *Checked* here with buffer writes only (lavapipe has none of the three
     extensions); the checkpoints' markers' encoding by a unit test.
+  - a command list released while its submission runs gives its Vulkan list back to its
+    allocator (D3D12's commands are the allocator's memory; an application may release the
+    list once submitted): dropped with the list, its command pool and breadcrumbs were
+    destroyed under the running submission (a fault writing to a freed page). *Checked:* a list
+    released while its submission waits at a fence copies what it recorded, under validation.
   - a barrier that discards an image's contents (from `State::Undefined`, as at a swap chain's
     acquire) changes its layout once the stages of the image's next use are done with it:
     with no source stages the change was ordered after nothing, the acquire's wait included.
