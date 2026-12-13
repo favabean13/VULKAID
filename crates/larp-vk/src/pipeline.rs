@@ -659,6 +659,7 @@ impl Pipeline {
 
 impl Drop for Pipeline {
     fn drop(&mut self) {
+        self.device.unname_pipeline(self.raw);
         unsafe { self.device.raw.destroy_pipeline(self.raw, None) };
     }
 }

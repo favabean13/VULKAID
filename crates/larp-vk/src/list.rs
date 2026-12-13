@@ -947,6 +947,11 @@ impl List {
             );
         }
         self.bound = Some((pipeline.bind_point, pipeline.root.clone()));
+        if let Some(c) = &mut self.crumbs {
+            use vk::Handle;
+            let at = usize::from(pipeline.bind_point == vk::PipelineBindPoint::COMPUTE);
+            c.bound[at] = pipeline.raw.as_raw();
+        }
         if pipeline.bind_point == vk::PipelineBindPoint::COMPUTE {
             self.compute_pipeline = Some(pipeline.raw);
         }

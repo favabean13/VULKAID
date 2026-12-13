@@ -296,6 +296,12 @@ pub(crate) fn pipeline(
         create()?
     };
     let took = began.elapsed();
+    // Its programs, by hash: the breadcrumbs name the draws and dispatches it runs.
+    let label = label_now();
+    if !label.is_empty() {
+        // SAFETY: a live pipeline state.
+        let _ = unsafe { pso.SetName(&label) };
+    }
     MADE.fetch_add(1, Relaxed);
     if held {
         LOADED.fetch_add(1, Relaxed);

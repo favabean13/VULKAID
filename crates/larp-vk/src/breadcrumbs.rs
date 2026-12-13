@@ -31,17 +31,21 @@ use crate::memory::{Buffer, HeapKind};
 /// ([`Device::lost_lists`]).
 pub(crate) struct Crumbs {
     shared: Arc<Shared>,
+    /// The pipelines bound last, graphics and compute (raw handles, 0: none): what the next
+    /// draw or dispatch runs, named in the breadcrumbs ([`Device::name_pipeline`]).
+    pub(crate) bound: [u64; 2],
 }
 
 pub(crate) struct Shared {
     /// The list's number in its checkpoints (from 1).
     id: u32,
     buffer: Buffer,
-    ops: Mutex<Vec<&'static str>>,
+    /// Each command, and the pipeline it ran (0: none).
+    ops: Mutex<Vec<(&'static str, u64)>>,
 }
 
 impl Shared {
-    fn ops(&self) -> std::sync::MutexGuard<'_, Vec<&'static str>> {
+    fn ops(&self) -> std::sync::MutexGuard<'_, Vec<(&'static str, u64)>> {
         self.ops.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -54,9 +58,24 @@ impl Shared {
         (word(0), word(4))
     }
 
-    fn breadcrumbs(&self) -> Breadcrumbs {
+    /// The commands as their names, each with its pipeline's where `device` has one.
+    fn named_ops(&self, device: &Device) -> Vec<String> {
+        let names = device
+            .pipeline_names
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.ops()
+            .iter()
+            .map(|&(op, pipeline)| match names.get(&pipeline) {
+                Some(name) if pipeline != 0 => format!("{op} {name}"),
+                _ => op.to_owned(),
+            })
+            .collect()
+    }
+
+    fn breadcrumbs(&self, device: &Device) -> Breadcrumbs {
         let (begun, ended) = self.marks();
-        let ops = self.ops().clone();
+        let ops = self.named_ops(device);
         let n = ops.len() as u32;
         Breadcrumbs {
             ops,
@@ -78,6 +97,7 @@ impl Crumbs {
                 buffer,
                 ops: Mutex::new(Vec::new()),
             }),
+            bound: [0; 2],
         };
         crumbs.clear();
         let mut lists = device.crumb_lists.lock().unwrap_or_else(|e| e.into_inner());
@@ -89,6 +109,7 @@ impl Crumbs {
     /// Recording begins again (the list's last submission has finished).
     pub fn reset(&mut self) {
         self.shared.ops().clear();
+        self.bound = [0; 2];
         self.clear();
     }
 
@@ -103,8 +124,9 @@ impl Crumbs {
 /// How far a list's commands had run: from [`List::breadcrumbs`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Breadcrumbs {
-    /// The list's commands, numbered from 1.
-    pub ops: Vec<&'static str>,
+    /// The list's commands, numbered from 1: each its D3D12 name, and the pipeline it ran
+    /// where it ran one that was named ([`Device::name_pipeline`]).
+    pub ops: Vec<String>,
     /// The last command begun and the last ended (0: none).
     pub begun: u32,
     pub ended: u32,
@@ -117,9 +139,9 @@ impl Breadcrumbs {
     }
 
     /// The commands begun and not ended, by number.
-    pub fn in_flight(&self) -> Vec<(u32, &'static str)> {
+    pub fn in_flight(&self) -> Vec<(u32, &str)> {
         (self.ended + 1..=self.begun.max(self.ended))
-            .filter_map(|n| self.ops.get(n as usize - 1).map(|&op| (n, op)))
+            .filter_map(|n| self.ops.get(n as usize - 1).map(|op| (n, op.as_str())))
             .collect()
     }
 }
@@ -152,9 +174,16 @@ impl List {
     /// Marks the start of command `what` (and the end of the one before).
     pub(crate) fn crumb(&mut self, what: &'static str) {
         let Some(c) = &mut self.crumbs else { return };
+        // (the pipeline it runs: a draw's the graphics one, a dispatch's the compute one)
+        let pipeline = match what {
+            "Dispatch" => c.bound[1],
+            "DrawInstanced" | "DrawIndexedInstanced" | "DispatchMesh" => c.bound[0],
+            "ExecuteIndirect" => c.bound.into_iter().max().unwrap_or(0),
+            _ => 0,
+        };
         let n = {
             let mut ops = c.shared.ops();
-            ops.push(what);
+            ops.push((what, pipeline));
             ops.len() as u32
         };
         let buffer = c.shared.buffer.raw;
@@ -228,7 +257,7 @@ impl List {
     /// How far the list's last submission ran (with breadcrumbs on): read after a loss of the
     /// device, for each list that was in flight.
     pub fn breadcrumbs(&self) -> Option<Breadcrumbs> {
-        Some(self.crumbs.as_ref()?.shared.breadcrumbs())
+        Some(self.crumbs.as_ref()?.shared.breadcrumbs(&self.device))
     }
 }
 
@@ -261,7 +290,10 @@ impl Device {
             .filter_map(|l| l.upgrade())
             .collect();
         let name = |list: u32, command: u32| {
-            let ops = lists.iter().find(|l| l.id == list).map(|l| l.ops().clone());
+            let ops = lists
+                .iter()
+                .find(|l| l.id == list)
+                .map(|l| l.named_ops(self));
             match ops {
                 None => format!("list {list} (gone) command {command}"),
                 Some(ops) => match ops.get(command as usize - 1) {
@@ -318,7 +350,7 @@ impl Device {
                 && tl == bl
                 && tc > bc
             {
-                let ops = lists.iter().find(|l| l.id == tl).map(|l| l.ops().clone());
+                let ops = lists.iter().find(|l| l.id == tl).map(|l| l.named_ops(self));
                 if let Some(ops) = ops {
                     let running: Vec<String> = (bc.max(1)..=tc)
                         .filter_map(|n| ops.get(n as usize - 1).map(|op| format!("{n} {op}")))
@@ -347,7 +379,7 @@ impl Device {
             .collect();
         lists
             .iter()
-            .map(|l| l.breadcrumbs())
+            .map(|l| l.breadcrumbs(self))
             .filter(|b| b.begun != 0 && !b.complete())
             .collect()
     }
@@ -374,8 +406,10 @@ impl Device {
             p_vendor_infos: vendors.as_mut_ptr(),
             ..Default::default()
         };
-        if let Err(e) = unsafe { get(self.raw.handle(), &mut counts, &mut info) }.result() {
-            return Some(format!("no report: vkGetDeviceFaultInfoEXT: {e:?}"));
+        // (INCOMPLETE: the vendor's binary dump, not asked for, is left out; the rest is there)
+        match unsafe { get(self.raw.handle(), &mut counts, &mut info) } {
+            vk::Result::SUCCESS | vk::Result::INCOMPLETE => {}
+            e => return Some(format!("no report: vkGetDeviceFaultInfoEXT: {e:?}")),
         }
         let mut text = info
             .description_as_c_str()
@@ -421,7 +455,9 @@ mod tests {
 
     #[test]
     fn reports_say_what_was_in_flight() {
-        let ops = vec!["Draw", "Dispatch", "CopyBufferRegion", "Draw"];
+        let ops: Vec<String> = ["Draw", "Dispatch", "CopyBufferRegion", "Draw"]
+            .map(String::from)
+            .into();
         let b = |begun, ended| Breadcrumbs {
             ops: ops.clone(),
             begun,

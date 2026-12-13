@@ -260,6 +260,8 @@ pub struct Device {
     validation_errors: Box<AtomicU32>,
     /// Every list's breadcrumbs, with breadcrumbs on ([`Device::lost_lists`]).
     pub(crate) crumb_lists: Mutex<Vec<std::sync::Weak<crate::breadcrumbs::Shared>>>,
+    /// With breadcrumbs on: pipelines' names by raw handle ([`Device::name_pipeline`]).
+    pub(crate) pipeline_names: Mutex<std::collections::HashMap<u64, String>>,
 }
 
 /// A device opened ([`Device::open`]).
@@ -926,6 +928,7 @@ impl Device {
                     labels,
                     validation_errors,
                     crumb_lists: Mutex::default(),
+                    pipeline_names: Mutex::default(),
                 }))
             }
             Err(e) => {
@@ -1366,6 +1369,30 @@ impl Device {
 
     /// Names a Vulkan object for captures and validation's messages (`ID3D12Object::SetName`);
     /// nothing without `VK_EXT_debug_utils`.
+    /// Names `pipeline` for a debugger and, with breadcrumbs on, for the breadcrumbs: each
+    /// draw or dispatch it runs is told with its name after a loss of the device.
+    pub fn name_pipeline(&self, pipeline: vk::Pipeline, name: &str) {
+        use vk::Handle;
+        self.set_name(pipeline, name);
+        if self.caps.breadcrumbs {
+            self.pipeline_names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(pipeline.as_raw(), name.to_owned());
+        }
+    }
+
+    /// The pipeline is destroyed: its handle may name another one next.
+    pub(crate) fn unname_pipeline(&self, pipeline: vk::Pipeline) {
+        use vk::Handle;
+        if self.caps.breadcrumbs {
+            self.pipeline_names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&pipeline.as_raw());
+        }
+    }
+
     pub fn set_name<H: vk::Handle>(&self, object: H, name: &str) {
         let Some(labels) = &self.labels else { return };
         let Ok(name) = CString::new(name.replace('\0', " ")) else {

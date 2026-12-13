@@ -93,6 +93,7 @@ fn draws_are_marked_and_still_draw() {
         },
     )
     .unwrap();
+    s.d.name_pipeline(pipeline.raw, "[vertex 1, pixel 2]");
     let user = ring(&s.d, &[([1.0, 0.0, 0.0, 1.0], 0.5)]);
     s.list.set_targets(&[Some(&s.rtv)], None);
     s.whole_viewport();
@@ -107,8 +108,8 @@ fn draws_are_marked_and_still_draw() {
         crumbs.ops,
         [
             "ClearRenderTargetView",
-            "DrawInstanced",
-            "DrawInstanced",
+            "DrawInstanced [vertex 1, pixel 2]",
+            "DrawInstanced [vertex 1, pixel 2]",
             "CopyTextureRegion"
         ]
     );

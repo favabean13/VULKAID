@@ -30,6 +30,10 @@ impl HasCommon for State {
     fn common(&self) -> &Common {
         &self.common
     }
+
+    fn named(&self, name: &str) {
+        self.device.vk.name_pipeline(self.vk.raw, name);
+    }
 }
 
 /// Never made: this crate makes no ray-tracing state objects.
