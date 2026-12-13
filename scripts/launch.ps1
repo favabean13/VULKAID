@@ -10,7 +10,7 @@
 # both in this folder, at each launch. The log is logs\play.log here (written anew at each launch).
 # The shader cache and the game's saves and settings go where options.ini says: by default larp's
 # own folders (%LOCALAPPDATA%\larp\cache and \data), so a cache larp made is used as it is.
-param([switch]$Intro, [switch]$SeriesS, [switch]$Diagnostics, [switch]$Validation, [switch]$TextMenu)
+param([switch]$Intro, [switch]$SeriesS, [switch]$Diagnostics, [switch]$Validation, [switch]$TextMenu, [switch]$Profile)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $PSScriptRoot
 # A release keeps bandaid.exe beside this script (bin\); a source tree builds it into target\release.
@@ -132,6 +132,14 @@ if ($Diagnostics) {
     $env:LARP_VK_BREADCRUMBS = '1'
     $env:LARP_VK_BARRIER_LOG = '1'
     Write-Host 'diagnostics: on (LARP_VK_BREADCRUMBS, LARP_VK_BARRIER_LOG); the game runs slower'
+}
+# -Profile: where each frame's processor time goes (each part of a draw's translation and binding,
+# by thread) and the card's time, in logs\play.log every few seconds.
+if ($Profile) {
+    $env:LARP_PAR_WAITS = '1'
+    $env:LARP_PAR_PARTS = '1'
+    $env:LARP_CARD_TIMES = '1'
+    Write-Host 'profile: on (LARP_PAR_WAITS, LARP_PAR_PARTS, LARP_CARD_TIMES)'
 }
 # -Validation: the Khronos validation layer checks every Vulkan call (installed with the Vulkan SDK).
 if ($Validation) {

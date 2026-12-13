@@ -25,6 +25,9 @@ This repository is source only. Build it as described under "Building", then:
    validation layer (install the Vulkan SDK from vulkan.lunarg.com first),
    which checks every Vulkan call and writes what it finds to the log: much
    slower, for finding what crashes the GPU.
+   `series-s-profile.cmd` writes where each frame's time goes (each part of
+   a draw's translation and binding, by thread, and the card's time) to the
+   log every few seconds: for finding what to make faster.
 
 Or use the launcher, `target\release\bandaid-launcher.exe` (built with
 `cargo build --release -p bandaid-launcher`): a window drawn like the in-game

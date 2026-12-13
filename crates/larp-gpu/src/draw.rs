@@ -2024,9 +2024,83 @@ struct Had {
 #[derive(Default)]
 struct Sent {
     had: [Vec<Had>; 2],
+    /// What binds set since the last draw or dispatch, applied with it.
+    pending: Pending,
+}
+
+/// The heaps, root signatures, pipelines and root arguments binds set, applied with the next draw
+/// or dispatch under the host list's one lock straight into its Vulkan list ([`Sent::run`])
+/// rather than call by call.
+#[derive(Default)]
+struct Pending {
+    heaps: Option<Vec<ID3D12DescriptorHeap>>,
+    /// Per bind point (graphics, compute).
+    roots: [Option<ID3D12RootSignature>; 2],
+    pipelines: [Option<ID3D12PipelineState>; 2],
+    /// (compute, parameter, kind, address or handle)
+    args: Vec<(bool, u32, Arg, u64)>,
+    /// (compute, parameter, first of `words`, count)
+    constants: Vec<(bool, u32, u32, u32)>,
+    words: Vec<u32>,
+}
+
+impl Pending {
+    fn clear(&mut self) {
+        self.heaps = None;
+        self.roots = Default::default();
+        self.pipelines = Default::default();
+        self.args.clear();
+        self.constants.clear();
+        self.words.clear();
+    }
 }
 
 impl Sent {
+    /// `root` set at the bind point: what was pending for the one before is not.
+    fn root_signature(&mut self, compute: bool, root: &ID3D12RootSignature) {
+        let p = &mut self.pending;
+        p.roots[usize::from(compute)] = Some(root.clone());
+        p.args.retain(|a| a.0 != compute);
+        p.constants.retain(|c| c.0 != compute);
+        self.begin(compute);
+    }
+
+    /// Applies what is pending, then records `f` (a draw or dispatch), under the list's one
+    /// lock.
+    fn run(&mut self, list: &HostList, f: impl FnOnce(&mut larp_d3d::list::Direct<'_>)) {
+        let p = &mut self.pending;
+        list.list.direct(|d| {
+            if let Some(heaps) = p.heaps.take() {
+                d.heaps(heaps.iter());
+            }
+            for (c, root) in p.roots.iter_mut().enumerate() {
+                if let Some(r) = root.take() {
+                    d.root_signature(c == 1, &r);
+                }
+            }
+            for pso in &mut p.pipelines {
+                if let Some(pso) = pso.take() {
+                    d.pipeline(&pso);
+                }
+            }
+            for &(compute, param, kind, value) in &p.args {
+                if kind == Arg::Table {
+                    d.table(compute, param, value);
+                } else {
+                    d.view(compute, param, value);
+                }
+            }
+            for &(compute, param, first, count) in &p.constants {
+                let (first, count) = (first as usize, count as usize);
+                d.constants(compute, param, &p.words[first..first + count], 0);
+            }
+            p.args.clear();
+            p.constants.clear();
+            p.words.clear();
+            f(d);
+        });
+    }
+
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
     fn begin(&mut self, compute: bool) {
@@ -2064,21 +2138,9 @@ impl Sent {
         }
         (had.kind, had.value) = (kind as u8, value);
         add(if table { N::RootTables } else { N::RootViews }, 1);
-        let l = &list.list;
-        // SAFETY: the caller's.
-        unsafe {
-            match (kind, compute) {
-                (Arg::Srv, false) => l.SetGraphicsRootShaderResourceView(param, value),
-                (Arg::Srv, true) => l.SetComputeRootShaderResourceView(param, value),
-                (Arg::Cbv, false) => l.SetGraphicsRootConstantBufferView(param, value),
-                (Arg::Cbv, true) => l.SetComputeRootConstantBufferView(param, value),
-                (Arg::Uav, false) => l.SetGraphicsRootUnorderedAccessView(param, value),
-                (Arg::Uav, true) => l.SetComputeRootUnorderedAccessView(param, value),
-                (Arg::Table, false) => l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
-                (Arg::Table, true) => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
-                (Arg::Constants, _) => unreachable!("constants are set whole (Sent::constants)"),
-            }
-        }
+        let _ = list;
+        debug_assert!(kind != Arg::Constants, "constants are set whole (Sent::constants)");
+        self.pending.args.push((compute, param, kind, value));
     }
 
     /// Sets the constants `values`, the whole of root parameter `param`,
@@ -2098,15 +2160,10 @@ impl Sent {
         had.words.clear();
         had.words.extend_from_slice(values);
         add(N::RootConstants, 1);
-        let (l, count) = (&list.list, values.len() as u32);
-        // SAFETY: the caller's.
-        unsafe {
-            if compute {
-                l.SetComputeRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
-            } else {
-                l.SetGraphicsRoot32BitConstants(param, count, values.as_ptr().cast(), 0);
-            }
-        }
+        let _ = list;
+        let p = &mut self.pending;
+        p.constants.push((compute, param, p.words.len() as u32, values.len() as u32));
+        p.words.extend_from_slice(values);
     }
 }
 
@@ -2458,7 +2515,7 @@ impl State {
             views,
             host_pipeline,
             host_roots,
-            sent: _,
+            sent,
             host_heaps,
             heap_tables,
             dynamic,
@@ -2527,6 +2584,8 @@ impl State {
         *bind_dirty = [true; 2];
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
+        // (what binds left for a draw that never came: the list is another now)
+        sent.pending.clear();
         *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
         held.reuse();
@@ -3599,7 +3658,6 @@ impl State {
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
-        let l = &list.list;
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
@@ -3614,32 +3672,22 @@ impl State {
                 .map(|h| Some(h.heap.clone()))
                 .collect();
             heaps.iter().flatten().for_each(|h| list.keep(h));
-            // SAFETY: an open list and shader-visible heaps.
-            unsafe { l.SetDescriptorHeaps(&heaps) };
+            self.sent.pending.heaps = Some(heaps.into_iter().flatten().collect());
             hostcalls::add(hostcalls::HEAP_SETS, 1);
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
-            // SAFETY: an open list and a live root signature.
-            unsafe {
-                if compute {
-                    l.SetComputeRootSignature(&p.root);
-                } else {
-                    l.SetGraphicsRootSignature(&p.root);
-                }
-            }
+            self.sent.root_signature(compute, &p.root);
             self.host_roots[usize::from(compute)] = root;
             hostcalls::add(hostcalls::ROOT_SIGNATURE_SETS, 1);
-            self.sent.begin(compute);
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
             let t0 = crate::tparts::now();
-            // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            self.sent.pending.pipelines[usize::from(compute)] = Some(p.pso.clone());
             if t0 != 0 {
                 crate::tparts::pso_set(list.id(), p.pso.as_raw() as usize, self.pipeline, crate::tparts::now() - t0);
             }
@@ -4769,21 +4817,19 @@ impl State {
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
-                // SAFETY: an open list with everything set; the parameter
-                // and dword are the pipeline's.
-                unsafe {
+                // (the parameter and dword are the pipeline's)
+                self.sent.run(list, |d| {
                     let mut base = 0;
                     while base < x {
-                        list.list.SetComputeRoot32BitConstant(param, base, dword);
-                        list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
+                        d.constants(true, param, &[base], dword);
+                        d.dispatch((x - base).min(crate::indirect::PART), y, z);
                         base += crate::indirect::PART;
                     }
-                    list.list.SetComputeRoot32BitConstant(param, 0, dword);
-                }
+                    d.constants(true, param, &[0], dword);
+                });
                 self.sent.forget(true, param);
             }
-            // SAFETY: an open list with everything set.
-            _ => unsafe { list.list.Dispatch(x, y, z) },
+            _ => self.sent.run(list, |d| d.dispatch(x, y, z)),
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -5589,7 +5635,7 @@ impl State {
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
+                Ok(_) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
                     #[cfg(not(feature = "diagnostics"))]
@@ -5600,8 +5646,7 @@ impl State {
                     let cells = self.cells_before(list);
                     #[cfg(feature = "diagnostics")]
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
+                    self.sent.run(list, |d| d.dispatch_mesh(x, 1, 1));
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
                     #[cfg(feature = "diagnostics")]
@@ -7011,10 +7056,7 @@ impl State {
             }
             // SAFETY: an open list with everything set.
             let _driver = crate::tparts::part(crate::tparts::DRIVER_DRAW);
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
+            self.sent.run(list, |d| d.draw(count, instances, from, first_instance));
             drop(_driver);
             if hud.is_some() {
                 scissors(list, &self.scissors);
@@ -7200,10 +7242,7 @@ impl State {
             }
             // SAFETY: an open list with everything set.
             let _driver = crate::tparts::part(crate::tparts::DRIVER_DRAW);
-            unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-            };
+            self.sent.run(list, |d| d.draw_indexed(indices, instances, first, base, first_instance));
             drop(_driver);
             if hud.is_some() {
                 scissors(list, &self.scissors);
@@ -7436,17 +7475,16 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         let _driver = crate::tparts::part(crate::tparts::DRIVER_DRAW);
-        unsafe {
+        self.sent.run(list, |d| {
             if let Some(((param, dword), signature)) = &parts {
                 for part in 0..crate::indirect::SPLIT {
-                    list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
+                    d.constants(true, *param, &[part * crate::indirect::PART], *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+                    d.execute_indirect(signature, 1, &bounded, at, None, 0);
                 }
-                list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
-                self.sent.forget(true, *param);
+                d.constants(true, *param, &[0], *dword);
             } else {
-                list.list.ExecuteIndirect(
+                d.execute_indirect(
                     &signature,
                     max,
                     &bounded,
@@ -7455,7 +7493,10 @@ impl State {
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                 )
             }
-        };
+        });
+        if let Some(((param, _), _)) = &parts {
+            self.sent.forget(true, *param);
+        }
         drop(_driver);
         // bandaid (counted with `LARP_PAR_WAITS`): what one execution could have done with the one before.
         if crate::parwaits::on() {

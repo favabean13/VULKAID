@@ -345,6 +345,69 @@ impl Rec {
         Ok(true)
     }
 
+    /// `ExecuteIndirect`.
+    #[allow(clippy::too_many_arguments)]
+    fn indirect(
+        &mut self,
+        device: &Device,
+        signature: &ID3D12CommandSignature,
+        max: u32,
+        arguments: &ID3D12Resource,
+        offset: u64,
+        count: Option<&ID3D12Resource>,
+        count_offset: u64,
+    ) -> Result<()> {
+        let s = &signature.0;
+        let compute = s.kind == larp_vk::Indirect::Dispatch;
+        if !self.flush(device, compute)? {
+            return Ok(());
+        }
+        let args = arguments
+            .0
+            .buffer()
+            .ok_or_else(|| invalid("arguments in a texture"))?;
+        let counted = count.and_then(|c| c.0.buffer()).map(|b| (b, count_offset));
+        let l = self.vk()?;
+        device.check(l.execute_indirect(s.kind, s.stride, max, args, offset, counted))?;
+        if compute && counted.is_some() {
+            // (the count's own program was bound in between)
+            l.bindings_lost();
+        }
+        Ok(())
+    }
+
+    /// `SetDescriptorHeaps`.
+    fn set_heaps<'h>(&mut self, heaps: impl Iterator<Item = &'h ID3D12DescriptorHeap>) {
+        for h in heaps {
+            let Some(sets) = &h.0.vk else { continue };
+            let slots = (
+                h.0.base(),
+                h.0.base() + h.0.slots.len() * INCREMENT as usize,
+            );
+            if h.0.is_sampler() {
+                (self.samplers, self.sampler_slots) = (sets.sampler_bind(), slots);
+            } else {
+                (self.views, self.view_slots) = (sets.view_bind(), slots);
+            }
+        }
+        let (views, samplers) = (self.views, self.samplers);
+        if let Some(l) = self.vk.as_mut() {
+            l.use_heaps(views, samplers);
+        }
+    }
+
+    /// `SetPipelineState`.
+    fn set_pipeline(&mut self, p: &ID3D12PipelineState) {
+        let at = if p.0.compute {
+            &mut self.cmp_pso
+        } else {
+            &mut self.gfx_pso
+        };
+        if at.as_ref() != Some(p) {
+            *at = Some(p.clone());
+        }
+    }
+
     /// The slot a table at `base` starts at in the bound heap holding it (`u32::MAX`: neither).
     fn table_slot(&self, base: u64) -> u32 {
         let at = base as usize;
@@ -1161,34 +1224,14 @@ impl ID3D12GraphicsCommandList {
 
     pub unsafe fn SetDescriptorHeaps(&self, heaps: &[Option<ID3D12DescriptorHeap>]) {
         self.0.record("SetDescriptorHeaps", |rec, _| {
-            for h in heaps.iter().flatten() {
-                let Some(sets) = &h.0.vk else { continue };
-                let slots = (
-                    h.0.base(),
-                    h.0.base() + h.0.slots.len() * INCREMENT as usize,
-                );
-                if h.0.is_sampler() {
-                    (rec.samplers, rec.sampler_slots) = (sets.sampler_bind(), slots);
-                } else {
-                    (rec.views, rec.view_slots) = (sets.view_bind(), slots);
-                }
-            }
-            let (views, samplers) = (rec.views, rec.samplers);
-            if let Some(l) = rec.vk.as_mut() {
-                l.use_heaps(views, samplers);
-            }
+            rec.set_heaps(heaps.iter().flatten());
             Ok(())
         });
     }
 
     pub unsafe fn SetPipelineState<P0: Param<ID3D12PipelineState>>(&self, pso: P0) {
         let Some(p) = pso.param() else { return };
-        let mut rec = self.0.rec();
-        if p.0.compute {
-            rec.cmp_pso = Some(p.clone());
-        } else {
-            rec.gfx_pso = Some(p.clone());
-        }
+        self.0.rec().set_pipeline(p);
     }
 
     pub unsafe fn SetGraphicsRootSignature<P0: Param<ID3D12RootSignature>>(&self, root: P0) {
@@ -1545,28 +1588,11 @@ impl ID3D12GraphicsCommandList {
         count_offset: u64,
     ) {
         self.0.record("ExecuteIndirect", |rec, device| {
-            let s = &signature
+            let s = signature
                 .param()
-                .ok_or_else(|| invalid("no command signature"))?
-                .0;
-            let compute = s.kind == larp_vk::Indirect::Dispatch;
-            if !rec.flush(device, compute)? {
-                return Ok(());
-            }
-            let args = res(&arguments)?
-                .buffer()
-                .ok_or_else(|| invalid("arguments in a texture"))?;
-            let counted = count
-                .param()
-                .and_then(|c| c.0.buffer())
-                .map(|b| (b, count_offset));
-            let l = rec.vk()?;
-            device.check(l.execute_indirect(s.kind, s.stride, max, args, offset, counted))?;
-            if compute && counted.is_some() {
-                // (the count's own program was bound in between)
-                l.bindings_lost();
-            }
-            Ok(())
+                .ok_or_else(|| invalid("no command signature"))?;
+            let a = arguments.param().ok_or_else(|| invalid("no arguments"))?;
+            rec.indirect(device, s, max, a, offset, count.param(), count_offset)
         });
     }
 
@@ -1999,5 +2025,136 @@ unsafe fn marker_text(metadata: u32, data: Option<*const c_void>, size: u32) -> 
             Some(String::from_utf8_lossy(&b[..end]).into_owned())
         }
         _ => None,
+    }
+}
+
+/// One draw's or dispatch's state and command recorded under one lock straight into the Vulkan
+/// list ([`ID3D12GraphicsCommandList::direct`]): what `larp-gpu` records per draw, with none of
+/// the per-call entry points' locking. Root arguments land in the list's binder
+/// ([`larp_vk::List::root_arg`]) and are applied by the draw.
+pub struct Direct<'a> {
+    rec: &'a mut Rec,
+    device: &'a Device,
+}
+
+impl ID3D12GraphicsCommandList {
+    /// Runs `f` on the open list under one lock (none where the list is not open). `f` must
+    /// not call the list's other methods.
+    pub fn direct<R>(&self, f: impl FnOnce(&mut Direct<'_>) -> R) -> Option<R> {
+        let mut rec = self.0.rec();
+        if !rec.open || rec.vk.is_none() {
+            return None;
+        }
+        Some(f(&mut Direct {
+            rec: &mut rec,
+            device: &self.0.device,
+        }))
+    }
+}
+
+impl Direct<'_> {
+    /// The view and sampler heaps tables are in.
+    pub fn heaps<'h>(&mut self, heaps: impl Iterator<Item = &'h ID3D12DescriptorHeap>) {
+        self.rec.set_heaps(heaps);
+    }
+
+    /// A bind point's root signature: its arguments start unset where it is another.
+    pub fn root_signature(&mut self, compute: bool, root: &ID3D12RootSignature) {
+        self.rec.root_signature(compute, Some(root));
+    }
+
+    /// The pipeline the next draw or dispatch of its bind point runs.
+    pub fn pipeline(&mut self, pso: &ID3D12PipelineState) {
+        self.rec.set_pipeline(pso);
+    }
+
+    /// A descriptor table at GPU handle `handle`.
+    pub fn table(&mut self, compute: bool, param: u32, handle: u64) {
+        self.rec.root_arg(compute, param, Some(handle), 0);
+    }
+
+    /// A root view (CBV, SRV or UAV) at card address `va`.
+    pub fn view(&mut self, compute: bool, param: u32, va: u64) {
+        self.rec.root_arg(compute, param, None, va);
+    }
+
+    /// Root constants `values` of `param` from its dword `offset`.
+    pub fn constants(&mut self, compute: bool, param: u32, values: &[u32], offset: u32) {
+        self.rec.root_constants(compute, param, values, offset);
+    }
+
+    /// Binds the bind point's pipeline and applies its root arguments: whether there is a
+    /// pipeline to run.
+    fn flush(&mut self, compute: bool) -> bool {
+        match self.rec.flush(self.device, compute) {
+            Ok(ok) => ok,
+            Err(e) => {
+                tracing::warn!(error = %e, "a draw or dispatch left out");
+                false
+            }
+        }
+    }
+
+    pub fn draw(&mut self, vertices: u32, instances: u32, first: u32, first_instance: u32) {
+        if self.flush(false)
+            && let Some(l) = self.rec.vk.as_mut()
+        {
+            l.draw(vertices, instances, first, first_instance);
+        }
+    }
+
+    pub fn draw_indexed(
+        &mut self,
+        indices: u32,
+        instances: u32,
+        first: u32,
+        base: i32,
+        first_instance: u32,
+    ) {
+        if self.flush(false)
+            && let Some(l) = self.rec.vk.as_mut()
+        {
+            l.draw_indexed(indices, instances, first, base, first_instance);
+        }
+    }
+
+    pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
+        if self.flush(true)
+            && let Some(l) = self.rec.vk.as_mut()
+        {
+            l.dispatch(x, y, z);
+        }
+    }
+
+    pub fn dispatch_mesh(&mut self, x: u32, y: u32, z: u32) {
+        if self.flush(false)
+            && let Some(l) = self.rec.vk.as_mut()
+        {
+            l.draw_mesh(x, y, z);
+        }
+    }
+
+    /// `ExecuteIndirect`: up to `max` commands of `signature` from `arguments` at `offset`,
+    /// as many as the count at `count_offset` of `count` says where there is one.
+    pub fn execute_indirect(
+        &mut self,
+        signature: &ID3D12CommandSignature,
+        max: u32,
+        arguments: &ID3D12Resource,
+        offset: u64,
+        count: Option<&ID3D12Resource>,
+        count_offset: u64,
+    ) {
+        if let Err(e) = self.rec.indirect(
+            self.device,
+            signature,
+            max,
+            arguments,
+            offset,
+            count,
+            count_offset,
+        ) {
+            tracing::warn!(error = %e, "ExecuteIndirect left out");
+        }
     }
 }

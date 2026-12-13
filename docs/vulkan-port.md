@@ -435,5 +435,23 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     run it): Vulkan pipelines are destroyed when released, so a state let go of while a list
     that ran it was in flight freed the code the card was running (an instruction-pointer
     fault), and a new state made at its address passed for the bound one.
+## Direct path: larp-gpu on larp-vk, larp-d3d removed
+
+The game's D3D12.X calls go to `larp-gpu` (and its programs to `larp-shader`), which records
+into `larp-vk`, a thin layer over the Vulkan API. `larp-d3d`, the PC D3D12 that `larp-gpu` was
+first moved onto unchanged, goes away in steps, each built, tested and played:
+
+1. Root arguments: bound by `larp-vk`'s list itself (`bind.rs`: a pipeline's `RootMap`, slots,
+   addresses and root constants set per bind point, applied by `flush_root`). *Done:*
+   `larp-d3d`'s lists only turn handles into slots.
+2. Descriptors: `larp-gpu` writes Vulkan views into the heaps without D3D12 view descriptions.
+3. Draws, dispatches and indirect execution: `larp-gpu` binds, flushes and draws on the
+   `larp-vk` list.
+4. Resources and memory, queues and fences, pipelines and root signatures (no RTS0 bytes made
+   and read back), then the swap chain, the menu and the SDKs; then `larp-d3d` is deleted.
+5. Then the per-draw cost that remains, which is `larp-gpu`'s own: its work for the title's
+   state (tables, title memory checks, tracking), which any design has. Measured first with its
+   breakdown (`LARP_PAR_PARTS=1`) on the title, then cut where the time is.
+
   - Next: the game on Windows 11 (an NVIDIA, AMD or Intel card with a Vulkan 1.3 driver), with
     `larp translate --pipelines` over the game's shaders first.

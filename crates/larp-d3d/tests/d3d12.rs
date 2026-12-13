@@ -142,6 +142,17 @@ fn root_signature(device: &ID3D12Device) -> ID3D12RootSignature {
 
 #[test]
 fn compute_through_d3d12() {
+    compute_through(false);
+}
+
+/// The dispatch's state and the dispatch recorded under one lock, as `larp-gpu` records them
+/// (`ID3D12GraphicsCommandList::direct`).
+#[test]
+fn compute_through_the_direct_path() {
+    compute_through(true);
+}
+
+fn compute_through(direct: bool) {
     let Some(device) = device() else { return };
     let bytes = u64::from(N) * 4;
     let upload = buffer(&device, D3D12_HEAP_TYPE_UPLOAD, bytes, false);
@@ -247,13 +258,28 @@ fn compute_through_d3d12() {
             D3D12_RESOURCE_STATE_COPY_DEST,
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
         )]);
-        list.SetDescriptorHeaps(&[Some(heap.clone())]);
-        list.SetComputeRootSignature(&root);
-        list.SetComputeRoot32BitConstant(0, 7, 0);
-        list.SetComputeRootShaderResourceView(1, src.GetGPUVirtualAddress());
-        list.SetComputeRootUnorderedAccessView(2, dst.GetGPUVirtualAddress());
-        list.SetComputeRootDescriptorTable(3, gpu);
-        list.Dispatch(N / 64, 1, 1);
+        if direct {
+            let (src, dst) = (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress());
+            list.direct(|d| {
+                d.heaps([&heap].into_iter());
+                d.root_signature(true, &root);
+                d.pipeline(&pso);
+                d.constants(true, 0, &[7], 0);
+                d.view(true, 1, src);
+                d.view(true, 2, dst);
+                d.table(true, 3, gpu.ptr);
+                d.dispatch(N / 64, 1, 1);
+            })
+            .unwrap();
+        } else {
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetComputeRoot32BitConstant(0, 7, 0);
+            list.SetComputeRootShaderResourceView(1, src.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(2, dst.GetGPUVirtualAddress());
+            list.SetComputeRootDescriptorTable(3, gpu);
+            list.Dispatch(N / 64, 1, 1);
+        }
         list.ResourceBarrier(&[
             uav_barrier(&dst),
             transition(
