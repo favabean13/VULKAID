@@ -463,6 +463,11 @@ impl Default for HeapState {
 }
 
 impl HeapState {
+    /// The card address of the bound view heap's zeros (64 KiB, more than any user data).
+    pub(crate) fn zeros(&self) -> Option<u64> {
+        self.bound.as_ref().map(|(views, _)| views.zeros)
+    }
+
     /// The command buffer's push data and heaps are no longer known (a vendor's library
     /// recorded, or the list's own program pushed constants).
     pub(crate) fn disturbed(&mut self) {
@@ -1276,10 +1281,10 @@ impl List {
             let data = &mut self.heaps.data[at];
             let (mut from, mut to) = (u32::MAX, 0);
             for &(binding, ty, p) in pushed {
-                let Some(&(_, offset, by_address)) = heap.pushed.iter().find(|e| e.0 == binding)
-                else {
+                let Ok(found) = heap.pushed.binary_search_by_key(&binding, |e| e.0) else {
                     continue;
                 };
+                let (_, offset, by_address) = heap.pushed[found];
                 let spare = if ty == vk::DescriptorType::SAMPLER {
                     samplers.spare
                 } else {

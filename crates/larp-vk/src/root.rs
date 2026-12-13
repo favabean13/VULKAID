@@ -95,7 +95,7 @@ pub(crate) struct RootHeap {
     /// The static samplers' create infos the mappings point at (boxed: they stay put).
     _samplers: Vec<Box<crate::sampler::SamplerInfo>>,
     /// Each set-1 binding, the offset of its entry in push data, and whether the entry is a
-    /// card address (else a heap slot's index).
+    /// card address (else a heap slot's index), sorted by binding.
     pub pushed: Box<[(u32, u32, bool)]>,
     /// The bytes of push data the layout reads.
     pub push_bytes: u32,
@@ -354,7 +354,7 @@ impl RootLayout {
                 mode.props.max_push_data_size
             )));
         }
-        let pushed: Box<[(u32, u32, bool)]> = set1
+        let mut pushed: Vec<(u32, u32, bool)> = set1
             .iter()
             .enumerate()
             .map(|(i, &(binding, ty))| {
@@ -375,6 +375,9 @@ impl RootLayout {
                 (binding, at, by_address)
             })
             .collect();
+        // (by binding, for the lookup at each push)
+        pushed.sort_unstable_by_key(|e| e.0);
+        let pushed = pushed.into_boxed_slice();
         Ok(Self {
             device: device.clone(),
             shape,

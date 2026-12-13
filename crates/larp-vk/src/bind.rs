@@ -372,15 +372,22 @@ impl List {
         }
         if heaps {
             // Each stage's address on its own (no set ties them to one buffer); none read
-            // zeros.
+            // zeros: the bound view heap's, which stay (so the address pushed is the same at
+            // each flush), else zeros of the upload ring.
             let mut addresses = found.map(|(_, a, at)| a + u64::from(at));
             if addresses.contains(&0) {
-                let (_, address, at, ptr) = resolve.upload(256)?;
-                // SAFETY: 256 bytes of upload memory at `ptr`.
-                unsafe { std::ptr::write_bytes(ptr, 0, 256) };
+                let zeros = match self.heaps.zeros() {
+                    Some(z) => z,
+                    None => {
+                        let (_, address, at, ptr) = resolve.upload(256)?;
+                        // SAFETY: 256 bytes of upload memory at `ptr`.
+                        unsafe { std::ptr::write_bytes(ptr, 0, 256) };
+                        address + u64::from(at)
+                    }
+                };
                 for a in &mut addresses {
                     if *a == 0 {
-                        *a = address + u64::from(at);
+                        *a = zeros;
                     }
                 }
             }
