@@ -462,7 +462,9 @@ first moved onto unchanged, goes away in steps, each built, tested and played:
    - Barriers: a list holds the barriers asked for since its last command and records them as
      one `vkCmdPipelineBarrier2` before the next command (their stages and accesses joined,
      which orders all each did; two layout changes of one image are never joined). The title's
-     runs of `ResourceBarrier` calls cost the card one wait instead of one each.
+     barrier groups (`Barrier`, which all of its orderings and the layer's own waits are, with
+     their discards) and `ResourceBarrier` alike: a run of them costs the card one wait instead
+     of one each. Release builds are made with one code generation unit a crate.
 5. Then the per-draw cost that remains, which is `larp-gpu`'s own: its work for the title's
    state (tables, title memory checks, tracking), which any design has. Measured first with its
    breakdown (`LARP_PAR_PARTS=1`, `series-s-profile.cmd`) on the title, then cut where the time

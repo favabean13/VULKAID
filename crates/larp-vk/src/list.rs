@@ -783,16 +783,9 @@ impl List {
         after: (vk::PipelineStageFlags2, vk::AccessFlags2),
         discarded: &[(&dyn Texture, Option<(u32, u32)>, Option<(u32, u32)>)],
     ) {
-        self.flush_barriers();
         self.end_pass();
-        self.ordered_by(before, after);
         let (ss, sa) = self.supported(before.0, before.1);
         let (ds, da) = self.supported(after.0, after.1);
-        let b = vk::MemoryBarrier2::default()
-            .src_stage_mask(ss)
-            .src_access_mask(sa)
-            .dst_stage_mask(ds)
-            .dst_access_mask(da);
         let ranges = discard_ranges(discarded);
         if log_barriers() {
             tracing::info!(
@@ -824,25 +817,30 @@ impl List {
                 "barrier (LARP_VK_BARRIER_LOG)"
             );
         }
-        let images: Vec<_> = ranges
+        // Held with the barriers before it until the next command ([`List::flush_barriers`]),
+        // as `ResourceBarrier`'s are; an image discarded again is recorded first.
+        if ranges
             .iter()
-            .map(|&(image, r)| {
-                vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(ss)
-                    .dst_stage_mask(ds)
-                    .dst_access_mask(da)
-                    .old_layout(vk::ImageLayout::UNDEFINED)
-                    .new_layout(vk::ImageLayout::GENERAL)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(image.image())
-                    .subresource_range(r)
-            })
-            .collect();
-        let info = vk::DependencyInfo::default()
-            .memory_barriers(std::slice::from_ref(&b))
-            .image_memory_barriers(&images);
-        unsafe { self.device.raw.cmd_pipeline_barrier2(self.raw, &info) };
+            .any(|(image, _)| self.held.images.iter().any(|i| i.image == image.image()))
+        {
+            self.flush_barriers();
+        }
+        let held = &mut self.held;
+        held.any = true;
+        held.src = (held.src.0 | before.0, held.src.1 | before.1);
+        held.dst = (held.dst.0 | after.0, held.dst.1 | after.1);
+        held.images.extend(ranges.iter().map(|&(image, r)| {
+            vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(ss)
+                .dst_stage_mask(ds)
+                .dst_access_mask(da)
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image.image())
+                .subresource_range(r)
+        }));
     }
 
     /// `ResourceBarrier`, as one barrier command: every barrier that keeps an image's layout (all

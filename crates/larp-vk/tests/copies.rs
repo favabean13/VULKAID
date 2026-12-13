@@ -425,3 +425,58 @@ fn small_mips_copy_as_whole_blocks() {
     }
     common::no_validation_errors(&d);
 }
+
+/// Barriers held until the next command and recorded as one: a texture discarded (an enhanced
+/// barrier from `LAYOUT_UNDEFINED`), filled by a copy, then two ordering barriers in a row and a
+/// second discard of it held behind them (recorded before it, as its own), and copies on.
+#[test]
+fn held_barriers_order_copies_and_discards() {
+    let Some(d) = common::device() else { return };
+    let r32 = format::resource(42).unwrap();
+    let t = texture(&d, r32, 4, 1, 1);
+    let other = texture(&d, r32, 4, 1, 1);
+    let source: Vec<u8> = (0..16u32).flat_map(|i| (0x200 + i).to_le_bytes()).collect();
+    let up = upload(&d, &source);
+    let back = Buffer::committed(&d, HeapKind::Readback, 64).unwrap();
+    let copy = (
+        vk::PipelineStageFlags2::ALL_TRANSFER,
+        vk::AccessFlags2::TRANSFER_READ | vk::AccessFlags2::TRANSFER_WRITE,
+    );
+    let mut list = List::new(&d, QueueKind::Graphics).unwrap();
+    list.begin().unwrap();
+    list.memory_barrier_discarding(copy, copy, &[(&t, None, None), (&other, None, None)]);
+    list.copy_buffer_to_image(
+        &t,
+        (0, 0, COLOR),
+        vk::Offset3D::default(),
+        &up,
+        footprint(0, 4, 4),
+    )
+    .unwrap();
+    // Two in a row and a discard of `other` again: held, then recorded as one before the copy.
+    list.memory_barrier(copy, copy);
+    list.memory_barrier(copy, copy);
+    list.memory_barrier_discarding(copy, copy, &[(&other, None, None)]);
+    list.copy_image(
+        &other,
+        (0, 0, COLOR),
+        vk::Offset3D::default(),
+        &t,
+        (0, 0, COLOR),
+        None,
+    )
+    .unwrap();
+    list.memory_barrier(copy, copy);
+    list.copy_image_to_buffer(
+        &back,
+        footprint(0, 4, 4),
+        &other,
+        (0, 0, COLOR),
+        vk::Offset3D::default(),
+    )
+    .unwrap();
+    run(&d, &mut list);
+    let want: Vec<u32> = (0..16).map(|i| 0x200 + i).collect();
+    assert_eq!(words(&back), want);
+    common::no_validation_errors(&d);
+}

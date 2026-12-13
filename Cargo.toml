@@ -74,6 +74,9 @@ debug = "line-tables-only"
 # Across crates: every title call enters `larp-hle` and crosses into
 # `larp-gpu`, and without this nothing is inlined over that line.
 lto = "thin"
+# One code generation unit a crate: the hot paths (larp-gpu's binds, larp-vk's recording)
+# optimized as a whole, at the cost of a longer build.
+codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),
