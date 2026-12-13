@@ -310,6 +310,19 @@ impl RootLayout {
             M::constant(3, 0, 0, mode.sampler_stride, None),
         ];
         let mut samplers = Vec::new();
+        if !static_samplers.is_empty() {
+            let mut embedded = mode.embedded.lock().unwrap_or_else(|e| e.into_inner());
+            let before = embedded.len();
+            embedded.extend(static_samplers.iter().map(|s| s.1));
+            let most = mode.props.max_descriptor_heap_embedded_samplers as usize;
+            if before <= most && embedded.len() > most {
+                tracing::warn!(
+                    distinct = embedded.len(),
+                    most,
+                    "static samplers: more distinct ones embedded in programs than the device takes"
+                );
+            }
+        }
         for &(binding, sampler) in static_samplers {
             let Some(desc) = device.sampler_desc(sampler) else {
                 continue;

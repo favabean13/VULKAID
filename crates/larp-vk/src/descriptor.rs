@@ -17,7 +17,9 @@
 //!   take a lock (a set is updated by one thread at a time).
 //!
 //! Each heap of either kind has a spare slot past the title's: a null view, and a sampler, for
-//! descriptors pushed without one ([`DescriptorHeaps::null_slot`]).
+//! descriptors pushed without one ([`DescriptorHeaps::null_slot`]). A sampler heap as large as
+//! the device's (D3D12's 2048) has no room for one: its last slot stands in, and every sampler
+//! slot holds a default sampler until the title writes it.
 
 use std::sync::{Arc, Mutex};
 
@@ -212,6 +214,9 @@ pub struct DescriptorHeaps {
     /// The title's slots (the spare slot is past them).
     pub views: u32,
     pub samplers: u32,
+    /// Sampler slots in all: the title's and, with descriptor heaps where there is room, the
+    /// spare.
+    sampler_slots: u32,
     lock: Mutex<()>,
     memory: Option<HeapMemory>,
 }
@@ -235,7 +240,9 @@ impl DescriptorHeaps {
         let views = views.max(1);
         let samplers = samplers.max(1);
         if let Some(mode) = &device.heap {
-            let memory = HeapMemory::new(device, mode, views + 1, samplers + 1)?;
+            // (a spare sampler where the device has room: else the last slot is the spare)
+            let sampler_slots = samplers + u32::from(samplers < mode.most_samplers());
+            let memory = HeapMemory::new(device, mode, views + 1, sampler_slots)?;
             let heaps = Self {
                 device: device.clone(),
                 view_layout: vk::DescriptorSetLayout::null(),
@@ -245,12 +252,18 @@ impl DescriptorHeaps {
                 sampler_set: vk::DescriptorSet::null(),
                 views,
                 samplers,
+                sampler_slots,
                 lock: Mutex::new(()),
                 memory: Some(memory),
             };
             heaps.null_views(0, views + 1);
-            // (the spare sampler: Vulkan has no null sampler)
-            heaps.write_sampler(samplers, device.sampler(&crate::SamplerDesc::default())?);
+            // (Vulkan has no null sampler: the spare and every slot the title has not written
+            // yet hold a default one, written once and copied)
+            let last = sampler_slots - 1;
+            heaps.write_sampler(last, device.sampler(&crate::SamplerDesc::default())?);
+            if let Some(m) = &heaps.memory {
+                (0..last).for_each(|slot| m.samplers.copy(slot, last, 1));
+            }
             return Ok(heaps);
         }
         let lists =
@@ -328,6 +341,7 @@ impl DescriptorHeaps {
             sampler_set: sets[1],
             views,
             samplers,
+            sampler_slots: samplers,
             lock: Mutex::new(()),
             memory: None,
         };
@@ -410,10 +424,11 @@ impl DescriptorHeaps {
     /// The most samplers a sampler heap may hold: with descriptor heaps the driver's heap size;
     /// with sets, what the device takes in one set updated after binding, less room for a root
     /// signature's static samplers, which a pipeline layout counts with the heap's (D3D12 allows
-    /// 2032). With descriptor heaps one slot is kept spare.
+    /// 2032). With descriptor heaps all of the driver's (a spare slot past them only where
+    /// there is room).
     pub fn most_samplers(device: &Device) -> u32 {
         if let Some(mode) = &device.heap {
-            return mode.most_samplers().saturating_sub(1);
+            return mode.most_samplers();
         }
         let mut v12 = vk::PhysicalDeviceVulkan12Properties::default();
         let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut v12);
@@ -561,7 +576,7 @@ impl DescriptorHeaps {
 
     /// `CreateSampler` into slot `slot` of the sampler heap.
     pub fn write_sampler(&self, slot: u32, sampler: vk::Sampler) {
-        if slot >= self.samplers + self.spare() {
+        if slot >= self.sampler_slots {
             return;
         }
         if let Some(m) = &self.memory {

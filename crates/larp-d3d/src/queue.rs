@@ -81,6 +81,9 @@ impl Queue {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut buffers: Vec<vk::CommandBuffer> = Vec::with_capacity(lists.len() + 1);
         let mut init_signal = None;
+        // (held through the submission when this batch signals the init fence: init batches,
+        // on whichever queues, are submitted in the order of their values)
+        let mut init_held = None;
         let pending = device.inits.take();
         if !pending.is_empty() {
             let done = device.check(self.timeline.completed())?;
@@ -107,18 +110,28 @@ impl Queue {
             let mut v = device.init_value.lock().unwrap_or_else(|e| e.into_inner());
             *v += 1;
             init_signal = Some(*v);
+            init_held = Some(v);
             let next = s.value + 1;
             s.init_lists.push((l, next));
         }
         buffers.extend_from_slice(lists);
-        let init_now = *device.init_value.lock().unwrap_or_else(|e| e.into_inner());
+        let init_now = match &init_held {
+            Some(v) => **v,
+            None => *device.init_value.lock().unwrap_or_else(|e| e.into_inner()),
+        };
         let mut waits: Vec<(&larp_vk::Fence, u64)> = Vec::with_capacity(s.waits.len() + 2);
         waits.extend(s.waits.iter().map(|(f, v)| (&f.0.vk, *v)));
         if s.value > 0 {
             waits.push((&self.timeline, s.value));
         }
-        if init_signal.is_none() && init_now > s.init_seen {
-            waits.push((&device.init_fence, init_now));
+        match init_signal {
+            // The init batch before this one, on any queue, ends first: the fence's value only
+            // rises (a timeline set back is undefined, and can leave its waiters waiting), and
+            // the textures it made ready are ready for this batch's lists.
+            Some(v) if v > 1 => waits.push((&device.init_fence, v - 1)),
+            Some(_) => {}
+            None if init_now > s.init_seen => waits.push((&device.init_fence, init_now)),
+            None => {}
         }
         let value = s.value + 1;
         let mut all_signals: Vec<(&larp_vk::Fence, u64)> = Vec::with_capacity(signals.len() + 2);
@@ -128,6 +141,7 @@ impl Queue {
             all_signals.push((&device.init_fence, v));
         }
         let r = self.vk.submit(&device.vk, &buffers, &waits, &all_signals);
+        drop(init_held);
         drop(waits);
         device.check(r)?;
         s.waits.clear();
