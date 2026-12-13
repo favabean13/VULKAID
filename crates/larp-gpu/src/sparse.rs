@@ -105,10 +105,13 @@ impl Class {
 
     /// The least tiled resources tier a buffer of it is reserved at: where nothing touches a
     /// chunk that is not mapped, the first; where a read or a late write may (module comment,
-    /// the pieces' buffers), the second.
+    /// the pieces' buffers), the second. Structures never: Vulkan builds none in a buffer
+    /// with sparse residency (`VkAccelerationStructureCreateInfoKHR`'s buffer), which the
+    /// host's reserved buffers are; a card traversing one met an unmapped page and was lost.
     fn tier(self) -> i32 {
         match self {
-            Class::Positions | Class::Structures => D3D12_TILED_RESOURCES_TIER_1.0,
+            Class::Positions => D3D12_TILED_RESOURCES_TIER_1.0,
+            Class::Structures => i32::MAX,
             Class::Geometry => D3D12_TILED_RESOURCES_TIER_2.0,
         }
     }
@@ -233,8 +236,9 @@ fn tier(device: &ID3D12Device) -> i32 {
     } else {
         tracing::info!(
             tier,
-            "tiled resources on the host device: ray tracing's structure memory and positions' pool are reserved buffers, \
-             mapped where they are used; the buffers of streamed geometry too from tier 2"
+            "tiled resources on the host device: ray tracing's positions' pool is a reserved buffer, mapped where it is \
+             used (its structure memory whole: Vulkan builds no structure in one); the buffers of streamed geometry \
+             too from tier 2"
         );
     }
     tier

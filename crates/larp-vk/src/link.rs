@@ -1,4 +1,5 @@
-//! Linking a mesh program's per-primitive outputs to the pixel program behind it.
+//! Linking a mesh program's per-primitive outputs to the pixel program behind it, and a pixel
+//! program's second output to the second source of dual-source blending.
 //!
 //! D3D12 links stages by semantic name; Vulkan by `Location`. The translator puts a mesh
 //! program's per-primitive outputs at `Location` 16 + their row, decorated `PerPrimitiveEXT`
@@ -20,6 +21,7 @@ const STORAGE_INPUT: u32 = 1;
 const STORAGE_OUTPUT: u32 = 3;
 const LOCATION: u32 = 30;
 const COMPONENT: u32 = 31;
+const INDEX: u32 = 32;
 const PER_PRIMITIVE: u32 = 5271;
 const CAPABILITY_MESH: u32 = 5283;
 const EXTENSION: &str = "SPV_EXT_mesh_shader";
@@ -186,6 +188,35 @@ pub(crate) fn per_primitive(mesh: &[u32], pixel: &[u32]) -> Option<Vec<u32>> {
     Some(out)
 }
 
+/// The pixel program with its output at `Location` 1 moved to `Location` 0, `Index` 1: the
+/// second source of dual-source blending, which D3D12 names `SV_Target1` and Vulkan reads only
+/// there (`maxFragmentDualSrcAttachments` is 1). `None` where it writes nothing at `Location` 1
+/// (or cannot be read), and is used as it is.
+pub(crate) fn dual_source(pixel: &[u32]) -> Option<Vec<u32>> {
+    let code = instructions(pixel)?;
+    let p = Interface::of(&code);
+    let second = p
+        .storage
+        .iter()
+        .filter(|&(_, &s)| s == STORAGE_OUTPUT)
+        .map(|(&id, _)| id)
+        .find(|&id| p.decoration(id, LOCATION) == Some(Some(1)))?;
+    if p.decoration(second, INDEX).is_some() {
+        return None;
+    }
+    let mut out = pixel[..5].to_vec();
+    out.reserve(pixel.len() - 1);
+    for &(op, w) in &code {
+        if op == OP_DECORATE && w[1] == second && w[2] == LOCATION {
+            out.extend([w[0], second, LOCATION, 0]);
+            out.extend([4 << 16 | OP_DECORATE, second, INDEX, 1]);
+        } else {
+            out.extend_from_slice(w);
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,6 +273,30 @@ mod tests {
         // A mesh program with no per-primitive outputs links nothing.
         let plain = words(include_bytes!("../tests/shaders/triangle.ms.spv"));
         assert!(per_primitive(&plain, &pixel).is_none());
+    }
+
+    #[test]
+    fn the_output_at_location_1_becomes_the_second_source() {
+        // Two outputs (ids 7, 8) at locations 0 and 1, and an input (id 9) at location 1.
+        let decorate = |id, d, v| [4 << 16 | OP_DECORATE, id, d, v];
+        let variable = |id, storage| [4 << 16 | OP_VARIABLE, 1, id, storage];
+        let mut pixel = vec![0x0723_0203, 0x0001_0600, 0, 10, 0];
+        pixel.extend(decorate(7, LOCATION, 0));
+        pixel.extend(decorate(8, LOCATION, 1));
+        pixel.extend(decorate(9, LOCATION, 1));
+        pixel.extend(variable(7, STORAGE_OUTPUT));
+        pixel.extend(variable(8, STORAGE_OUTPUT));
+        pixel.extend(variable(9, STORAGE_INPUT));
+        let dual = dual_source(&pixel).unwrap();
+        let i = Interface::of(&instructions(&dual).unwrap());
+        assert_eq!(i.decoration(7, LOCATION), Some(Some(0)));
+        assert_eq!(i.decoration(7, INDEX), None);
+        assert_eq!(i.decoration(8, LOCATION), Some(Some(0)));
+        assert_eq!(i.decoration(8, INDEX), Some(Some(1)));
+        assert_eq!(i.decoration(9, LOCATION), Some(Some(1)));
+        assert_eq!(dual.len(), pixel.len() + 4);
+        // Done once: nothing at location 1 is left.
+        assert!(dual_source(&dual).is_none());
     }
 
     #[test]

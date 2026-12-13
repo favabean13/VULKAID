@@ -372,6 +372,16 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     with quad mask variants); the others are made at their first draw, which is skipped meanwhile,
     and are made at the start from then on. `warm_up = all` makes every listed one at the start.
     The log's `queued` is what the workers were handed, `not_queued_until_drawn` what waits.
+  - Ray tracing's structure memory (the title's blocks) is made whole, never reserved: Vulkan
+    builds no acceleration structure in a buffer with sparse residency, and a run that did lost
+    the card in a pass of traces (an instruction-pointer fault, one unmapped page). The
+    positions' pool, read as a storage buffer, stays reserved.
+  - Dual-source blending: where target 0 blends with `SRC1` factors, the pixel program's output
+    at `Location` 1 (`SV_Target1`) moves to `Location` 0, `Index` 1 at pipeline creation
+    (`link::dual_source`), as Vulkan reads the second source.
+  - A root SRV or UAV whose offset in its buffer is off `minStorageBufferOffsetAlignment` (16 on
+    NVIDIA; D3D12 asks 4) is read from below by the program; such a binding is said once per
+    pipeline and binding, by name. Not yet mended where it is ours.
     A pipeline the cache lacks takes the driver some 2 s to compile (one worker); the cache is
     saved every 30 s while the title is held at its menu for them, once when the hold ends, every
     2 minutes in play and at the end, so a first start closed early keeps what it compiled. Every

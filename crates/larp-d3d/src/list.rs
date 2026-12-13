@@ -243,6 +243,41 @@ impl Drop for List {
     }
 }
 
+/// A root SRV or UAV at `va`, `offset` into its buffer: where the offset is off the device's
+/// storage buffer alignment (D3D12 asks 4 bytes, NVIDIA's Vulkan 16) the program reads from
+/// below it. Said once per pipeline and binding (the first 32), naming the pipeline.
+fn misaligned(device: &Device, pipeline: &crate::com::Common, binding: u32, va: u64, offset: u64) {
+    let align = device
+        .vk
+        .props
+        .limits
+        .min_storage_buffer_offset_alignment
+        .max(1);
+    if offset.is_multiple_of(align) {
+        return;
+    }
+    static SAID: std::sync::Mutex<Vec<(String, u32)>> = std::sync::Mutex::new(Vec::new());
+    let name = pipeline
+        .name
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.len() >= 32 || said.iter().any(|(n, b)| *n == name && *b == binding) {
+        return;
+    }
+    said.push((name.clone(), binding));
+    tracing::warn!(
+        pipeline = %name,
+        binding,
+        va = format_args!("{va:#x}"),
+        offset,
+        align,
+        "root view: its address is off the storage buffer alignment; the program reads it from \
+         below (said once per pipeline and binding)"
+    );
+}
+
 /// The null descriptor of a type (robustness2's null descriptors).
 fn null_pushed(ty: vk::DescriptorType) -> Pushed {
     use vk::DescriptorType as T;
@@ -408,7 +443,10 @@ impl Rec {
                                 vk::DescriptorType::UNIFORM_BUFFER => {
                                     Pushed::Buffer(b.raw, offset, (b.size - offset).min(65536))
                                 }
-                                _ => Pushed::Buffer(b.raw, offset, vk::WHOLE_SIZE),
+                                _ => {
+                                    misaligned(device, &state.common, t.binding, va, offset);
+                                    Pushed::Buffer(b.raw, offset, vk::WHOLE_SIZE)
+                                }
                             }
                         }
                     },

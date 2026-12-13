@@ -18,7 +18,7 @@ use crate::root::Layout;
 use crate::types::*;
 
 pub struct State {
-    common: Common,
+    pub(crate) common: Common,
     pub(crate) device: Arc<Device>,
     pub(crate) layout: Arc<Layout>,
     pub(crate) vk: larp_vk::Pipeline,

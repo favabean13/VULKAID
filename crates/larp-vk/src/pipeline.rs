@@ -376,8 +376,28 @@ impl Pipeline {
             (Some(m), Some(p)) => crate::link::per_primitive(m.spirv, p.spirv),
             _ => None,
         };
+        // Dual-source blending (target 0 blends with a second source): the pixel program's
+        // second output read as that source.
+        let src1 = |f: vk::BlendFactor| {
+            matches!(
+                f,
+                vk::BlendFactor::SRC1_COLOR
+                    | vk::BlendFactor::ONE_MINUS_SRC1_COLOR
+                    | vk::BlendFactor::SRC1_ALPHA
+                    | vk::BlendFactor::ONE_MINUS_SRC1_ALPHA
+            )
+        };
+        let t0 = &desc.blend.targets[0];
+        let dual = t0.enable
+            && [t0.src, t0.dst, t0.src_alpha, t0.dst_alpha]
+                .into_iter()
+                .any(src1);
+        let dual = desc
+            .pixel
+            .filter(|_| dual)
+            .and_then(|p| crate::link::dual_source(linked.as_deref().unwrap_or(p.spirv)));
         let pixel = desc.pixel.map(|p| ShaderCode {
-            spirv: linked.as_deref().unwrap_or(p.spirv),
+            spirv: dual.as_deref().or(linked.as_deref()).unwrap_or(p.spirv),
             ..p
         });
         let programs = [
