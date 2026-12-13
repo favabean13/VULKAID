@@ -471,6 +471,14 @@ first moved onto unchanged, goes away in steps, each built, tested and played:
    - A draw's flush borrows its pipeline state and root map (no reference counts taken at each
      draw); user data that reads none points at the bound view heap's zeros (no upload); a
      root argument's push entry is found by binary search.
+   - From the first long run of the title on Vulkan (an RTX 3080, descriptor heaps; 6.5 minutes
+     of its menus at 60 frames a second, then a stall): texture-layout batches of two queues are
+     ordered by their init fence's values (a batch signalling N+1 could end before N, setting the
+     fence back, which left a queue waiting on a value nothing signalled again); a sampler heap
+     may be as large as the device's (D3D12's 2048: the spare sampler is the last slot where
+     there is no room past it, and every slot starts as a default sampler); each embedded static
+     sampler has one create info for the device's life; and a vertex or geometry program gets an
+     output, never written, at each location a pixel program reads that it writes none of.
 5. Then the per-draw cost that remains, which is `larp-gpu`'s own: its work for the title's
    state (tables, title memory checks, tracking), which any design has. Measured first with its
    breakdown (`LARP_PAR_PARTS=1`, `series-s-profile.cmd`) on the title, then cut where the time
