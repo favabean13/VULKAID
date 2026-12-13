@@ -450,7 +450,10 @@ first moved onto unchanged, goes away in steps, each built, tested and played:
    bytes and a format (`byteviews.rs`). With descriptor heaps, a shader-visible slot is encoded
    from that description (`View::Image`, `View::Texel`): no `VkImageView` or `VkBufferView` is
    made, looked up in the resource's view cache or kept, for the game's views or the layer's.
-   The set path still makes each view once per resource, as before.
+   The set path still makes each view once per resource, as before. A view encoded this way is
+   checked as `vkCreateImageView` would check it (levels and layers in the image; a 1D, 2D or 3D
+   view of one layer; cubes of six square layers, only of an image made cube-compatible, which
+   is only a square one) and left null with a warning otherwise.
 3. Draws, dispatches and indirect execution: `larp-gpu` binds, flushes and draws on the
    `larp-vk` list. *Done:* `Sent::run` applies the queued heaps, root signatures, pipelines and
    arguments and records the draw under one lock.
@@ -465,6 +468,9 @@ first moved onto unchanged, goes away in steps, each built, tested and played:
      barrier groups (`Barrier`, which all of its orderings and the layer's own waits are, with
      their discards) and `ResourceBarrier` alike: a run of them costs the card one wait instead
      of one each. Release builds are made with one code generation unit a crate.
+   - A draw's flush borrows its pipeline state and root map (no reference counts taken at each
+     draw); user data that reads none points at the bound view heap's zeros (no upload); a
+     root argument's push entry is found by binary search.
 5. Then the per-draw cost that remains, which is `larp-gpu`'s own: its work for the title's
    state (tables, title memory checks, tracking), which any design has. Measured first with its
    breakdown (`LARP_PAR_PARTS=1`, `series-s-profile.cmd`) on the title, then cut where the time
