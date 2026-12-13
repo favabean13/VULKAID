@@ -40,6 +40,8 @@ struct QState {
     value: u64,
     /// `Wait`s the next batch carries.
     waits: Vec<(ID3D12Fence, u64)>,
+    /// The `Wait`s the last batch carried, said when a fence event waits long ([`long_wait`]).
+    last_waits: Vec<(ID3D12Fence, u64)>,
     /// The device's init value this queue's batches have waited for.
     init_seen: u64,
     /// Lists that changed textures' layouts, and the timeline value their batch signals.
@@ -144,6 +146,8 @@ impl Queue {
         drop(init_held);
         drop(waits);
         device.check(r)?;
+        let s = &mut *s;
+        std::mem::swap(&mut s.waits, &mut s.last_waits);
         s.waits.clear();
         s.value = value;
         s.init_seen = init_now.max(init_signal.unwrap_or(0));
@@ -225,6 +229,7 @@ impl ID3D12Device {
             state: Mutex::new(QState {
                 value: 0,
                 waits: Vec::new(),
+                last_waits: Vec::new(),
                 init_seen: 0,
                 init_lists: Vec::new(),
             }),
@@ -444,6 +449,8 @@ impl ID3D12CommandQueue {
             );
             drop(waits);
             q.device.check(r)?;
+            let s = &mut *s;
+            std::mem::swap(&mut s.waits, &mut s.last_waits);
             s.waits.clear();
             s.value = value;
             Ok(())
@@ -647,6 +654,44 @@ fn run(pending: Arc<(Mutex<WaitList>, Condvar)>) {
     }
 }
 
+/// Each queue's last batch, what it has run, and the waits its last batch carried with the
+/// values their fences have: the one waiting on a value not reached is the one held.
+fn queues_said(device: &Device) {
+    let queues = device
+        .queues
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    for (i, q) in queues
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .enumerate()
+    {
+        let s = q.state.lock().unwrap_or_else(|e| e.into_inner());
+        let waits: Vec<String> = s
+            .last_waits
+            .iter()
+            .map(|(f, v)| {
+                let at =
+                    f.0.vk
+                        .completed()
+                        .map_or_else(|e| e.to_string(), |c| c.to_string());
+                format!("fence {:p} to {v} (at {at})", Shared::as_ptr(&f.0))
+            })
+            .collect();
+        tracing::warn!(
+            queue = i,
+            kind = ?q.kind,
+            sent = s.value,
+            ran = ?q.timeline.completed(),
+            init_seen = s.init_seen,
+            init_at = ?device.init_fence.completed(),
+            waits = ?waits,
+            "fence event: a queue's last batch"
+        );
+    }
+}
+
 /// An event `waited` for fence `f` to reach `value`, not set: the fence's value, and with
 /// breadcrumbs on the lists the GPU had begun and not ended (a list that never ends, or a
 /// queue held by a wait that nothing signals, which leaves no list begun).
@@ -671,6 +716,7 @@ fn long_wait(f: &ID3D12Fence, value: u64, waited: Duration) {
         tracing::warn!(
             "fence event: no list is running: the queue waits for a fence nothing has signalled"
         );
+        queues_said(&f.0.device);
     }
     for (i, b) in running.iter().enumerate() {
         tracing::warn!("fence event: list {i} running: {b}");
