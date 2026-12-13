@@ -630,7 +630,8 @@ pub(crate) fn ready(
         }
         run.handed = handed;
     }
-    let base = run.base;
+    // (what shaders index the heap with: the host slot, `HostHeap::word`)
+    let base = heap.word(run.base);
     const READ: usize = usize::MAX - 0x6d;
     let first_read = list.first_use(READ);
     // Each copy once per list, whichever list numbered it. The title records

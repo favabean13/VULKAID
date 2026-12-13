@@ -71,6 +71,8 @@ fn build() -> &'static [u8; 32] {
         crate::descriptor::host::probe_view_limit();
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
+        // And whether title slots reach the heap through the slot map.
+        hash.update(&[u8::from(larp_shader::emit::view_map())]);
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then): known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);

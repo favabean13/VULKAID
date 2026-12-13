@@ -54,12 +54,13 @@ pub(crate) fn show(heap: &crate::descriptor::host::HostHeap, first_dynamic: u32)
         return;
     }
     let slot = larp_shader::emit::loop_report_slot();
-    if first_dynamic + 1 != slot {
+    // (`first_dynamic` names the heap's slot; shaders name its host slot)
+    if heap.word(first_dynamic) + 1 != slot {
         tracing::warn!(first_dynamic, slot, "loop report: not shown in a view heap whose slots lie elsewhere");
         return;
     }
     if let Some(made) = made() {
-        heap.raw_uav_at(slot, &made.buffer, 0, DWORDS as u64 * 4);
+        heap.raw_uav_at(first_dynamic + 1, &made.buffer, 0, DWORDS as u64 * 4);
     }
 }
 

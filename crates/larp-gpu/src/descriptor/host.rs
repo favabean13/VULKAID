@@ -65,6 +65,15 @@ pub(crate) struct HostHeap {
     /// The first dynamic slot: the slot after the null slot that ends the
     /// title's ([`HostHeap::title_null`]).
     dynamic_base: u32,
+    /// Slots are numbered here as the title's are, then the null slot that
+    /// ends them (`virt_null`), then the layer's (single slots and the
+    /// staged views' room): with [`Slots`] the title's have host slots
+    /// where it wrote a view, and the null slot and the layer's lie in the
+    /// host heap from its title null slot (`title_null`) on. Without, a
+    /// slot is the host slot of its number.
+    virt_null: u32,
+    title_null: u32,
+    slots: Option<std::sync::Arc<Slots>>,
     sampler: bool,
     /// View heaps: the title memory the raw view at the first dynamic slot
     /// shows, its first address and its end (both 0: no view), and under
@@ -283,12 +292,21 @@ pub(crate) fn probe_view_limit() {
         let views = if fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
-            PORTABLE_VIEWS
+            // The most the host takes (NVIDIA: 1,045,551 with descriptor heaps).
+            let most = larp_vk::DescriptorHeaps::most_views(host.device.vk());
+            if (PORTABLE_VIEWS..UNCAPPED_VIEWS).contains(&most) && fits(most) { most } else { PORTABLE_VIEWS }
         };
+        // A host heap that cannot hold the title's slots and the layer's
+        // regions side by side gives the title's slots host slots only where
+        // the title writes a view ([`Slots`]); shaders read the host slot of
+        // an index they compute from the map (`larp_shader::emit::SLOT_SLOTS`).
+        let map = views < UNCAPPED_VIEWS;
+        larp_shader::emit::set_view_map(map);
         tracing::info!(
             views,
+            map,
             "host view heaps: hold {views} views, view indices are clamped to the null slot at the end from the first \
-             shader on"
+             shader on; the title's slots mapped onto the host's: {map}"
         );
         larp_shader::emit::set_view_heap_limit(views - 1);
         let end = title_end(views);
@@ -316,9 +334,81 @@ const STAGED: u32 = 1 << 18;
 /// `size` slots whose last one is null. The slot there is null too, what
 /// an index a shader computes into the heap past the title's reads
 /// (`larp_shader::emit::set_view_title_limit`); the single slots and
-/// the staged views follow it.
+/// the staged views follow it, then the sink ([`HostHeap::sink`]).
 pub(super) fn title_end(size: u32) -> u32 {
-    size.saturating_sub(2 + SINGLES + STAGED)
+    size.saturating_sub(3 + SINGLES + STAGED)
+}
+
+/// The title's view slots on a host heap that cannot hold them all
+/// (`larp_shader::emit::view_map`): a host slot each from the first view
+/// the title writes there, given back when the title's record there names
+/// no view any more, once the submissions that may read it have run.
+pub(crate) struct Slots {
+    /// Per title slot, its host slot plus one (0: none).
+    host: Box<[std::sync::atomic::AtomicU32]>,
+    /// The host slots for the title's: below `end` (the title's null
+    /// slot); from `next` on never handed out, and those given back.
+    next: std::sync::atomic::AtomicU32,
+    free: Mutex<Vec<u32>>,
+    end: u32,
+    /// In use now, the most ever, and title views left without one.
+    used: std::sync::atomic::AtomicU32,
+    most: std::sync::atomic::AtomicU32,
+    refused: std::sync::atomic::AtomicU64,
+    /// The map shaders read (`larp_shader::emit::SLOT_SLOTS`): its buffer,
+    /// GPU address and mapping, [`larp_shader::emit::SLOT_STRIDES_COUNT`]
+    /// dwords, each the host slot of the title's (`end` where none).
+    table: (ID3D12Resource, u64, usize),
+}
+// SAFETY: D3D12 objects are free-threaded; the mapping is written a dword at a time.
+unsafe impl Send for Slots {}
+// SAFETY: as above.
+unsafe impl Sync for Slots {}
+
+impl Slots {
+    /// Title slot `index` reads host slot `slot` from now on.
+    fn show(&self, index: u32, slot: u32) {
+        if index < larp_shader::emit::SLOT_STRIDES_COUNT {
+            // SAFETY: inside the mapping; shaders read it while we write (a
+            // dword, either value is a slot the title's had).
+            unsafe { (self.table.2 as *mut u32).add(index as usize).write_volatile(slot) };
+        }
+    }
+
+    /// A host slot for a title's, if one is left.
+    fn take(&self) -> Option<u32> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let slot = match self.free.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            Some(slot) => slot,
+            None => {
+                let slot = self.next.fetch_add(1, Relaxed);
+                if slot >= self.end {
+                    self.next.store(self.end, Relaxed);
+                    return None;
+                }
+                slot
+            }
+        };
+        let used = self.used.fetch_add(1, Relaxed) + 1;
+        let most = self.most.fetch_max(used, Relaxed);
+        // Said at each tenth of the room the most in use first reaches.
+        if used > most && used * 10 / self.end != most * 10 / self.end {
+            tracing::info!(used, room = self.end, "host view heap: title slots with a view of their own, the most so far");
+        }
+        Some(slot)
+    }
+}
+
+/// A host slot a title slot gave back, handed out again when dropped: once
+/// the submissions running when it was given back have finished
+/// (`crate::host::retire`).
+struct Freed(std::sync::Arc<Slots>, u32);
+
+impl Drop for Freed {
+    fn drop(&mut self) {
+        self.0.used.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.free.lock().unwrap_or_else(|e| e.into_inner()).push(self.1);
+    }
 }
 
 /// Diagnostics: the highest title slot a device call wrote (plus one; 0:
@@ -425,10 +515,12 @@ impl HostHeap {
             let size = null + 1;
             // The title's slots end where the translator was told.
             let end = title_end(size);
-            if count > end {
+            let mapped = larp_shader::emit::view_map();
+            if count > end && !mapped {
                 tracing::warn!(count, end, "host view heap: title slots past {end} read a null slot");
             }
-            let fitted = count.min(end);
+            // (Mapped: every title slot, a host slot each where a view is.)
+            let fitted = if mapped { count } else { count.min(end) };
             match make(size) {
                 Ok(heap) => (heap, fitted, size),
                 Err(e) => {
@@ -479,12 +571,35 @@ impl HostHeap {
             .map(|(buffer, gpu, data)| (buffer, gpu, std::sync::Arc::new(Shifts::new(data as *mut u32))));
         // A view heap: [0, count) the title's, `title_null` null, the single
         // slots, the staged views, null to the end.
-        let (dynamic, dynamic_base) = if sampler {
-            (0, count)
-        } else {
-            let end = if null == 0 { count } else { title_end(size) };
-            (SINGLES, end + 1)
-        };
+        let title_null = if sampler || null == 0 { count } else { title_end(size) };
+        let slots = (!sampler && null != 0 && larp_shader::emit::view_map())
+            .then(|| table("host view heap slots by title slot"))
+            .flatten()
+            .map(|table| {
+                let none = |_| std::sync::atomic::AtomicU32::new(0);
+                // SAFETY: the table's whole mapping, `SLOT_STRIDES_COUNT` dwords.
+                unsafe {
+                    std::slice::from_raw_parts_mut(table.2 as *mut u32, larp_shader::emit::SLOT_STRIDES_COUNT as usize)
+                        .fill(title_null)
+                };
+                tracing::info!(
+                    title = count,
+                    room = title_null,
+                    "host view heap: the title's slots get host slots where it writes views"
+                );
+                std::sync::Arc::new(Slots {
+                    host: (0..count).map(none).collect(),
+                    next: Default::default(),
+                    free: Mutex::default(),
+                    end: title_null,
+                    used: Default::default(),
+                    most: Default::default(),
+                    refused: Default::default(),
+                    table,
+                })
+            });
+        let virt_null = if slots.is_some() { count } else { title_null };
+        let (dynamic, dynamic_base) = if sampler { (0, count) } else { (SINGLES, virt_null + 1) };
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
@@ -496,6 +611,9 @@ impl HostHeap {
             count,
             dynamic,
             dynamic_base,
+            virt_null,
+            title_null,
+            slots,
             sampler,
             heap_view: Default::default(),
             made: Made::new(count as usize),
@@ -510,7 +628,7 @@ impl HostHeap {
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides_held: if view_mirror() && strides.is_some() {
-                let len = (count as usize).min(larp_shader::emit::SLOT_STRIDES_COUNT as usize);
+                let len = (size as usize).min(larp_shader::emit::SLOT_STRIDES_COUNT as usize);
                 (0..len).map(|_| std::sync::atomic::AtomicU32::new(0)).collect()
             } else {
                 Box::new([])
@@ -538,9 +656,11 @@ impl HostHeap {
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
             let shifts = h.shifts.as_ref().map(|s| s.2.clone());
-            super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
+            // (The staged views' slots are host slots: lists name them.)
+            let staged = h.word(dynamic_base + SINGLES);
+            super::stage::use_region(&h.heap, h.cpu, h.step, staged, STAGED, shifts);
             #[cfg(feature = "diagnostics")]
-            crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
+            crate::shows::heap(h.cpu, h.step, [h.word(dynamic_base), staged, staged + STAGED]);
             #[cfg(feature = "diagnostics")]
             crate::loopreport::show(&h, dynamic_base);
         }
@@ -578,7 +698,7 @@ impl HostHeap {
             let mut done = 0;
             while done < total {
                 let n = BLOCK.min(total - done);
-                host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
+                host.device.CopyDescriptorsSimple(n, self.at(done), start, kind);
                 done += n;
             }
         }
@@ -1059,7 +1179,7 @@ impl HostHeap {
         if self.sampler || self.dynamic == 0 {
             return None;
         }
-        if self.dynamic_base != larp_shader::emit::heap_view_slot() {
+        if self.word(self.dynamic_base) != larp_shader::emit::heap_view_slot() {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
                 tracing::warn!(
@@ -1099,7 +1219,7 @@ impl HostHeap {
     /// The null slot that ends the title's slots in a view heap, what a
     /// list's entry of no view names.
     pub(crate) fn title_null(&self) -> u32 {
-        self.dynamic_base - 1
+        self.title_null
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -1130,7 +1250,9 @@ impl HostHeap {
     /// view made so; see the field). Written with the slot's descriptor,
     /// before any list that reads it is submitted.
     pub(crate) fn set_shift(&self, index: u32, shift: u32) {
-        write_shift(self.shifts.as_ref().map(|s| &*s.2), index, shift);
+        if let Some(slot) = self.host_slot(index, false) {
+            write_shift(self.shifts.as_ref().map(|s| &*s.2), slot, shift);
+        }
     }
 
     /// The table's buffer, for a list to hold.
@@ -1223,11 +1345,15 @@ impl HostHeap {
         }
         match view_at(key as u32, (key >> 32) as u32) {
             Some(view) => {
-                null_for(&view, self.cpu(index));
+                if let Some(at) = self.cpu_made(index) {
+                    null_for(&view, at);
+                }
                 self.set_null_kind(index, null_kind_for(&view));
             }
             None => {
-                null_view(self.cpu(index));
+                if let Some(at) = self.cpu_made(index) {
+                    null_view(at);
+                }
                 self.set_null_kind(index, NULL_KIND_DEFAULT_SRV);
             }
         }
@@ -1301,17 +1427,10 @@ impl HostHeap {
             _ => {}
         }
         let stride = view.and_then(view_stride);
-        // bandaid (`LARP_OPT_VIEW_MIRROR=1`; Kirk Sweeney, larp-homie b65a2f4): an unchanged dword (by the RAM copy)
-        // is not written into the write-combined mapping.
-        if let Some((_, _, data)) = &self.strides
-            && index < larp_shader::emit::SLOT_STRIDES_COUNT
-            && self.strides_held.get(index as usize).is_none_or(|held| {
-                held.swap(stride.unwrap_or(0), std::sync::atomic::Ordering::Relaxed) != stride.unwrap_or(0)
-            })
-        {
-            // SAFETY: inside the mapping; shaders read it while we write (a
-            // dword, either value is one the slot had).
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0)) };
+        // (By host slot, which a buffer view written is given now: shaders
+        // read the stride where they read the view.)
+        if let Some(slot) = self.host_slot(index, stride.is_some()) {
+            self.write_stride(slot, stride.unwrap_or(0));
         }
         // bandaid (the same): no buffer view now and none before: nothing to change in the set, no lock.
         let (word, bit) = ((index as usize) >> 6, 1u64 << (index & 63));
@@ -1394,8 +1513,8 @@ impl HostHeap {
     pub(crate) fn make_null(&self, index: u32) {
         if self.sampler {
             self.null_sampler(index);
-        } else {
-            null_view(self.cpu(index));
+        } else if let Some(at) = self.cpu_made(index) {
+            null_view(at);
         }
         self.set_shift(index, 0);
         #[cfg(feature = "diagnostics")]
@@ -1573,14 +1692,114 @@ impl HostHeap {
     /// The shader-visible handle of slot `index`.
     pub(crate) fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         D3D12_GPU_DESCRIPTOR_HANDLE {
-            ptr: self.gpu + u64::from(index) * u64::from(self.step),
+            ptr: self.gpu + u64::from(self.word(index)) * u64::from(self.step),
         }
     }
 
+    /// Where slot `index` is written: a title slot's host slot, given now if
+    /// it has none (a view is written there), or the sink if none is left.
     pub(crate) fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.at(self.host_slot(index, true).unwrap_or_else(|| self.sink()))
+    }
+
+    /// [`HostHeap::cpu`] for a null written in slot `index`: none for a
+    /// title slot with no host slot (it reads the null slot already).
+    fn cpu_made(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        self.host_slot(index, false).map(|slot| self.at(slot))
+    }
+
+    /// Where host slot `slot` is written.
+    pub(crate) fn at(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         D3D12_CPU_DESCRIPTOR_HANDLE {
-            ptr: self.cpu + index as usize * self.step as usize,
+            ptr: self.cpu + slot as usize * self.step as usize,
         }
+    }
+
+    /// The host slot that takes the views of title slots no host slot was
+    /// left for: written, never read (the one before the last null slot).
+    fn sink(&self) -> u32 {
+        self.title_null + 1 + SINGLES + STAGED
+    }
+
+    /// The host slot of slot `index` (`make`: a title slot with none is
+    /// given one, if any is left).
+    fn host_slot(&self, index: u32, make: bool) -> Option<u32> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+        if index >= self.virt_null {
+            return Some(index - self.virt_null + self.title_null);
+        }
+        let Some(slots) = &self.slots else {
+            return Some(index);
+        };
+        let entry = slots.host.get(index as usize)?;
+        let had = entry.load(Acquire);
+        if had != 0 || !make {
+            return had.checked_sub(1);
+        }
+        let Some(slot) = slots.take() else {
+            if slots.refused.fetch_add(1, Relaxed) == 0 {
+                tracing::warn!(
+                    room = slots.end,
+                    "host view heap: no host slot left for a title slot's view, it reads the null slot"
+                );
+            }
+            return None;
+        };
+        match entry.compare_exchange(0, slot + 1, AcqRel, Acquire) {
+            Ok(_) => {
+                slots.show(index, slot);
+                Some(slot)
+            }
+            Err(had) => {
+                // (Another thread gave it one first.)
+                slots.used.fetch_sub(1, Relaxed);
+                slots.free.lock().unwrap_or_else(|e| e.into_inner()).push(slot);
+                Some(had - 1)
+            }
+        }
+    }
+
+    /// The host slot slot `index` is in a list's word, or in a table a
+    /// shader reads: the null slot for a title slot with none.
+    pub(crate) fn word(&self, index: u32) -> u32 {
+        self.host_slot(index, false).unwrap_or(self.title_null)
+    }
+
+    /// Title slot `index` holds no view of its own any more (made null): its
+    /// host slot, nulled, goes back once the submissions running now have
+    /// run, and the slot reads the null slot.
+    fn give_back(&self, index: u32) {
+        let Some(slots) = &self.slots else { return };
+        let Some(entry) = slots.host.get(index as usize) else { return };
+        let had = entry.swap(0, std::sync::atomic::Ordering::AcqRel);
+        let Some(slot) = had.checked_sub(1) else { return };
+        slots.show(index, self.title_null);
+        write_shift(self.shifts.as_ref().map(|s| &*s.2), slot, 0);
+        self.write_stride(slot, 0);
+        crate::host::retire(Freed(slots.clone(), slot));
+    }
+
+    /// Host slot `slot`'s element stride in the table of strides.
+    fn write_stride(&self, slot: u32, stride: u32) {
+        // bandaid (`LARP_OPT_VIEW_MIRROR=1`; Kirk Sweeney, larp-homie b65a2f4): an unchanged dword (by the RAM copy)
+        // is not written into the write-combined mapping.
+        if let Some((_, _, data)) = &self.strides
+            && slot < larp_shader::emit::SLOT_STRIDES_COUNT
+            && self
+                .strides_held
+                .get(slot as usize)
+                .is_none_or(|held| held.swap(stride, std::sync::atomic::Ordering::Relaxed) != stride)
+        {
+            // SAFETY: inside the mapping; shaders read it while we write (a
+            // dword, either value is one the slot had).
+            unsafe { (*data as *mut u32).add(slot as usize).write_volatile(stride) };
+        }
+    }
+
+    /// The map of the title's slots onto the host's shaders read
+    /// (`larp_shader::emit::SLOT_SLOTS`): its GPU address and buffer.
+    pub(crate) fn slots_table(&self) -> Option<(u64, &ID3D12Resource)> {
+        self.slots.as_ref().map(|s| (s.table.1, &s.table.0))
     }
 
     /// Makes host slot `index` from the record the title has at `handle`
@@ -1783,6 +2002,8 @@ impl HostHeap {
                 self.set_null_kind(index, NULL_KIND_DEFAULT_SRV);
                 self.note_buffer(index, None);
                 crate::texevents::not_shown(handle);
+                // Its record names no view: its host slot goes back.
+                self.give_back(index);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
                 self.note_buffer(index, None);
@@ -1944,7 +2165,9 @@ impl HostHeap {
                     && wanted != NULL_KIND_OTHER
                     && self.null_kind.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Relaxed) == wanted);
                 if !holds {
-                    null_for(&view, self.cpu(index));
+                    if let Some(at) = self.cpu_made(index) {
+                        null_for(&view, at);
+                    }
                     self.set_null_kind(index, wanted);
                 }
             } else if kept.is_some() {

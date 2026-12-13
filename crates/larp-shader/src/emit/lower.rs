@@ -320,6 +320,9 @@ struct Lower<'a> {
     /// View shifts read from the host's table by heap slot
     /// ([`super::shader::SLOT_SHIFTS`]), by block and descriptor load.
     shifts: HashMap<(usize, Site, u8), V>,
+    /// Host slots read from the host's map of the title's
+    /// ([`super::shader::SLOT_SLOTS`]), by block and title slot.
+    mapped: HashMap<(usize, V), V>,
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
@@ -2799,6 +2802,7 @@ impl<'a> Lower<'a> {
             handles: HashMap::new(),
             strides: HashMap::new(),
             shifts: HashMap::new(),
+            mapped: HashMap::new(),
             constants: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -9547,6 +9551,34 @@ impl<'a> Lower<'a> {
                 );
                 let f = self.s.m.extract(c, r, 0);
                 self.as_int(f)
+            }
+            RootType::ResourceHeap if super::shader::view_map() => {
+                if let Some(&v) = self.mapped.get(&(c, index)) {
+                    return v;
+                }
+                // The title's slot, inside the map whatever it is (its
+                // dwords past the title's heap name the null slot), then the
+                // host's slot the map has for it.
+                let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+                let title = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+                let two = self.s.m.i32(2);
+                let byte = self.s.m.bin(c, Bin::Shl, title, two);
+                let h = self.s.root_srv_handle(super::shader::SLOT_SLOTS);
+                let iu = self.s.m.undef(i32t);
+                let mask = self.s.m.i8(1);
+                let align = self.s.m.i32(4);
+                let r = self.s.op(
+                    c,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    139,
+                    &[h, byte, iu, mask, align],
+                );
+                let f = self.s.m.extract(c, r, 0);
+                let v = self.as_int(f);
+                self.mapped.insert((c, index), v);
+                v
             }
             RootType::ResourceHeap => match super::shader::view_title_limit() {
                 0 => index,

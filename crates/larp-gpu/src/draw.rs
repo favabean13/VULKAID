@@ -405,7 +405,7 @@ pub(crate) struct State {
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
     /// asked the list about: a bind of the same takes no lock of the list's.
     /// (bandaid: with the title heaps bound then, for `LARP_FAST_HEAP_TABLES=1`.)
-    heap_tables: [(u64, [usize; 2], u64); 2],
+    heap_tables: [(u64, [usize; 2], u64); 3],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -2587,7 +2587,7 @@ impl State {
         *host_heaps = [0; 2];
         // (what binds left for a draw that never came: the list is another now)
         sent.pending.clear();
-        *heap_tables = [(0, [0; 2], 0); 2];
+        *heap_tables = [(0, [0; 2], 0); 3];
         dynamic.reuse();
         held.reuse();
         live.end();
@@ -3865,6 +3865,16 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == larp_shader::emit::SLOT_SLOTS {
+                        // Ours: the host slot of each title view slot, for
+                        // the indices a shader computes into the view heap.
+                        match self.view_slots(list) {
+                            // SAFETY: an open list; the list holds the table.
+                            Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
+                            None => once!("view heap: a shader maps slots through one that is not set"),
+                        }
+                        continue;
+                    }
                     if srv && slot == larp_shader::emit::SLOT_SHIFTS {
                         // Ours, not the title's: the bytes each raw buffer
                         // view of the bound view heap begins before the
@@ -4140,6 +4150,37 @@ impl State {
         if let Some(buffer) = host.shifts_buffer()
             && list.first_use(buffer.as_raw() as usize)
         {
+            list.keep(buffer);
+        }
+        Some(gpu)
+    }
+
+    /// For a shader that indexes the view heap by a slot it computes: the
+    /// GPU address of the bound view heap's map from title slots to host
+    /// slots (`larp_shader::emit::SLOT_SLOTS`), held by `list`.
+    fn view_slots(&mut self, list: &HostList) -> Option<u64> {
+        if fast_heap_tables() {
+            let (id, heaps, gpu) = self.heap_tables[2];
+            if gpu != 0 && id == list.id() && heaps == self.heaps {
+                return Some(gpu);
+            }
+        }
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        let (gpu, buffer) = host.slots_table()?;
+        let asked = (list.id(), self.heaps, gpu);
+        if (self.heap_tables[2].0, self.heap_tables[2].2) == (asked.0, asked.2) {
+            self.heap_tables[2] = asked;
+            return Some(gpu);
+        }
+        self.heap_tables[2] = asked;
+        // The list may outlive the title's heap object, which owns the table.
+        if list.first_use(buffer.as_raw() as usize) {
             list.keep(buffer);
         }
         Some(gpu)
@@ -6054,7 +6095,7 @@ impl State {
                     Source::Table(table) => &self.built_ref(compute, table).words,
                     Source::Own(start) => &words[start..start + p.len],
                 };
-                crate::shows::listed(list_words, |slot| host.cpu(slot).ptr, || program_of(self.pipeline, t));
+                crate::shows::listed(list_words, |slot| host.at(slot).ptr, || program_of(self.pipeline, t));
             }
         }
         let view = match self.list_views.get(&(heap_key, target)) {
@@ -6700,12 +6741,13 @@ impl State {
                 Got::Direct(view) | Got::Other(view) => Some(view),
                 Got::Refused(view) => {
                     null_read(&view);
+                    // (A word is a host slot: `HostHeap::word`.)
                     let index = match kept_as(Own::Refused) {
-                        Some(index) => index,
+                        Some(word) => word,
                         None => {
                             let index = self.single(heap_key, host)?;
                             host.make_null_for(index, &view);
-                            index
+                            host.word(index)
                         }
                     };
                     let steady = after(&view, None);
@@ -6742,7 +6784,7 @@ impl State {
                 count(constant_kind);
                 #[cfg(feature = "diagnostics")]
                 drawstat::add(drawstat::CONSTANTS_NULL, 1);
-                constants(index)
+                constants(host.word(index))
             }
             // A constant view: where its constants lie, for the shader's
             // raw loads (`larp_shader::emit::SLOT_TABLES`).
@@ -6767,7 +6809,7 @@ impl State {
                     host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
                     count(constant_kind);
                     count(constant_made_kind);
-                    constants(index)
+                    constants(host.word(index))
                 }
                 None => {
                     count(null_kind);
@@ -6776,13 +6818,13 @@ impl State {
             },
             Some(view) => {
                 let index = match kept_as(Own::View) {
-                    Some(index) => index,
+                    Some(word) => word,
                     None => {
                         let index = self.single(heap_key, host)?;
                         if let Some(resource) = host.make_held(index, &view) {
                             self.held.push(HeldResource(resource));
                         }
-                        index
+                        host.word(index)
                     }
                 };
                 null_read(&view);
@@ -6823,7 +6865,7 @@ impl State {
         }
         readable(list, kind, &view, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
-        Some(index)
+        Some(host.word(index))
     }
 
     /// A list's entry for `view`, at a place the shader moves halves
@@ -6846,7 +6888,7 @@ impl State {
         }
         readable(list, kind, view, None);
         crate::halves::add(crate::halves::N::Twins, 1);
-        Some(index)
+        Some(host.word(index))
     }
 
     /// Diagnostics builds, at an entry of

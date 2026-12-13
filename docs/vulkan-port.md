@@ -414,9 +414,20 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     title's 1,245,184 slots are cut to 606,782 and the rest read null, as they were there.
     `VK_EXT_descriptor_buffer` does not lift it: its layouts cannot be update-after-bind, so the
     per-stage limits (`maxPerStageDescriptorSampledImages`, 1,048,576 on NVIDIA) still bound the
-    heap, and vkd3d-proton keeps its heaps at 1,000,000 with it. Only `VK_EXT_descriptor_heap`
-    (heaps sized by `maxResourceHeapSize`, shaders' sets and bindings mapped onto heap offsets)
-    does; the log's `Vulkan driver` line says whether the driver has it.
+    heap, and vkd3d-proton keeps its heaps at 1,000,000 with it. `VK_EXT_descriptor_heap`
+    (heaps sized by `maxResourceHeapSize`) does not lift it far on NVIDIA either: 32 MiB of
+    32-byte views is 1,048,576, less the driver's reserved range, so 1,045,551 views
+    (`DescriptorHeaps::most_views`), and the card's texture header pool is 2^20 besides.
+  - So a host heap that cannot hold the title's slots and the layer's own regions side by side
+    maps them (`larp_shader::emit::view_map`, `descriptor/host.rs` `Slots`): a title slot is
+    given a host slot when the title first writes a view there, and back when its record names
+    no view any more (after the submissions that may read it). Shaders read the host slot of a
+    slot they compute from a table of one dword per title slot (`SLOT_SLOTS`, a root SRV),
+    one load per distinct index in a block; table lists already hold host slots. The strides
+    and shifts tables are indexed by host slot. On NVIDIA that is room for 652,332 of the
+    title's views at once, written anywhere in its 1,245,184 slots; the log's `host view
+    heap: title slots` lines say how many are in use. Replacement shaders that index the heap
+    by title slots are set aside then (their translation runs).
   - The heap path (`VK_EXT_descriptor_heap`, on where the driver has it; `LARP_VK_HEAPS=0` keeps
     the set path above): each shader-visible heap is one host-visible buffer (the card's
     mapped memory where it has some) holding the view heap, the sampler heap, the ranges the

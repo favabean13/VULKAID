@@ -34,6 +34,16 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 
+/// The root SRV `t<SLOT_SLOTS>` in [`ROOT_CBV_SPACE`] of a shader that
+/// picks views from the view heap at an index it computes, where the host
+/// maps the title's slots onto its own ([`view_map`]): a raw buffer of
+/// [`SLOT_STRIDES_COUNT`] dwords the host keeps, dword `i` the host view
+/// heap slot of the title's slot `i` (the null slot where the title has
+/// no view there). The title's heap can hold more slots than a host heap
+/// (NVIDIA's take some 1,000,000 views, the title's has 1,245,184); only
+/// the slots it writes a view in take one of the host's.
+pub const SLOT_SLOTS: u8 = 247;
+
 /// The root SRV `t<SLOT_SHIFTS>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads a buffer through a descriptor from a table or the view heap: a raw
 /// buffer of [`SLOT_STRIDES_COUNT`] dwords the host keeps, dword `i` the
@@ -266,6 +276,23 @@ pub fn set_view_title_limit(null_slot: u32) {
 /// See [`TITLE_LIMIT`].
 pub fn view_title_limit() -> u32 {
     TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the host maps the title's view slots onto its own
+/// ([`SLOT_SLOTS`]): an index a program computes into the view heap is
+/// then the title's, clamped to the map's last dword, and the slot read
+/// is the map's dword there. Off, it is the host's slot, clamped to
+/// [`view_title_limit`].
+static VIEW_MAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// See [`VIEW_MAP`].
+pub fn set_view_map(on: bool) {
+    VIEW_MAP.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`VIEW_MAP`].
+pub fn view_map() -> bool {
+    VIEW_MAP.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub(crate) struct Shader {

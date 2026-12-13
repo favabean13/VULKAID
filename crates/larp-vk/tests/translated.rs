@@ -241,6 +241,139 @@ fn a_translated_compute_program_adds_and_stores() {
     common::no_validation_errors(&d);
 }
 
+/// A heap whose title slots are mapped onto the host's (`larp_shader::emit::view_map`): a
+/// program that picks its UAV from the heap at title slot 5 reaches the view at the host
+/// slot the map gives (7), not the one at slot 5.
+#[test]
+fn a_heap_index_goes_through_the_slot_map() {
+    const TITLE_SLOT: u32 = 5;
+    const HOST_SLOT: u32 = 7;
+    // v1 = s0, v2 = s1; v0 = v1 + v2, stored at 0 of the heap's view at TITLE_SLOT
+    let mut body = vec![
+        vop1(V_MOV_B32, 1, 0),
+        vop1(V_MOV_B32, 2, 1),
+        vop2(V_ADD_NC_U32, 0, 2, 256 + 1),
+    ];
+    body.extend_from_slice(&buffer_store_dword(0, 8, 0));
+    let mut native = program(&body);
+    // s[8:11] from byte TITLE_SLOT * 32 of the heap s[4:5] points at
+    let mut code: Vec<u32> = native
+        .code
+        .chunks_exact(4)
+        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+        .collect();
+    code[2] |= TITLE_SLOT * 32;
+    native.code = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    native.layout[1].root = RootType::ResourceHeap;
+    native.used[0].root = RootType::ResourceHeap;
+    larp_shader::emit::set_view_map(true);
+    let shader = larp_shader::emit::translate_native_spirv(&native);
+    larp_shader::emit::set_view_map(false);
+    let shader = shader.expect("translates");
+    assert!(
+        shader.root_srvs.contains(&larp_shader::emit::SLOT_SLOTS),
+        "{:?}",
+        shader.root_srvs
+    );
+    let Some(d) = common::device() else { return };
+
+    let heaps = DescriptorHeaps::new(&d, 4096, 16).unwrap();
+    let out = Buffer::committed(&d, HeapKind::Readback, 256).unwrap();
+    let wrong = Buffer::committed(&d, HeapKind::Readback, 256).unwrap();
+    for b in [&out, &wrong] {
+        // SAFETY: the buffer is new; no queue has it yet.
+        unsafe { b.mapped() }.unwrap().fill(0xEE);
+        let slot = if std::ptr::eq(b, &out) {
+            HOST_SLOT
+        } else {
+            TITLE_SLOT
+        };
+        heaps.write_view(
+            slot,
+            &View::Bytes {
+                buffer: b.raw,
+                address: b.address,
+                offset: 0,
+                range: 256,
+            },
+        );
+    }
+    // the map: every title slot at host slot 0 but TITLE_SLOT, at HOST_SLOT
+    let mut map = vec![0u32; TITLE_SLOT as usize + 1];
+    map[TITLE_SLOT as usize] = HOST_SLOT;
+    let slots = upload(
+        &d,
+        &map,
+        u64::from(larp_shader::emit::SLOT_STRIDES_COUNT) * 4,
+    );
+    let zeros = upload(&d, &[], 4096 * 4);
+    let user_dwords = shader.user_data_dwords();
+    let mut user = vec![0u32; user_dwords as usize];
+    for u in &shader.user_data {
+        user[u.index as usize] = match (u.slot, u.dword) {
+            (0, 0) => 40,
+            (0, 1) => 2,
+            _ => 0,
+        };
+    }
+    let ring = upload(&d, &user, 4096);
+    let srvs: Vec<(u8, &Buffer, u64, u64)> = shader
+        .root_srvs
+        .iter()
+        .map(|&s| {
+            let b = if s == larp_shader::emit::SLOT_SLOTS {
+                &slots
+            } else {
+                &zeros
+            };
+            (s, b, 0, b.size)
+        })
+        .collect();
+    let shape = RootShape {
+        user_data_bytes: (user_dwords * 4).max(16),
+        srvs: shader.root_srvs.clone(),
+        uavs: shader.root_uavs.clone(),
+        cbvs: shader.root_cbvs.clone(),
+        ..Default::default()
+    };
+    let root = Arc::new(RootLayout::new(&d, &heaps, shape).unwrap());
+    let pipeline = Pipeline::compute(&d, &root, &shader.spirv, None).unwrap();
+    let mut list = List::new(&d, QueueKind::Compute).unwrap();
+    list.begin().unwrap();
+    list.bind(&pipeline, &heaps);
+    list.set_root(&ring, 0, &[], &srvs, &[]).unwrap();
+    list.dispatch(1, 1, 1);
+    list.barrier(&[
+        Barrier::Buffer {
+            buffer: &out,
+            before: State::UnorderedAccess,
+            after: State::Common,
+        },
+        Barrier::Buffer {
+            buffer: &wrong,
+            before: State::UnorderedAccess,
+            after: State::Common,
+        },
+    ]);
+    list.end().unwrap();
+    let done = Fence::new(&d, 0).unwrap();
+    d.queue(QueueKind::Compute)
+        .submit(&d, &[list.raw], &[], &[(&done, 1)])
+        .unwrap();
+    assert!(done.wait(1, Some(Duration::from_secs(30))).unwrap());
+    assert_eq!(
+        words(&out)[0],
+        42,
+        "stored through the host slot the map gives"
+    );
+    assert_eq!(
+        words(&wrong)[0],
+        0xEEEE_EEEE,
+        "the host slot of the title's number is not written"
+    );
+    common::no_validation_errors(&d);
+}
+
 /// One thread: root constants in s0 and s1, the UAV table in s4, a table of an image `view`
 /// (SRV or UAV) in s6, and with an SRV the sampler table in s2.
 fn image_program(view: ResourceType, body: &[u32]) -> NativeProgram {
