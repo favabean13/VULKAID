@@ -472,9 +472,11 @@ first moved onto unchanged, goes away in steps, each built, tested and played:
      draw); user data that reads none points at the bound view heap's zeros (no upload); a
      root argument's push entry is found by binary search.
    - From the first long run of the title on Vulkan (an RTX 3080, descriptor heaps; 6.5 minutes
-     of its menus at 60 frames a second, then a stall): texture-layout batches of two queues are
-     ordered by their init fence's values (a batch signalling N+1 could end before N, setting the
-     fence back, which left a queue waiting on a value nothing signalled again); a sampler heap
+     of its menus at 60 frames a second, then a stall as the world loaded): textures' first
+     layouts are set by a batch of their own, which waits only for the init batch before it
+     (carried with the title's `Wait`s, a queue waiting on a fence another queue signals later
+     held that queue too: no list ran again), so the init fence only rises and always comes; a
+     stalled fence event names each queue's last batch and its waits; a sampler heap
      may be as large as the device's (D3D12's 2048: the spare sampler is the last slot where
      there is no room past it, and every slot starts as a default sampler); each embedded static
      sampler has one create info for the device's life; and a vertex or geometry program gets an
