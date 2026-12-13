@@ -780,3 +780,77 @@ fn a_queue_waits_for_a_fence_another_queue_of_its_kind_signals_later() {
         "validation errors (printed above)"
     );
 }
+
+#[test]
+fn first_layouts_of_new_textures_hold_no_queue_on_another_queues_wait() {
+    let Some(device) = device() else { return };
+    if device.vk().spare(larp_vk::QueueKind::Graphics).is_empty() {
+        eprintln!("skipped: the device has one graphics queue");
+        return;
+    }
+    let make = || -> ID3D12CommandQueue {
+        unsafe {
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+        }
+        .unwrap()
+    };
+    let texture = || {
+        let mut out: Option<ID3D12Resource> = None;
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: 64,
+                        Height: 64,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut out,
+                )
+                .unwrap()
+        };
+        out.unwrap()
+    };
+    let (first, second) = (make(), make());
+    let gate: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    let done: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    let _textures = (texture(), texture());
+    unsafe {
+        // The first queue's next batch makes the textures ready, and waits for the gate; the
+        // second queue's next batch waits for the textures to be ready, and signals the gate.
+        first.Wait(&gate, 1).unwrap();
+        first.Signal(&done, 1).unwrap();
+        second.Signal(&gate, 1).unwrap();
+        let start = std::time::Instant::now();
+        while done.GetCompletedValue() < 1 {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "the queues wait for each other"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    drop((first, second));
+    assert_eq!(
+        device.vk().validation_errors(),
+        0,
+        "validation errors (printed above)"
+    );
+}

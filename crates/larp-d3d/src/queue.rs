@@ -7,9 +7,10 @@
 //! `ExecuteCommandLists` one after another, their writes visible to the next (resources decay to
 //! `COMMON` between them), where Vulkan's batches on a queue may overlap.
 //!
-//! Textures start in no layout: the first batch after one is made changes them to `GENERAL`
-//! first ([`crate::resource::Inits`]), and signals the device's init fence, which batches on other
-//! queues wait for once.
+//! Textures start in no layout: the first submission after one is made changes them to
+//! `GENERAL` first ([`crate::resource::Inits`]), in a batch of its own that waits only for the
+//! init batch before it and signals the device's init fence, which batches on other queues wait
+//! for once.
 
 #![allow(non_snake_case)]
 
@@ -81,12 +82,14 @@ impl Queue {
         let device = &self.device;
         device.alive()?;
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut buffers: Vec<vk::CommandBuffer> = Vec::with_capacity(lists.len() + 1);
-        let mut init_signal = None;
-        // (held through the submission when this batch signals the init fence: init batches,
-        // on whichever queues, are submitted in the order of their values)
-        let mut init_held = None;
+        // Textures made since a batch last did: changed to their first layout by a batch of
+        // their own, before the lists. It waits for nothing but the init batch before it (on
+        // whichever queue), so the init fence's value only rises (a timeline set back is
+        // undefined) and always comes: carried with the title's `Wait`s, a batch on another
+        // queue that waits for it would wait for those too, and a queue whose later batch
+        // signals what they wait for would wait for itself (a stall with no list running).
         let pending = device.inits.take();
+        let mut init_signal = None;
         if !pending.is_empty() {
             let done = device.check(self.timeline.completed())?;
             let reuse = s.init_lists.iter().position(|(_, v)| *v <= done);
@@ -108,17 +111,26 @@ impl Queue {
                 .collect();
             l.barrier(&barriers);
             device.check(l.end())?;
-            buffers.push(l.raw);
+            // (under the lock through the submission: init batches are submitted in the order
+            // of their values)
             let mut v = device.init_value.lock().unwrap_or_else(|e| e.into_inner());
-            *v += 1;
-            init_signal = Some(*v);
-            init_held = Some(v);
+            let value = *v + 1;
+            let before = [(&device.init_fence, value - 1)];
+            let r = self.vk.submit(
+                &device.vk,
+                &[l.raw],
+                if value > 1 { &before } else { &[] },
+                &[(&device.init_fence, value)],
+            );
+            // (the list is reused once the queue's next batch, which waits for it, has run)
             let next = s.value + 1;
             s.init_lists.push((l, next));
+            device.check(r)?;
+            *v = value;
+            init_signal = Some(value);
         }
-        buffers.extend_from_slice(lists);
-        let init_now = match &init_held {
-            Some(v) => **v,
+        let init_now = match init_signal {
+            Some(v) => v,
             None => *device.init_value.lock().unwrap_or_else(|e| e.into_inner()),
         };
         let mut waits: Vec<(&larp_vk::Fence, u64)> = Vec::with_capacity(s.waits.len() + 2);
@@ -126,31 +138,21 @@ impl Queue {
         if s.value > 0 {
             waits.push((&self.timeline, s.value));
         }
-        match init_signal {
-            // The init batch before this one, on any queue, ends first: the fence's value only
-            // rises (a timeline set back is undefined, and can leave its waiters waiting), and
-            // the textures it made ready are ready for this batch's lists.
-            Some(v) if v > 1 => waits.push((&device.init_fence, v - 1)),
-            Some(_) => {}
-            None if init_now > s.init_seen => waits.push((&device.init_fence, init_now)),
-            None => {}
+        if init_now > s.init_seen {
+            waits.push((&device.init_fence, init_now));
         }
         let value = s.value + 1;
-        let mut all_signals: Vec<(&larp_vk::Fence, u64)> = Vec::with_capacity(signals.len() + 2);
+        let mut all_signals: Vec<(&larp_vk::Fence, u64)> = Vec::with_capacity(signals.len() + 1);
         all_signals.extend_from_slice(signals);
         all_signals.push((&self.timeline, value));
-        if let Some(v) = init_signal {
-            all_signals.push((&device.init_fence, v));
-        }
-        let r = self.vk.submit(&device.vk, &buffers, &waits, &all_signals);
-        drop(init_held);
+        let r = self.vk.submit(&device.vk, lists, &waits, &all_signals);
         drop(waits);
         device.check(r)?;
         let s = &mut *s;
         std::mem::swap(&mut s.waits, &mut s.last_waits);
         s.waits.clear();
         s.value = value;
-        s.init_seen = init_now.max(init_signal.unwrap_or(0));
+        s.init_seen = init_now;
         Ok(value)
     }
 
