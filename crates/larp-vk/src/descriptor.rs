@@ -92,13 +92,15 @@ pub enum View {
 
 impl View {
     /// A texture view of `image` as `desc` says, by description ([`View::Image`]); refused if
-    /// it does not fit the image's levels and layers.
+    /// it does not fit the image's levels and layers, or its view type is not one the image may
+    /// be viewed as (no view is made that would have said so).
     pub fn image(
         image: &dyn crate::memory::Texture,
         desc: ViewDesc,
         storage: bool,
     ) -> Result<Self> {
         crate::view::check(image, &desc)?;
+        crate::view::check_type(image.desc(), &desc)?;
         Ok(Self::Image {
             image: image.image(),
             desc,

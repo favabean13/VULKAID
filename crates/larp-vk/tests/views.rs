@@ -6,7 +6,7 @@ mod common;
 
 use std::sync::Arc;
 
-use larp_vk::{Device, IDENTITY_MAPPING, Image, ImageDesc, TexView, View, ViewUse, vk};
+use larp_vk::{Device, IDENTITY_MAPPING, Image, ImageDesc, TexView, Texture, View, ViewUse, vk};
 
 fn image(d: &Arc<Device>, dim: vk::ImageType, format: vk::Format, layers: u32, mips: u32) -> Image {
     let depth = larp_vk::format::is_depth(format);
@@ -138,4 +138,42 @@ fn views_past_the_image_are_refused() {
         ViewUse::Sampled,
     );
     assert!(View::image(&i, no_mips.resolve(&i), false).is_err());
+}
+
+#[test]
+fn view_types_the_image_does_not_take_are_refused() {
+    let Some(d) = common::device() else { return };
+    use vk::ImageViewType as V;
+    let cubes = image(
+        &d,
+        vk::ImageType::TYPE_2D,
+        vk::Format::R8G8B8A8_UNORM,
+        12,
+        1,
+    );
+    let one = |dim, layers| view(dim, (0, 1), layers, ViewUse::Sampled).resolve(&cubes);
+    assert!(View::image(&cubes, one(V::CUBE, (6, 6)), false).is_ok());
+    assert!(View::image(&cubes, one(V::CUBE_ARRAY, (0, 2 * 6)), false).is_ok());
+    assert!(View::image(&cubes, one(V::TYPE_2D, (3, 1)), false).is_ok());
+    // a cube of five faces, a 2D view of two layers, a 3D view of a 2D image
+    assert!(View::image(&cubes, one(V::CUBE, (0, 5)), false).is_err());
+    assert!(View::image(&cubes, one(V::TYPE_2D, (0, 2)), false).is_err());
+    assert!(View::image(&cubes, one(V::TYPE_3D, (0, 1)), false).is_err());
+    // six layers that are not square are no cube
+    let wide = Image::committed(
+        &d,
+        ImageDesc {
+            width: 128,
+            ..*cubes.desc()
+        },
+    )
+    .unwrap();
+    assert!(!wide.desc().cube_compatible());
+    let cube = view(V::CUBE, (0, 1), (0, 6), ViewUse::Sampled).resolve(&wide);
+    assert!(View::image(&wide, cube, false).is_err());
+    let volume = image(&d, vk::ImageType::TYPE_3D, vk::Format::R8G8B8A8_UNORM, 8, 1);
+    let flat = view(V::TYPE_2D, (0, 1), (0, 1), ViewUse::Sampled).resolve(&volume);
+    assert!(View::image(&volume, flat, false).is_err());
+    let whole = view(V::TYPE_3D, (0, 1), (0, 1), ViewUse::Sampled).resolve(&volume);
+    assert!(View::image(&volume, whole, false).is_ok());
 }

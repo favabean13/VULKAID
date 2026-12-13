@@ -379,6 +379,16 @@ pub struct ImageDesc {
 }
 
 impl ImageDesc {
+    /// Whether the image may be viewed as cubes: square 2D layers, six or more of them, not
+    /// multisampled (what Vulkan asks of a cube-compatible image).
+    pub fn cube_compatible(&self) -> bool {
+        self.dim == vk::ImageType::TYPE_2D
+            && self.width == self.height
+            && self.depth_or_layers >= 6
+            && self.depth_or_layers.is_multiple_of(6)
+            && self.samples == vk::SampleCountFlags::TYPE_1
+    }
+
     /// The image's creation info (its usage and flags are what vendor SDKs ask of a tagged
     /// image: Streamline).
     pub fn info(&self) -> vk::ImageCreateInfo<'static> {
@@ -398,10 +408,7 @@ impl ImageDesc {
         }
         let three = self.dim == vk::ImageType::TYPE_3D;
         let mut flags = vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
-        if self.dim == vk::ImageType::TYPE_2D
-            && self.depth_or_layers.is_multiple_of(6)
-            && self.samples == vk::SampleCountFlags::TYPE_1
-        {
+        if self.cube_compatible() {
             // a D3D12 2D array may be viewed as cubes
             flags |= vk::ImageCreateFlags::CUBE_COMPATIBLE;
         }

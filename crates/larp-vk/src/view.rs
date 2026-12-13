@@ -9,7 +9,7 @@ use ash::vk;
 use crate::device::Device;
 use crate::error::{Error, Result, vk_err};
 use crate::format::ViewFormat;
-use crate::memory::Texture;
+use crate::memory::{ImageDesc, Texture};
 
 /// What a view is for: the usage its format must support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -180,6 +180,33 @@ pub(crate) fn check(image: &dyn Texture, desc: &ViewDesc) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Whether `desc`'s view type is one an image of `d` may be viewed as, with the layers that
+/// type takes: a 1D, 2D or 3D view of one layer, cubes of six square layers each.
+pub(crate) fn check_type(d: &ImageDesc, desc: &ViewDesc) -> Result<()> {
+    use vk::{ImageType as I, ImageViewType as V};
+    let layers = desc.layers.1;
+    let fits = match (d.dim, desc.dim) {
+        (I::TYPE_1D, V::TYPE_1D) | (I::TYPE_2D, V::TYPE_2D) | (I::TYPE_3D, V::TYPE_3D) => {
+            layers == 1
+        }
+        (I::TYPE_1D, V::TYPE_1D_ARRAY) | (I::TYPE_2D, V::TYPE_2D_ARRAY) => layers > 0,
+        (I::TYPE_2D, V::CUBE) => d.cube_compatible() && layers == 6,
+        (I::TYPE_2D, V::CUBE_ARRAY) => {
+            d.cube_compatible() && layers > 0 && layers.is_multiple_of(6)
+        }
+        // (slices of a 3D render target, which is made 2D-array compatible)
+        (I::TYPE_3D, V::TYPE_2D_ARRAY) => d.render_target,
+        _ => false,
+    };
+    if fits {
+        return Ok(());
+    }
+    Err(Error::Other(format!(
+        "a {:?} view of {layers} layers of a {:?} image of {}x{}, {} layers",
+        desc.dim, d.dim, d.width, d.height, d.depth_or_layers
+    )))
 }
 
 /// The create info of a view of `image` as `desc` says (without its usage), unchecked.
