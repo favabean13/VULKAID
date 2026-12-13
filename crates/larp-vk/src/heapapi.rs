@@ -471,9 +471,11 @@ pub(crate) struct HeapMode {
     pub sampler_stride: u32,
     /// Custom border colors registered, by their bits: each once, with its index.
     pub borders: std::sync::Mutex<std::collections::HashMap<[u32; 4], u32>>,
-    /// The samplers embedded in programs so far (static samplers, one handle a description):
-    /// the device takes `maxDescriptorHeapEmbeddedSamplers` distinct ones.
-    pub embedded: std::sync::Mutex<std::collections::HashSet<vk::Sampler>>,
+    /// The samplers embedded in programs so far (static samplers, one handle a description),
+    /// each with the one create info every mapping of it points at: the device takes
+    /// `maxDescriptorHeapEmbeddedSamplers` distinct ones.
+    pub(crate) embedded:
+        std::sync::Mutex<std::collections::HashMap<vk::Sampler, Box<crate::sampler::SamplerInfo>>>,
 }
 
 impl HeapMode {

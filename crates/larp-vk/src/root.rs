@@ -92,8 +92,6 @@ pub enum Pushed {
 /// A root layout's bindings mapped onto push data and the heaps (with descriptor heaps).
 pub(crate) struct RootHeap {
     pub mappings: Box<[crate::heapapi::SetAndBindingMapping]>,
-    /// The static samplers' create infos the mappings point at (boxed: they stay put).
-    _samplers: Vec<Box<crate::sampler::SamplerInfo>>,
     /// Each set-1 binding, the offset of its entry in push data, and whether the entry is a
     /// card address (else a heap slot's index), sorted by binding.
     pub pushed: Box<[(u32, u32, bool)]>,
@@ -309,11 +307,28 @@ impl RootLayout {
             M::constant(2, 0, 0, mode.view_stride, None),
             M::constant(3, 0, 0, mode.sampler_stride, None),
         ];
-        let mut samplers = Vec::new();
         if !static_samplers.is_empty() {
             let mut embedded = mode.embedded.lock().unwrap_or_else(|e| e.into_inner());
             let before = embedded.len();
-            embedded.extend(static_samplers.iter().map(|s| s.1));
+            for &(binding, sampler) in static_samplers {
+                let Some(desc) = device.sampler_desc(sampler) else {
+                    continue;
+                };
+                // One create info a sampler for the device's life, whichever layouts embed it
+                // (boxed before its chain is linked: the mappings point into the box).
+                // (linked once, when made: other layouts' pipelines may be reading it)
+                let at: *const vk::SamplerCreateInfo<'static> = match embedded.entry(sampler) {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut().linked(),
+                    std::collections::hash_map::Entry::Vacant(e) => e
+                        .insert(Box::new(
+                            device.sampler_info(&desc, crate::sampler::Border::Standard)?,
+                        ))
+                        .info(),
+                };
+                // SAFETY: the box is kept with the device, which outlives its layouts, and its
+                // contents do not move.
+                mappings.push(M::constant(0, binding, 0, 0, Some(unsafe { &*at })));
+            }
             let most = mode.props.max_descriptor_heap_embedded_samplers as usize;
             if before <= most && embedded.len() > most {
                 tracing::warn!(
@@ -322,17 +337,6 @@ impl RootLayout {
                     "static samplers: more distinct ones embedded in programs than the device takes"
                 );
             }
-        }
-        for &(binding, sampler) in static_samplers {
-            let Some(desc) = device.sampler_desc(sampler) else {
-                continue;
-            };
-            // (boxed before its chain is linked: the mapping points into the box)
-            let mut info = Box::new(device.sampler_info(&desc, crate::sampler::Border::Standard)?);
-            let at: *const vk::SamplerCreateInfo<'static> = info.info();
-            // SAFETY: the box is kept with the layout and its contents do not move.
-            mappings.push(M::constant(0, binding, 0, 0, Some(unsafe { &*at })));
-            samplers.push(info);
         }
         let mut set1: Vec<(u32, vk::DescriptorType)> = Vec::new();
         let mut add = |binding: u32, ty| {
@@ -401,7 +405,6 @@ impl RootLayout {
             set0_samplers: 0,
             heap: Some(RootHeap {
                 mappings: mappings.into_boxed_slice(),
-                _samplers: samplers,
                 pushed,
                 push_bytes,
             }),

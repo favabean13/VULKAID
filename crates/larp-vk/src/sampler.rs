@@ -92,6 +92,11 @@ unsafe impl Sync for SamplerInfo {}
 
 impl SamplerInfo {
     /// The create info with its chain linked (the value must not move while it is used).
+    /// The create info as [`SamplerInfo::info`] last linked it.
+    pub(crate) fn linked(&self) -> &vk::SamplerCreateInfo<'static> {
+        &self.info
+    }
+
     pub(crate) fn info(&mut self) -> &vk::SamplerCreateInfo<'static> {
         let mut next: *const std::ffi::c_void = std::ptr::null();
         if let Some(i) = &mut self.index {
