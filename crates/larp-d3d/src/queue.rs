@@ -14,7 +14,7 @@
 #![allow(non_snake_case)]
 
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use larp_vk::{QueueKind, vk};
 
@@ -409,7 +409,11 @@ impl ID3D12Fence {
         if self.0.device.alive().is_err() {
             return u64::MAX;
         }
-        self.0.vk.completed().unwrap_or(u64::MAX)
+        // (a lost device found here removes D3D12's, as DXGI says at its next call)
+        self.0
+            .device
+            .check(self.0.vk.completed())
+            .unwrap_or(u64::MAX)
     }
 
     pub unsafe fn Signal(&self, value: u64) -> Result<()> {
@@ -464,7 +468,8 @@ pub(crate) struct Waiter {
 
 #[derive(Default)]
 struct WaitList {
-    entries: Vec<(ID3D12Fence, u64, usize)>,
+    /// Each fence, the value its event waits for, the event, and when it was added.
+    entries: Vec<(ID3D12Fence, u64, usize, Instant)>,
     started: bool,
     /// Bumped to make the thread look again.
     poked: u64,
@@ -482,7 +487,8 @@ impl Waiter {
                 .ok()
                 .map(Arc::new);
         }
-        w.entries.push((fence, value, event.0 as usize));
+        w.entries
+            .push((fence, value, event.0 as usize, Instant::now()));
         w.poked += 1;
         if let Some(bell) = &w.bell {
             let _ = bell.signal(w.poked);
@@ -517,32 +523,54 @@ impl Waiter {
     }
 }
 
+/// An event not set after this long is said, with what the GPU was running then.
+const LONG_WAIT: Duration = Duration::from_secs(10);
+
 /// The waiter thread: waits for any pending fence or the bell (a new entry), up to a few
-/// milliseconds at a time, and sets the events of those reached.
+/// milliseconds at a time, and sets the events of those reached. A lost device sets every
+/// event (D3D12's fences then read `u64::MAX`) and removes D3D12's device, which says what
+/// the GPU was running: a wait for a lost device would otherwise never end, and the title
+/// would stop with nothing in the log.
 fn run(pending: Arc<(Mutex<WaitList>, Condvar)>) {
     let (lock, cv) = &*pending;
     let mut semaphores = Vec::new();
     let mut values = Vec::new();
+    // The longest-waiting entry said last (its fence's semaphore and value), said once.
+    let mut said: Option<(vk::Semaphore, u64)> = None;
     loop {
-        let (batch, bell): (Vec<(ID3D12Fence, u64)>, _) = {
+        let (batch, bell, long): (Vec<(ID3D12Fence, u64)>, _, _) = {
             let mut w = lock.lock().unwrap_or_else(|e| e.into_inner());
             while w.entries.is_empty() {
                 w = cv.wait(w).unwrap_or_else(|e| e.into_inner());
             }
-            // Set what is reached.
-            w.entries.retain(|(f, v, e)| {
-                let reached =
-                    f.0.device.alive().is_err() || f.0.vk.completed().is_ok_and(|c| c >= *v);
+            // Set what is reached (all of it on a lost device, and on a fence that cannot
+            // be read, as D3D12's `GetCompletedValue` of `u64::MAX`).
+            w.entries.retain(|(f, v, e, _)| {
+                let device = &f.0.device;
+                let reached = device.alive().is_err()
+                    || device.check(f.0.vk.completed()).map_or(true, |c| c >= *v);
                 if reached {
                     set_event(HANDLE(*e as *mut _));
                 }
                 !reached
             });
-            let batch = w.entries.iter().map(|(f, v, _)| (f.clone(), *v)).collect();
-            (batch, w.bell.clone().map(|b| (b, w.poked + 1)))
+            let long = w
+                .entries
+                .iter()
+                .filter(|(.., at)| at.elapsed() >= LONG_WAIT)
+                .min_by_key(|(.., at)| *at)
+                .map(|(f, v, _, at)| (f.clone(), *v, at.elapsed()));
+            let batch = w.entries.iter().map(|(f, v, ..)| (f.clone(), *v)).collect();
+            (batch, w.bell.clone().map(|b| (b, w.poked + 1)), long)
         };
         if batch.is_empty() {
             continue;
+        }
+        if let Some((f, v, waited)) = long
+            && said != Some((f.0.vk.raw, v))
+        {
+            said = Some((f.0.vk.raw, v));
+            long_wait(&f, v, waited);
         }
         let device = &batch[0].0.0.device;
         semaphores.clear();
@@ -558,6 +586,43 @@ fn run(pending: Arc<(Mutex<WaitList>, Condvar)>) {
             .semaphores(&semaphores)
             .values(&values);
         // SAFETY: the device's semaphores, alive while their fences are held.
-        let _ = unsafe { device.vk.raw.wait_semaphores(&info, 4_000_000) };
+        let waited = unsafe { device.vk.raw.wait_semaphores(&info, 4_000_000) };
+        if waited == Err(vk::Result::ERROR_DEVICE_LOST) {
+            // (removes D3D12's device; the next look sets every event)
+            let _ = device.check::<()>(Err(larp_vk::Error::Vk {
+                what: "vkWaitSemaphores",
+                result: vk::Result::ERROR_DEVICE_LOST,
+            }));
+        }
+    }
+}
+
+/// An event `waited` for fence `f` to reach `value`, not set: the fence's value, and with
+/// breadcrumbs on the lists the GPU had begun and not ended (a list that never ends, or a
+/// queue held by a wait that nothing signals, which leaves no list begun).
+fn long_wait(f: &ID3D12Fence, value: u64, waited: Duration) {
+    let vk = &f.0.device.vk;
+    let at = f.0.vk.completed();
+    tracing::warn!(
+        value,
+        fence = ?at,
+        secs = waited.as_secs(),
+        "fence event: not set yet: the fence has not reached the value the event waits for"
+    );
+    if !vk.caps.breadcrumbs {
+        tracing::warn!(
+            "fence event: breadcrumbs are off, so what the GPU runs is not known \
+             (series-s-debug.cmd, or LARP_VK_BREADCRUMBS=1, turns them on)"
+        );
+        return;
+    }
+    let running = vk.lost_lists();
+    if running.is_empty() {
+        tracing::warn!(
+            "fence event: no list is running: the queue waits for a fence nothing has signalled"
+        );
+    }
+    for (i, b) in running.iter().enumerate() {
+        tracing::warn!("fence event: list {i} running: {b}");
     }
 }

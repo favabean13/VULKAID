@@ -3,13 +3,14 @@
 # (which passes -SeriesS); both hand on -Intro, which keeps the game's intro video. series-s-debug.cmd
 # passes -Diagnostics too: crash diagnostics on (the GPU's breadcrumbs, every barrier in the log).
 # series-s-validate.cmd passes -Validation as well: the Khronos validation layer (the Vulkan SDK's)
-# checks every Vulkan call, and what it finds goes to the log.
+# checks every Vulkan call, and what it finds goes to the log. -TextMenu (given to any of them, as
+# `series-s-debug.cmd -TextMenu`) draws the F9 panel and the F10 menu as text panels, not with ImGui.
 #
 # The game's program is read from game-dir.txt (configure.cmd writes it), the rest from options.ini,
 # both in this folder, at each launch. The log is logs\play.log here (written anew at each launch).
 # The shader cache and the game's saves and settings go where options.ini says: by default larp's
 # own folders (%LOCALAPPDATA%\larp\cache and \data), so a cache larp made is used as it is.
-param([switch]$Intro, [switch]$SeriesS, [switch]$Diagnostics, [switch]$Validation)
+param([switch]$Intro, [switch]$SeriesS, [switch]$Diagnostics, [switch]$Validation, [switch]$TextMenu)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $PSScriptRoot
 # A release keeps bandaid.exe beside this script (bin\); a source tree builds it into target\release.
@@ -142,6 +143,11 @@ if ($Validation) {
     } else {
         Write-Host 'validation: asked for, but no Vulkan SDK found (https://vulkan.lunarg.com): the layer may not load'
     }
+}
+# -TextMenu: the F9 panel and the F10 menu drawn as the layer's text panels, not with Dear ImGui.
+if ($TextMenu) {
+    $env:LARP_MENU = 'text'
+    Write-Host 'menu: text panels (not ImGui)'
 }
 # A folder given relative (as libs\dlss in a release) is under this folder, wherever bandaid is started from.
 foreach ($k in 'cache_dir', 'data_dir', 'dlss_dir', 'fsr_dir') {

@@ -211,6 +211,21 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     list once submitted): dropped with the list, its command pool and breadcrumbs were
     destroyed under the running submission (a fault writing to a freed page). *Checked:* a list
     released while its submission waits at a fence copies what it recorded, under validation.
+  - a root layout's user data set (set 0, made once per ring buffer and found by the ring's
+    handle) goes with its ring: a destroyed buffer's handle may be given to the next one, which
+    then found the old set and read the destroyed buffer's memory (the F9 panel, whose renderer
+    made new upload buffers each frame, flickered). The set is kept spare and written for the
+    next ring; a list forgets the set it bound at `begin`. *Checked:* a destroyed ring's set is
+    the next ring's, and draws read the new ring, under validation.
+  - the menu's renderer writes a frame's vertices, indices, user data and texels into one upload
+    buffer per frame in flight, kept and grown as needed (it made three buffers, with their
+    memory, at each present).
+  - D3D12's fence events on a lost device: the thread that sets them took `vkWaitSemaphores`'
+    `VK_ERROR_DEVICE_LOST` for a timeout, so an event a thread waited on was never set and the
+    title stopped with no line in the log (the game's watchdog then crashed it). Now the device
+    is removed (with its fault report and breadcrumbs) and every event set, and
+    `GetCompletedValue` removes it too. An event not set after 10 s is said once, with the
+    fence's value and, with breadcrumbs on, the lists the GPU has begun and not ended.
   - a barrier that discards an image's contents (from `State::Undefined`, as at a swap chain's
     acquire) changes its layout once the stages of the image's next use are done with it:
     with no source stages the change was ordered after nothing, the acquire's wait included.
