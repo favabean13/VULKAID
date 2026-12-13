@@ -235,16 +235,29 @@ impl List {
     /// [`List::bind_root`].
     pub fn flush_root(&mut self, compute: bool, resolve: &mut dyn Resolve) -> Result<()> {
         let at = usize::from(compute);
-        let Some(map) = self.root.points[at].map.clone() else {
+        // (taken for the flush and put back: no count kept for each draw)
+        let Some(map) = self.root.points[at].map.take() else {
             return Err(crate::Error::Other(
                 "root arguments before a pipeline".into(),
             ));
         };
+        let r = self.flush_root_with(compute, &map, resolve);
+        self.root.points[at].map = Some(map);
+        r
+    }
+
+    fn flush_root_with(
+        &mut self,
+        compute: bool,
+        map: &RootMap,
+        resolve: &mut dyn Resolve,
+    ) -> Result<()> {
+        let at = usize::from(compute);
         let heaps = self.device.heap.is_some();
         let p = &mut self.root.points[at];
         let dirty = std::mem::take(&mut p.dirty);
         if std::mem::take(&mut p.user_dirty) || dirty & map.user_mask() != 0 {
-            self.flush_user(compute, &map, heaps, resolve)?;
+            self.flush_user(compute, map, heaps, resolve)?;
         }
         if dirty == 0 {
             return Ok(());

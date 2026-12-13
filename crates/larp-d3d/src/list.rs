@@ -305,12 +305,18 @@ impl Rec {
     /// Applies the bind point's pipeline and changed root arguments before a draw or dispatch:
     /// whether there is a pipeline to run.
     fn flush(&mut self, device: &Device, compute: bool) -> Result<bool> {
-        let pso = if compute {
-            &self.cmp_pso
-        } else {
-            &self.gfx_pso
-        };
-        let Some(pso) = pso.clone() else {
+        let Rec {
+            vk,
+            open,
+            ring,
+            last_buffer,
+            cmp_pso,
+            gfx_pso,
+            held,
+            ..
+        } = self;
+        // (borrowed, not cloned, for each draw)
+        let Some(pso) = (if compute { &*cmp_pso } else { &*gfx_pso }) else {
             tracing::warn!(
                 compute,
                 "a draw or dispatch with no pipeline state: left out"
@@ -320,18 +326,11 @@ impl Rec {
         let state = &pso.0;
         let at = usize::from(compute);
         let address = Shared::as_ptr(state) as usize;
-        if self.held[at] != address {
-            self.held[at] = address;
-            self.ring.pipelines.push(pso.clone());
+        if held[at] != address {
+            held[at] = address;
+            ring.pipelines.push(pso.clone());
         }
-        let Rec {
-            vk: Some(l),
-            open: true,
-            ring,
-            last_buffer,
-            ..
-        } = self
-        else {
+        let (Some(l), true) = (vk.as_mut(), *open) else {
             return Err(fail("a command on a closed list"));
         };
         l.bind_root(&state.vk, &state.layout.map);
