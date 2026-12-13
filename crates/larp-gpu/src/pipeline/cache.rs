@@ -429,13 +429,18 @@ fn save_cache() {
 }
 
 /// Called once a second by the host's sweep: at most every 20 s, when the title created
-/// pipelines the list lacks, the writer appends to the list; at most every 2 minutes, when
-/// pipelines were compiled since the last save, it saves the cache.
+/// pipelines the list lacks, the writer appends to the list. When pipelines were compiled
+/// since the last save, it saves the cache: at most every 30 s while the title is held at its
+/// menu for them (a first start compiles thousands at some 2 s each; a run closed before the
+/// end kept none of them), once when the hold ends, and at most every 2 minutes in play.
 pub(crate) fn save_soon() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static LAST_CACHE: AtomicU64 = AtomicU64::new(0);
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let now = crate::host::now_ms();
-    if now < LAST.load(Relaxed) + 20_000 {
+    let held = super::make::holding_input();
+    let released = HELD.swap(held, Relaxed) && !held;
+    if now < LAST.load(Relaxed) + 20_000 && !released {
         return;
     }
     LAST.store(now, Relaxed);
@@ -443,10 +448,37 @@ pub(crate) fn save_soon() {
         send(Job::Created);
     }
     let new = NEW_NAMES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
-    if now >= LAST_CACHE.load(Relaxed) + 120_000 && new > NAMES_SAVED.load(Relaxed) {
+    let every = if held { 30_000 } else { 120_000 };
+    if new > NAMES_SAVED.load(Relaxed) && (released || now >= LAST_CACHE.load(Relaxed) + every) {
         LAST_CACHE.store(now, Relaxed);
         send(Job::Cache);
     }
+}
+
+/// With the frame line (every 5 s), while pipelines were made since the last: how many, how
+/// many the saved cache held, and the compiles' mean and longest time.
+pub(crate) fn rate() {
+    static LAST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    let sum = |t: &[Timed; 3], i: usize| t.iter().map(|t| t.0[i].load(Relaxed)).sum::<u64>();
+    let now = [
+        MADE.load(Relaxed),
+        LOADED.load(Relaxed),
+        sum(&COMPILED, 0),
+        sum(&COMPILED, 1),
+    ];
+    let [made, loaded, compiled, us] = std::array::from_fn(|i| now[i] - LAST[i].swap(now[i], Relaxed));
+    if made == 0 {
+        return;
+    }
+    tracing::info!(
+        made,
+        from_the_cache = loaded,
+        compiled,
+        compile_ms_mean = format_args!("{:.0}", us as f64 / 1e3 / compiled.max(1) as f64),
+        longest_so_far_ms = format_args!("{:.0}", COMPILED.iter().map(|t| t.0[2].load(Relaxed)).max().unwrap_or(0) as f64 / 1e3),
+        waiting = super::making(),
+        "pipelines the last 5 s"
+    );
 }
 
 /// At the end (`end_title`): the cache saved with what this run compiled, then the counts.

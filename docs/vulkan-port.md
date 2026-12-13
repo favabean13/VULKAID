@@ -370,6 +370,11 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     with quad mask variants); the others are made at their first draw, which is skipped meanwhile,
     and are made at the start from then on. `warm_up = all` makes every listed one at the start.
     The log's `queued` is what the workers were handed, `not_queued_until_drawn` what waits.
+    A pipeline the cache lacks takes the driver some 2 s to compile (one worker); the cache is
+    saved every 30 s while the title is held at its menu for them, once when the hold ends, every
+    2 minutes in play and at the end, so a first start closed early keeps what it compiled. Every
+    5 s while pipelines are made the log says how many, how many came from the cache, and the
+    compiles' mean time (`pipelines the last 5 s`).
   - No D3D12 or DXGI of the system in the build: no Agility SDK, no PIX, the ImGui bridge draws
     through `larp_vk::Ui` only (the menu preview on a headless device), the launcher's window
     through `larp-d3d`, and `larp translate --pipelines` makes its pipelines from SPIR-V through

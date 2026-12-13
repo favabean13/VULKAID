@@ -1345,7 +1345,8 @@ impl Cx<'_> {
                 Ok(())
             }
             169 => self.emit_indices(a),
-            178..=215 => self.ray_query(v, code, a, ret),
+            // 213 is GeometryIndex, a raytracing shader's, not a ray query's.
+            178..=212 | 214 | 215 => self.ray_query(v, code, a, ret),
             216 => {
                 // annotateHandle: the handle with its properties
                 let Val::Handle(mut h) = self.val(a[0])? else {
@@ -3238,7 +3239,7 @@ impl Cx<'_> {
         let committed = |code: u32| -> u32 {
             u32::from(matches!(
                 code,
-                184 | 188 | 189 | 192 | 194 | 200 | 207..=212 | 214
+                184 | 188 | 189 | 192 | 194 | 200 | 207..=212 | 215
             ))
         };
         let which = self.cu(committed(code));
@@ -3346,7 +3347,8 @@ impl Cx<'_> {
                 let k = self.int(a[1]).unwrap_or(0) as u32;
                 self.ea(op::COMPOSITE_EXTRACT, f, vec![A::Id(w), A::Lit(k)])
             }
-            213 | 214 => self.e(6021, u, &[q, which]),
+            // The instance's contribution to the hit group index: its record offset in the binding table.
+            214 | 215 => self.e(6021, u, &[q, which]),
             _ => return Err(format!("ray query dx.op {code} has no SPIR-V form yet")),
         };
         let _ = ret;

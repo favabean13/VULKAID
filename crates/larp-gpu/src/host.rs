@@ -13353,6 +13353,7 @@ impl Meter {
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
+            crate::pipeline::cache_rate();
             crate::cardzones::report();
             crate::copyslab::report(); // `LARP_COPY_SLABS`, `LARP_ONE_MAKER`
             {

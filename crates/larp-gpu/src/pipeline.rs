@@ -1017,6 +1017,11 @@ pub fn save_pipeline_cache() {
     cache::save_created();
 }
 
+/// The pipelines made the last 5 s, with the frame line (`cache::rate`).
+pub(crate) fn cache_rate() {
+    cache::rate();
+}
+
 /// The diagnostics report's line of the pipeline cache (`cache::report`).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn cache_report() {
