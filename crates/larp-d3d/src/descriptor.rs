@@ -248,7 +248,6 @@ const FEWEST_RETIRED: usize = 256;
 pub(crate) enum ViewKey {
     Texture(TexView),
     Buffer(vk::Format, u64, u64, bool),
-    Structure(u64, bool),
 }
 
 use larp_vk::TexView;
@@ -311,40 +310,6 @@ impl Resource {
             self.device.retire(retired);
         }
         Ok(view)
-    }
-
-    /// The ray-tracing structure made at `offset` of this buffer, of either level.
-    pub(crate) fn existing_structure(&self, offset: u64) -> Option<Arc<larp_vk::Structure>> {
-        let views = self.views.lock().unwrap_or_else(|e| e.into_inner());
-        [true, false]
-            .iter()
-            .find_map(|&top| match views.get(&ViewKey::Structure(offset, top)) {
-                Some(Kept::Structure(s)) => Some(s.clone()),
-                _ => None,
-            })
-    }
-
-    /// The ray-tracing structure at `offset` of this buffer, made once.
-    pub(crate) fn structure(
-        &self,
-        offset: u64,
-        level: larp_vk::Level,
-    ) -> Result<Arc<larp_vk::Structure>> {
-        let key = ViewKey::Structure(offset, matches!(level, larp_vk::Level::Top));
-        let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(Kept::Structure(s)) = views.get(&key) {
-            return Ok(s.clone());
-        }
-        let buffer = self
-            .buffer()
-            .ok_or_else(|| invalid("a ray-tracing structure in a texture"))?;
-        let size = buffer.size.saturating_sub(offset);
-        let s = Arc::new(
-            self.device
-                .check(larp_vk::Structure::new(buffer, offset, size, level))?,
-        );
-        views.insert(key, Kept::Structure(s.clone()));
-        Ok(s)
     }
 }
 
@@ -534,7 +499,7 @@ impl ID3D12Device {
             let Some((r, offset)) = self.0.buffer_at(location) else {
                 return Ok(null_view(false));
             };
-            let s = r.structure(offset, larp_vk::Level::Top)?;
+            let s = self.0.check(r.structure(offset, larp_vk::Level::Top))?;
             return Ok(Desc::View {
                 view: larp_vk::View::Structure(s.clone()),
                 uav: false,

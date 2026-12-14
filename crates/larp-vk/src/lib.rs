@@ -42,6 +42,7 @@ mod memory;
 mod pipeline;
 mod query;
 mod resolve;
+mod resource;
 mod root;
 mod sampler;
 pub mod sdk;
@@ -72,6 +73,7 @@ pub use pipeline::{
     VertexInput,
 };
 pub use query::{QueryHeap, QueryKind};
+pub use resource::{Memory, Resource};
 pub use root::{
     PIXEL_SHIFT, Pushed, RootLayout, RootShape, SHIFT_CBV, SHIFT_SAMPLER, SHIFT_SRV, SHIFT_UAV,
 };

@@ -12,14 +12,12 @@ use larp_vk::vk;
 
 use crate::com::*;
 use crate::own::*;
-use crate::resource::{self, Addresses, Inits, Place};
+use crate::resource::{self, Place};
 use crate::types::*;
 
 pub struct Device {
     common: Common,
     pub vk: Arc<larp_vk::Device>,
-    pub(crate) addresses: Addresses,
-    pub(crate) inits: Inits,
     /// What every submission waits for: the layouts of the textures made before it.
     pub(crate) init_fence: larp_vk::Fence,
     pub(crate) init_value: Mutex<u64>,
@@ -151,8 +149,8 @@ impl Device {
     }
 
     /// The buffer that holds GPU virtual address `address`, and the address's offset in it.
-    pub fn buffer_at(&self, address: u64) -> Option<(Arc<resource::Resource>, u64)> {
-        self.addresses.find(address)
+    pub fn buffer_at(&self, address: u64) -> Option<(Arc<larp_vk::Resource>, u64)> {
+        self.vk.buffer_at(address)
     }
 
     /// A static sampler of `desc` (made once per description).
@@ -374,8 +372,6 @@ pub fn make_device(vk: Arc<larp_vk::Device>) -> Result<ID3D12Device> {
     tracing::info!(device = %vk.name(), "D3D12 device on Vulkan");
     Ok(ID3D12Device(Arc::new(Device {
         common: Common::default(),
-        addresses: Addresses::default(),
-        inits: Inits::default(),
         init_fence,
         init_value: Mutex::new(0),
         layouts,
@@ -434,13 +430,6 @@ impl ID3D12Device {
     /// The `larp-vk` device.
     pub fn vk(&self) -> &Arc<larp_vk::Device> {
         &self.0.vk
-    }
-
-    /// The buffer that holds GPU virtual address `address`, and the offset in it.
-    pub fn buffer_at(&self, address: u64) -> Option<(ID3D12Resource, u64)> {
-        self.0
-            .buffer_at(address)
-            .map(|(r, o)| (ID3D12Resource(r.into()), o))
     }
 
     /// Not D3D12's: a texture of `desc` in `COMMON` placed in a piece of a heap of the device's

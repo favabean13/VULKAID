@@ -1,17 +1,13 @@
 //! Resources and heaps: buffers and textures on `larp-vk`'s memory.
 //!
-//! A buffer's GPU virtual address is its Vulkan device address; the device keeps every buffer
-//! by its address range ([`Addresses`]) so that what D3D12 binds by address (root views,
-//! vertex, index and indirect buffers, ray tracing's inputs) finds its buffer. A texture made
-//! here is in no layout yet: it is moved to `GENERAL` before the first lists that may use it
-//! run ([`Inits`]).
+//! Each is a [`larp_vk::Resource`], which the Vulkan device finds by address (a buffer) and
+//! moves to its first layout before lists use it (a texture), with what D3D12 says of it.
 
 #![allow(non_snake_case)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex};
 
 use larp_vk::vk;
 
@@ -67,28 +63,18 @@ impl ID3D12Heap {
     }
 }
 
-/// What a resource is on Vulkan.
-pub enum Memory {
-    Buffer(larp_vk::Buffer),
-    Image(larp_vk::Image),
-    /// A texture in a piece of the device's pooled heaps, given back when it goes
-    /// ([`ID3D12Device::CreatePooledTexture`]).
-    Pooled(larp_vk::PlacedImage),
-}
+pub use larp_vk::Memory;
 
-/// `ID3D12Resource`.
+/// `ID3D12Resource`: the Vulkan resource ([`larp_vk::Resource`]) and what D3D12 says of it.
 pub struct Resource {
     common: Common,
     pub(crate) device: Arc<Device>,
     pub(crate) desc: D3D12_RESOURCE_DESC1,
     pub(crate) heap_properties: D3D12_HEAP_PROPERTIES,
     pub(crate) heap_flags: D3D12_HEAP_FLAGS,
-    pub memory: Memory,
+    pub native: Arc<larp_vk::Resource>,
     /// The heap a placed resource is in, held as long as it.
     pub(crate) _heap: Option<ID3D12Heap>,
-    /// A buffer's address and its key among the device's addresses.
-    pub(crate) address: u64,
-    pub(crate) serial: u64,
     /// The Vulkan views made of it, by description (`crate::descriptor`).
     pub(crate) views: Mutex<HashMap<crate::descriptor::ViewKey, crate::descriptor::Kept>>,
     /// The buffer views `views` may hold before those no slot holds are retired
@@ -101,40 +87,21 @@ impl HasCommon for Resource {
         &self.common
     }
     fn named(&self, name: &str) {
-        match &self.memory {
-            Memory::Buffer(b) => self.device.vk.set_name(b.raw, name),
-            Memory::Image(i) => self.device.vk.set_name(i.raw, name),
-            Memory::Pooled(p) => self.device.vk.set_name(p.image.raw, name),
-        }
-    }
-}
-
-impl Drop for Resource {
-    fn drop(&mut self) {
-        if self.address != 0 {
-            self.device.addresses.remove(self.address, self.serial);
-        }
+        self.native.set_name(name);
     }
 }
 
 impl Resource {
     pub fn buffer(&self) -> Option<&larp_vk::Buffer> {
-        match &self.memory {
-            Memory::Buffer(b) => Some(b),
-            _ => None,
-        }
+        self.native.buffer()
     }
 
     pub fn texture(&self) -> Option<&dyn larp_vk::Texture> {
-        self.image().map(|i| i as &dyn larp_vk::Texture)
+        self.native.texture()
     }
 
     pub fn image(&self) -> Option<&larp_vk::Image> {
-        match &self.memory {
-            Memory::Buffer(_) => None,
-            Memory::Image(i) => Some(i),
-            Memory::Pooled(p) => Some(&p.image),
-        }
+        self.native.image()
     }
 
     pub(crate) fn desc0(&self) -> D3D12_RESOURCE_DESC {
@@ -175,7 +142,7 @@ impl ID3D12Resource {
     }
 
     pub unsafe fn GetGPUVirtualAddress(&self) -> u64 {
-        self.0.address
+        self.0.native.address
     }
 
     pub unsafe fn Map(
@@ -184,7 +151,7 @@ impl ID3D12Resource {
         _read: Option<*const D3D12_RANGE>,
         data: Option<*mut *mut c_void>,
     ) -> Result<()> {
-        let Memory::Buffer(b) = &self.0.memory else {
+        let Some(b) = self.0.buffer() else {
             return Err(invalid("Map of a texture"));
         };
         // SAFETY: the buffer's mapping, the caller's to use as D3D12 has it.
@@ -232,83 +199,15 @@ impl ID3D12Resource {
         self.0.texture()
     }
 
+    /// The Vulkan resource.
+    pub fn native(&self) -> &Arc<larp_vk::Resource> {
+        &self.0.native
+    }
+
     /// The Vulkan views kept for this resource's views (tests).
     #[doc(hidden)]
     pub fn views_kept(&self) -> usize {
         self.0.views.lock().unwrap_or_else(|e| e.into_inner()).len()
-    }
-}
-
-/// Every buffer of a device by its address range, for what D3D12 names by address.
-#[derive(Default)]
-pub(crate) struct Addresses {
-    map: RwLock<(BTreeMap<(u64, u64), (u64, Weak<Resource>)>, u64)>,
-    serial: AtomicU64,
-}
-
-impl Addresses {
-    /// A key for a buffer at `address` of `bytes` (inserted with [`Addresses::insert`]).
-    pub(crate) fn serial(&self) -> u64 {
-        self.serial.fetch_add(1, Ordering::Relaxed) + 1
-    }
-
-    pub(crate) fn insert(&self, resource: &Arc<Resource>) {
-        let bytes = resource.buffer().map_or(0, |b| b.size);
-        let mut m = self.map.write().unwrap_or_else(|e| e.into_inner());
-        m.0.insert(
-            (resource.address, resource.serial),
-            (resource.address + bytes, Arc::downgrade(resource)),
-        );
-        m.1 = m.1.max(bytes);
-    }
-
-    fn remove(&self, address: u64, serial: u64) {
-        let mut m = self.map.write().unwrap_or_else(|e| e.into_inner());
-        m.0.remove(&(address, serial));
-    }
-
-    /// The buffer that holds `address`, and the address's offset in it: the latest made of
-    /// those that do (aliases in one heap may share addresses).
-    pub(crate) fn find(&self, address: u64) -> Option<(Arc<Resource>, u64)> {
-        let m = self.map.read().unwrap_or_else(|e| e.into_inner());
-        let lowest = address.saturating_sub(m.1);
-        let mut best: Option<(u64, &Weak<Resource>, u64)> = None;
-        for (&(start, serial), (end, weak)) in m.0.range((lowest, 0)..=(address, u64::MAX)).rev() {
-            if address < *end && best.is_none_or(|(s, _, _)| serial > s) {
-                best = Some((serial, weak, start));
-            }
-        }
-        let (_, weak, start) = best?;
-        Some((weak.upgrade()?, address - start))
-    }
-}
-
-/// Textures made since lists last ran: moved from `UNDEFINED` to `GENERAL` before the next
-/// lists run on any queue, and every later submission waits for that.
-#[derive(Default)]
-pub(crate) struct Inits {
-    pub(crate) pending: Mutex<Vec<Weak<Resource>>>,
-}
-
-impl Inits {
-    pub(crate) fn add(&self, r: &Arc<Resource>) {
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(Arc::downgrade(r));
-    }
-
-    pub(crate) fn any(&self) -> bool {
-        !self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
-    }
-
-    pub(crate) fn take(&self) -> Vec<Arc<Resource>> {
-        let taken = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
-        taken.iter().filter_map(Weak::upgrade).collect()
     }
 }
 
@@ -471,28 +370,15 @@ pub(crate) fn make(
         }
         memory
     };
-    let address = match &memory {
-        Memory::Buffer(b) => b.address,
-        _ => 0,
-    };
-    let resource = Arc::new(Resource {
+    Ok(Arc::new(Resource {
         common: Common::default(),
         device: device.clone(),
         desc,
         heap_properties,
         heap_flags,
-        memory,
+        native: larp_vk::Resource::new(vkd, memory),
         _heap: heap,
-        address,
-        serial: device.addresses.serial(),
         views: Mutex::new(HashMap::new()),
         retire_at: std::sync::atomic::AtomicUsize::new(0),
-    });
-    if address != 0 {
-        device.addresses.insert(&resource);
-    }
-    if resource.texture().is_some() {
-        device.inits.add(&resource);
-    }
-    Ok(resource)
+    }))
 }

@@ -143,7 +143,7 @@ pub(crate) struct Rec {
     held: [usize; 2],
     /// The buffer the last address lookup found: its start, end and resource (most lookups of a
     /// draw are of one buffer).
-    last_buffer: Option<(u64, u64, std::sync::Weak<Resource>)>,
+    last_buffer: Option<(u64, u64, std::sync::Weak<larp_vk::Resource>)>,
 }
 
 // SAFETY: the list's objects are used under its lock.
@@ -298,7 +298,7 @@ impl Rec {
     }
 
     /// The buffer at address `va`, and the offset there.
-    fn buffer_at(&mut self, device: &Device, va: u64) -> Option<(Arc<Resource>, u64)> {
+    fn buffer_at(&mut self, device: &Device, va: u64) -> Option<(Arc<larp_vk::Resource>, u64)> {
         buffer_at(device, &mut self.last_buffer, va)
     }
 
@@ -475,7 +475,7 @@ impl Rec {
 struct Resolver<'a> {
     device: &'a Device,
     ring: &'a mut Ring,
-    last_buffer: &'a mut Option<(u64, u64, std::sync::Weak<Resource>)>,
+    last_buffer: &'a mut Option<(u64, u64, std::sync::Weak<larp_vk::Resource>)>,
     pipeline: &'a crate::com::Common,
 }
 
@@ -508,9 +508,7 @@ impl larp_vk::Resolve for Resolver<'_> {
         };
         Ok(match ty {
             vk::DescriptorType::ACCELERATION_STRUCTURE_KHR => {
-                let s = r
-                    .structure(offset, larp_vk::Level::Top)
-                    .map_err(|e| larp_vk::Error::Other(e.to_string()))?;
+                let s = r.structure(offset, larp_vk::Level::Top)?;
                 Pushed::Structure(s.raw, s.address)
             }
             vk::DescriptorType::UNIFORM_BUFFER => Pushed::Buffer {
@@ -540,9 +538,9 @@ impl larp_vk::Resolve for Resolver<'_> {
 /// lookups of a draw are of one buffer).
 fn buffer_at(
     device: &Device,
-    last: &mut Option<(u64, u64, std::sync::Weak<Resource>)>,
+    last: &mut Option<(u64, u64, std::sync::Weak<larp_vk::Resource>)>,
     va: u64,
-) -> Option<(Arc<Resource>, u64)> {
+) -> Option<(Arc<larp_vk::Resource>, u64)> {
     // (held weakly: a list holds no reference to what it names, as on D3D12, where the layer
     // counts a buffer's references to know nothing else has it)
     if let Some((start, end, r)) = last
@@ -1235,7 +1233,7 @@ impl ID3D12GraphicsCommandList {
         self.0.record("IASetVertexBuffers", |rec, device| {
             let views = views.unwrap_or(&[]);
             let views = &views[..views.len().min(SLOTS)];
-            let mut found: [Option<(Arc<Resource>, u64, u64, u64)>; SLOTS] =
+            let mut found: [Option<(Arc<larp_vk::Resource>, u64, u64, u64)>; SLOTS] =
                 [const { None }; SLOTS];
             for (f, v) in found.iter_mut().zip(views) {
                 if v.BufferLocation != 0
@@ -1766,10 +1764,10 @@ impl ID3D12GraphicsCommandList {
                         .ok_or_else(|| invalid("no buffer at a structure's address"))
                 };
                 let (dest, offset) = at(rec, d.DestAccelerationStructureData)?;
-                let to = dest.structure(offset, level)?;
+                let to = device.check(dest.structure(offset, level))?;
                 let from = if d.SourceAccelerationStructureData != 0 {
                     let (r, o) = at(rec, d.SourceAccelerationStructureData)?;
-                    Some(r.structure(o, level)?)
+                    Some(device.check(r.structure(o, level))?)
                 } else {
                     None
                 };
@@ -1823,7 +1821,7 @@ impl ID3D12GraphicsCommandList {
                 let (tr, to_offset) = rec
                     .buffer_at(device, to)
                     .ok_or_else(|| invalid("no buffer for the copy"))?;
-                let dest = tr.structure(to_offset, source.level)?;
+                let dest = device.check(tr.structure(to_offset, source.level))?;
                 device.check(rec.vk()?.copy_structure(&dest, &source, mode))
             });
     }

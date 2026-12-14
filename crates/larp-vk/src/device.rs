@@ -260,6 +260,8 @@ pub struct Device {
     /// The description of each sampler made, by its handle (descriptors in a heap are written
     /// from descriptions).
     pub(crate) sampler_descs: Mutex<std::collections::HashMap<vk::Sampler, crate::SamplerDesc>>,
+    /// Buffers by address and textures not yet in their layout (`crate::resource`).
+    pub(crate) resources: crate::resource::Registry,
     pub(crate) count_dispatch: Mutex<Option<crate::indirect::CountDispatch>>,
     debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     /// Debug labels and object names, where the instance has `VK_EXT_debug_utils`.
@@ -995,6 +997,7 @@ impl Device {
                     pipeline_cache,
                     samplers: Mutex::default(),
                     sampler_descs: Mutex::default(),
+                    resources: Default::default(),
                     count_dispatch: Mutex::default(),
                     debug,
                     labels,

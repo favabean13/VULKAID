@@ -88,7 +88,7 @@ impl Queue {
         // undefined) and always comes: carried with the title's `Wait`s, a batch on another
         // queue that waits for it would wait for those too, and a queue whose later batch
         // signals what they wait for would wait for itself (a stall with no list running).
-        let pending = device.inits.take();
+        let pending = device.vk.take_new_textures();
         let mut init_signal = None;
         if !pending.is_empty() {
             let done = device.check(self.timeline.completed())?;
@@ -160,7 +160,7 @@ impl Queue {
     /// first layouts) is submitted: what a present waits for.
     pub(crate) fn flushed(&self) -> Result<u64> {
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.waits.is_empty() && !self.device.inits.any() {
+        if s.waits.is_empty() && !self.device.vk.has_new_textures() {
             return Ok(s.value);
         }
         drop(s);

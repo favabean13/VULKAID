@@ -512,6 +512,23 @@ first moved onto unchanged, goes away in steps, each built, tested and played:
      there is no room past it, and every slot starts as a default sampler); each embedded static
      sampler has one create info for the device's life; and a vertex or geometry program gets an
      output, never written, at each location a pixel program reads that it writes none of.
+   - The rest, in this order, each step built, tested and played; `larp-d3d` is deleted last:
+     1. *Done:* a resource is a `larp_vk::Resource` (`resource.rs`: the buffer, image or pooled
+        image, its ray-tracing structures), which the Vulkan device finds by address
+        (`Device::buffer_at`) and lists for its first layout (`Device::take_new_textures`);
+        `larp-d3d`'s `ID3D12Resource` holds one (`native`) with what D3D12 says of it.
+     2. Copies, clears, resolves, queries and ray-tracing builds recorded on the Vulkan list
+        from native resources.
+     3. Descriptors written from native resources.
+     4. A resource's description, address and mapping read from the native resource and
+        `larp-gpu`'s own records of the title's descriptions.
+     5. Resources and heaps made natively: `larp-gpu` holds `Arc<larp_vk::Resource>`, no
+        `ID3D12Resource`.
+     6. Command lists owned by `larp-gpu` (the Vulkan list and its root binder).
+     7. Queues, fences and submission (with the first-layout batches).
+     8. Root signatures, pipelines and descriptor heaps.
+     9. The swap chain, the menu and the SDKs.
+     10. `larp-d3d` deleted, its tests moved to `larp-vk` and `larp-gpu`.
 5. Then the per-draw cost that remains, which is `larp-gpu`'s own: its work for the title's
    state (tables, title memory checks, tracking), which any design has. Measured first with its
    breakdown (`LARP_PAR_PARTS=1`, `series-s-profile.cmd`) on the title, then cut where the time
