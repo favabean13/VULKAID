@@ -162,12 +162,12 @@ if ($Validation) {
 # -Capture: pictures of the frames in logs\capture (each 8th in the world, every 16th before it), and
 # on F5 every target the next frame draws to, with its operations.
 if ($Capture) {
-    $capture = Join-Path $here 'logs\capture'
-    if (Test-Path $capture) { Remove-Item -Recurse -Force $capture }
-    New-Item -ItemType Directory -Force $capture | Out-Null
-    $env:LARP_CAPTURE = $capture
+    $captureDir = Join-Path $here 'logs\capture'
+    if (Test-Path $captureDir) { Remove-Item -Recurse -Force $captureDir }
+    New-Item -ItemType Directory -Force $captureDir | Out-Null
+    $env:LARP_CAPTURE = $captureDir
     $env:LARP_CAPTURE_WORLD = '1'
-    Write-Host "capture: on, to $capture; press F5 in the world to save every target of a frame"
+    Write-Host "capture: on, to $captureDir; press F5 in the world to save every target of a frame"
 }
 # -TextMenu: the F9 panel and the F10 menu drawn as the layer's text panels, not with Dear ImGui.
 if ($TextMenu) {
