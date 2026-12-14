@@ -95,6 +95,7 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
+use crate::pso::{Pso, Root};
 use crate::rec::Pass as _;
 use crate::res::D3d as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -3616,8 +3617,8 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
 
 /// A compute pass of ours.
 struct Pass {
-    root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
+    root: Root,
+    pso: Pso,
 }
 
 impl Pass {
@@ -3657,8 +3658,7 @@ fn pass(device: &ID3D12Device, what: &str, module: &str, shape: &RootShape) -> O
     // SAFETY: the blob's own bytes; the root signature outlives the call.
     let pso = unsafe {
         let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        device.par_made(7).CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
+        crate::pso::Pso::compute(device.par_made(7), &root, &D3D12_COMPUTE_PIPELINE_STATE_DESC {
             CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
             ..Default::default()
         })

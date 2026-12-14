@@ -193,29 +193,6 @@ pub fn sampler_desc(d: &D3D12_SAMPLER_DESC) -> larp_vk::SamplerDesc {
     }
 }
 
-/// A static sampler's description as a sampler's.
-pub(crate) fn static_sampler_desc(s: &D3D12_STATIC_SAMPLER_DESC) -> larp_vk::SamplerDesc {
-    let border = match s.BorderColor.0 {
-        1 | 3 => [0.0, 0.0, 0.0, 1.0],
-        2 | 4 => [1.0, 1.0, 1.0, 1.0],
-        _ => [0.0; 4],
-    };
-    larp_vk::SamplerDesc {
-        filter: s.Filter.0 as u32,
-        address: [
-            s.AddressU.0 as u32,
-            s.AddressV.0 as u32,
-            s.AddressW.0 as u32,
-        ],
-        mip_lod_bias: s.MipLODBias,
-        max_anisotropy: s.MaxAnisotropy,
-        comparison: s.ComparisonFunc.0 as u32,
-        border,
-        min_lod: s.MinLOD,
-        max_lod: s.MaxLOD,
-    }
-}
-
 use larp_vk::TexView;
 
 /// The resource of a parameter, as a resource.
@@ -336,7 +313,7 @@ impl ID3D12Device {
     ) {
         // SAFETY: the caller's description.
         let d = sampler_desc(unsafe { &*desc });
-        match self.0.static_sampler(&d) {
+        match self.0.check(self.0.vk.sampler(&d)) {
             // SAFETY: the caller's handle.
             Ok(s) => unsafe { write(at, Desc::Sampler(s)) },
             Err(e) => tracing::warn!(error = %e, "CreateSampler: refused"),

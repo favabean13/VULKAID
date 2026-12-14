@@ -25,6 +25,7 @@
 //! Not read in the title: the blend its own one-plane path uses for the
 //! same picture.
 
+use crate::pso::{Pso, Root};
 use crate::rec::Pass as _;
 use crate::res::D3d as _;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -84,10 +85,10 @@ struct Pass {
     gpu: u64,
     step: u32,
     next: AtomicU32,
-    root: ID3D12RootSignature,
+    root: Root,
     /// The root signature of the composite (two views in its table), made at its first use.
-    composite_root: OnceLock<Option<ID3D12RootSignature>>,
-    made: Mutex<Vec<(i32, Paint, Option<ID3D12PipelineState>)>>,
+    composite_root: OnceLock<Option<Root>>,
+    made: Mutex<Vec<(i32, Paint, Option<Pso>)>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -134,7 +135,7 @@ impl Pass {
     }
 
     /// The root signature: a table of `descriptors` plane views (t0 on), three constants, the sampler.
-    fn make_root(device: &ID3D12Device, descriptors: u32) -> windows::core::Result<ID3D12RootSignature> {
+    fn make_root(device: &ID3D12Device, descriptors: u32) -> windows::core::Result<Root> {
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
             NumDescriptors: descriptors,
@@ -188,13 +189,13 @@ impl Pass {
             D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
             let blob = blob.ok_or_else(windows::core::Error::empty)?;
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-            device.par_made(9).CreateRootSignature(0, bytes)
+            crate::pso::root(device.par_made(9), bytes)
         }
     }
 
     /// The root signature `paint` draws with; `None` if the composite's could not be made (the two
     /// draws are used then).
-    fn root(&self, device: &ID3D12Device, paint: Paint) -> Option<&ID3D12RootSignature> {
+    fn root(&self, device: &ID3D12Device, paint: Paint) -> Option<&Root> {
         if paint != Paint::Composite {
             return Some(&self.root);
         }
@@ -210,7 +211,7 @@ impl Pass {
     }
 
     /// The pipeline that draws `paint` into a target of `format`.
-    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, paint: Paint, root: &ID3D12RootSignature) -> Option<ID3D12PipelineState> {
+    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, paint: Paint, root: &Root) -> Option<Pso> {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, paint)) {
             return pipeline.clone();
@@ -226,7 +227,7 @@ impl Pass {
         pipeline
     }
 
-    fn make(device: &ID3D12Device, format: DXGI_FORMAT, paint: Paint, root: &ID3D12RootSignature) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(device: &ID3D12Device, format: DXGI_FORMAT, paint: Paint, root: &Root) -> windows::core::Result<Pso> {
         let vs = crate::host::program("planes.corner")?;
         let ps = crate::host::program(if paint == Paint::Composite { "planes.composite" } else { "planes.texel" })?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
@@ -248,7 +249,6 @@ impl Pass {
         // SAFETY: the description points at live data through the call.
         unsafe {
             let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(root),
                 VS: code(&vs[..]),
                 PS: code(&ps[..]),
                 BlendState: blending,
@@ -265,7 +265,7 @@ impl Pass {
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 ..Default::default()
             };
-            device.par_made(7).CreateGraphicsPipelineState(&desc)
+            Pso::graphics(device.par_made(7), root, &desc)
         }
     }
 }

@@ -1,6 +1,6 @@
 //! Pipeline states, from SPIR-V programs: compute, graphics (`D3D12_GRAPHICS_PIPELINE_STATE_DESC`)
 //! and pipeline-state streams (mesh pipelines). The root signature is matched to what the
-//! programs bind when the pipeline is made ([`crate::root::Signature::layout`]), so binding one
+//! programs bind when the pipeline is made ([`larp_vk::RootSignature::layout`]), so binding one
 //! on a list costs a lookup of nothing.
 
 #![allow(non_snake_case)]
@@ -13,17 +13,21 @@ use crate::com::*;
 use crate::device::Device;
 use crate::hand::*;
 use crate::own::*;
-use crate::reflect::{self, Bound};
-use crate::root::Layout;
 use crate::types::*;
+use larp_vk::reflect::{self, Bound};
+
+/// A pipeline made from D3D12's description: the Vulkan pipeline and where its root arguments go.
+pub struct Native {
+    pub vk: larp_vk::Pipeline,
+    pub layout: Arc<larp_vk::SignatureLayout>,
+    /// Vertex buffer slots' strides come from the list (`IASetVertexBuffers`), as D3D12's do.
+    pub compute: bool,
+}
 
 pub struct State {
     pub(crate) common: Common,
     pub(crate) device: Arc<Device>,
-    pub(crate) layout: Arc<Layout>,
-    pub(crate) vk: larp_vk::Pipeline,
-    /// Vertex buffer slots' strides come from the list (`IASetVertexBuffers`), as D3D12's do.
-    pub(crate) compute: bool,
+    pub(crate) native: Native,
 }
 
 impl HasCommon for State {
@@ -32,7 +36,7 @@ impl HasCommon for State {
     }
 
     fn named(&self, name: &str) {
-        self.device.vk.name_pipeline(self.vk.raw, name);
+        self.device.vk.name_pipeline(self.native.vk.raw, name);
     }
 }
 
@@ -78,6 +82,7 @@ fn typed(dxgi: DXGI_FORMAT) -> vk::Format {
 /// A graphics pipeline's state, read from either form of description.
 #[derive(Default)]
 struct Graphics {
+    /// The stream's root signature (a description's is the caller's to give).
     root: Option<ID3D12RootSignature>,
     vs: Option<Vec<u32>>,
     ps: Option<Vec<u32>>,
@@ -175,7 +180,7 @@ impl Graphics {
     /// The description's pointers alive.
     unsafe fn from_desc(d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC) -> Result<Self> {
         Ok(Self {
-            root: (*d.pRootSignature).clone(),
+            root: None,
             vs: spirv(&d.VS)?,
             ps: spirv(&d.PS)?,
             gs: spirv(&d.GS)?,
@@ -221,7 +226,7 @@ impl Graphics {
 
     fn vk_desc<'a>(
         &'a self,
-        device: &Device,
+        device: &larp_vk::Device,
         inputs: &'a [larp_vk::VertexInput],
         targets: &'a [vk::Format],
     ) -> larp_vk::GraphicsDesc<'a> {
@@ -257,7 +262,7 @@ impl Graphics {
         let depth_format = if self.dsv.0 == 0 {
             vk::Format::UNDEFINED
         } else {
-            larp_vk::format::depth(&device.vk, self.dsv.0 as u32).unwrap_or(vk::Format::UNDEFINED)
+            larp_vk::format::depth(device, self.dsv.0 as u32).unwrap_or(vk::Format::UNDEFINED)
         };
         larp_vk::GraphicsDesc {
             vertex: code(&self.vs),
@@ -317,60 +322,112 @@ impl Graphics {
         out
     }
 
-    fn make(self, device: &Arc<Device>) -> Result<State> {
+    fn make(self, lanes: &larp_vk::Lanes, root: &larp_vk::RootSignature) -> Result<Native> {
         if self.tess {
             return Err(invalid("hull and domain programs are not supported"));
         }
         if self.amplification {
             return Err(invalid("amplification programs are not supported"));
         }
-        let root = self
-            .root
-            .clone()
-            .ok_or_else(|| invalid("no root signature"))?;
         let programs = [&self.vs, &self.gs, &self.ms, &self.ps];
         let bound = merged(programs.iter().filter_map(|p| p.as_deref()))?;
-        let layout = root.0.layout(&bound)?;
+        let layout = lanes.check(root.layout(&bound)).map_err(vk)?;
         let inputs = self.inputs();
         let n = (self.targets.NumRenderTargets as usize).min(8);
         let targets: Vec<vk::Format> = self.targets.RTFormats[..n]
             .iter()
             .map(|&f| typed(f))
             .collect();
+        let device = lanes.device();
         let desc = self.vk_desc(device, &inputs, &targets);
-        let vk = device.check(larp_vk::Pipeline::graphics(&device.vk, &layout.vk, &desc))?;
-        Ok(State {
-            common: Common::default(),
-            device: device.clone(),
-            layout,
+        let vk = lanes
+            .check(larp_vk::Pipeline::graphics(device, &layout.vk, &desc))
+            .map_err(vk)?;
+        Ok(Native {
             vk,
+            layout,
             compute: false,
         })
     }
 }
 
 fn compute(
-    device: &Arc<Device>,
-    root: Option<ID3D12RootSignature>,
+    lanes: &larp_vk::Lanes,
+    root: &larp_vk::RootSignature,
     cs: Option<Vec<u32>>,
-) -> Result<State> {
-    let root = root.ok_or_else(|| invalid("no root signature"))?;
+) -> Result<Native> {
     let cs = cs.ok_or_else(|| invalid("no compute program"))?;
     let bound = merged([cs.as_slice()])?;
-    let layout = root.0.layout(&bound)?;
-    let vk = device.check(larp_vk::Pipeline::compute(
-        &device.vk,
-        &layout.vk,
-        &cs,
-        reflect::wave_size(&cs),
-    ))?;
-    Ok(State {
-        common: Common::default(),
-        device: device.clone(),
-        layout,
+    let layout = lanes.check(root.layout(&bound)).map_err(vk)?;
+    let vk = lanes
+        .check(larp_vk::Pipeline::compute(
+            lanes.device(),
+            &layout.vk,
+            &cs,
+            reflect::wave_size(&cs),
+        ))
+        .map_err(vk)?;
+    Ok(Native {
         vk,
+        layout,
         compute: true,
     })
+}
+
+/// A compute pipeline of `root` (the description's `pRootSignature` is not read).
+///
+/// # Safety
+/// The description's program alive.
+pub unsafe fn native_compute(
+    lanes: &larp_vk::Lanes,
+    root: &larp_vk::RootSignature,
+    d: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
+) -> Result<Native> {
+    lanes.alive().map_err(vk)?;
+    compute(lanes, root, spirv(&d.CS)?)
+}
+
+/// A graphics pipeline of `root` (the description's `pRootSignature` is not read).
+///
+/// # Safety
+/// The description's pointers alive.
+pub unsafe fn native_graphics(
+    lanes: &larp_vk::Lanes,
+    root: &larp_vk::RootSignature,
+    d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+) -> Result<Native> {
+    lanes.alive().map_err(vk)?;
+    // SAFETY: the caller's.
+    unsafe { Graphics::from_desc(d) }?.make(lanes, root)
+}
+
+/// A pipeline of a stream, of `root` (a root signature subobject's is not read: it must be null).
+///
+/// # Safety
+/// The stream's bytes and the pointers in them alive.
+pub unsafe fn native_stream(
+    lanes: &larp_vk::Lanes,
+    root: &larp_vk::RootSignature,
+    d: &D3D12_PIPELINE_STATE_STREAM_DESC,
+) -> Result<Native> {
+    lanes.alive().map_err(vk)?;
+    // SAFETY: the caller's.
+    let (g, cs) = unsafe { stream(d) }?;
+    if g.root.is_some() {
+        return Err(invalid("a stream of a native root signature names another"));
+    }
+    if cs.is_some() {
+        compute(lanes, root, cs)
+    } else {
+        g.make(lanes, root)
+    }
+}
+
+/// The root signature a description names.
+fn root_of(root: &Option<ID3D12RootSignature>) -> Result<&larp_vk::RootSignature> {
+    root.as_ref()
+        .map(|r| &*r.0.native)
+        .ok_or_else(|| invalid("no root signature"))
 }
 
 /// A stream subobject's description: its alignment and bytes.
@@ -482,27 +539,36 @@ unsafe fn stream(d: &D3D12_PIPELINE_STATE_STREAM_DESC) -> Result<(Graphics, Opti
 }
 
 impl ID3D12Device {
+    fn state(&self, native: Native) -> State {
+        State {
+            common: Common::default(),
+            device: Arc::clone(&self.0.lent()),
+            native,
+        }
+    }
+
     pub unsafe fn CreateComputePipelineState<T: Interface>(
         &self,
         pdesc: *const D3D12_COMPUTE_PIPELINE_STATE_DESC,
     ) -> Result<T> {
-        self.0.alive()?;
         // SAFETY: the caller's description.
         let d = unsafe { pdesc.as_ref() }.ok_or_else(|| invalid("no description"))?;
-        let state = compute(&self.0.lent(), (*d.pRootSignature).clone(), spirv(&d.CS)?)?;
-        ID3D12PipelineState(Arc::new(state).into()).cast()
+        let root = root_of(&d.pRootSignature)?;
+        // SAFETY: as above.
+        let native = unsafe { native_compute(&self.0.lanes, root, d) }?;
+        ID3D12PipelineState(Arc::new(self.state(native)).into()).cast()
     }
 
     pub unsafe fn CreateGraphicsPipelineState<T: Interface>(
         &self,
         pdesc: *const D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     ) -> Result<T> {
-        self.0.alive()?;
         // SAFETY: the caller's description.
         let d = unsafe { pdesc.as_ref() }.ok_or_else(|| invalid("no description"))?;
+        let root = root_of(&d.pRootSignature)?;
         // SAFETY: as above.
-        let state = unsafe { Graphics::from_desc(d) }?.make(&self.0.lent())?;
-        ID3D12PipelineState(Arc::new(state).into()).cast()
+        let native = unsafe { native_graphics(&self.0.lanes, root, d) }?;
+        ID3D12PipelineState(Arc::new(self.state(native)).into()).cast()
     }
 
     pub unsafe fn CreatePipelineState<T: Interface>(
@@ -514,19 +580,23 @@ impl ID3D12Device {
         let d = unsafe { pdesc.as_ref() }.ok_or_else(|| invalid("no description"))?;
         // SAFETY: as above.
         let (g, cs) = unsafe { stream(d) }?;
-        let state = if cs.is_some() {
-            compute(&self.0.lent(), g.root, cs)?
+        let root = g.root.clone();
+        let root = root_of(&root)?;
+        let lanes = &self.0.lanes;
+        let native = if cs.is_some() {
+            compute(lanes, root, cs)?
         } else {
-            g.make(&self.0.lent())?
+            g.make(lanes, root)?
         };
-        ID3D12PipelineState(Arc::new(state).into()).cast()
+        ID3D12PipelineState(Arc::new(self.state(native)).into()).cast()
     }
 }
 
 impl ID3D12PipelineState {
     /// Not D3D12's: the Vulkan pipeline, where its root arguments go, and whether it computes.
     pub fn native(&self) -> (&larp_vk::Pipeline, &Arc<larp_vk::RootMap>, bool) {
-        (&self.0.vk, &self.0.layout.map, self.0.compute)
+        let n = &self.0.native;
+        (&n.vk, &n.layout.map, n.compute)
     }
 
     /// Not D3D12's: its name (`SetName`).

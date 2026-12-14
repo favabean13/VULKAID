@@ -17,6 +17,7 @@
 //! - The list of the title's creations (`created`) is appended to by the writer (at most every
 //!   20 s, from the sweep), and at the end.
 
+use crate::pso::Pso;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -24,7 +25,6 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use larp_d3d::*;
 
 /// The cache's folder for pipelines: the cache and its names, and the lists of the title's
 /// creations (`super::created`) beside them.
@@ -275,8 +275,8 @@ static SAVED_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn pipeline(
     name: &str,
     kind: &str,
-    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
-) -> windows::core::Result<ID3D12PipelineState> {
+    create: impl FnOnce() -> windows::core::Result<Pso>,
+) -> windows::core::Result<Pso> {
     let held = known().contains(name);
     if held && WARMING.get().0 && kind != "compute" {
         WARMING.set((true, true));
@@ -299,8 +299,7 @@ pub(crate) fn pipeline(
     // Its programs, by hash: the breadcrumbs name the draws and dispatches it runs.
     let label = label_now();
     if !label.is_empty() {
-        // SAFETY: a live pipeline state.
-        let _ = unsafe { pso.SetName(&label) };
+        pso.set_name(&label);
     }
     MADE.fetch_add(1, Relaxed);
     if held {

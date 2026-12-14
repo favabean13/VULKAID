@@ -34,14 +34,15 @@
 //! one-dimensional mesh dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
+use crate::pso::{Pso, Root};
 use crate::rec::Pass as _;
 use larp_d3d::*;
 
 use crate::host::{HostList, host};
 
 struct Clamp {
-    root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
+    root: Root,
+    pso: Pso,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -75,8 +76,7 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
     unsafe {
         let bytes =
             std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        let pso = device.par_made(7).CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
+        let pso = crate::pso::Pso::compute(device.par_made(7), &root, &D3D12_COMPUTE_PIPELINE_STATE_DESC {
             CS: D3D12_SHADER_BYTECODE {
                 pShaderBytecode: bytes.as_ptr().cast(),
                 BytecodeLength: bytes.len(),
@@ -88,7 +88,7 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 }
 
 /// Constants b0 (six words), SRVs t0..t1, and UAVs u0..u1.
-fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+fn root_signature(device: &ID3D12Device) -> windows::core::Result<Root> {
     crate::host::root_signature_from_params(
         device,
         &[

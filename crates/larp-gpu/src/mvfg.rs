@@ -20,6 +20,7 @@
 //! [`interface`] is a pass of the same shader for any generator given the title's picture without its interface
 //! ([`crate::hudless`]): it puts the interface back, unmoved, over the frames generated from such pictures.
 
+use crate::pso::{Pso, Root};
 use crate::rec::Pass as _;
 use crate::res::D3d as _;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -157,8 +158,8 @@ pub(crate) struct Frame<'a> {
 
 /// The root signature, the pipelines and the heap, made once for the run.
 struct Shared {
-    root: ID3D12RootSignature,
-    pipelines: Vec<ID3D12PipelineState>,
+    root: Root,
+    pipelines: Vec<Pso>,
     views: ID3D12DescriptorHeap,
     cpu: usize,
     gpu: u64,
@@ -230,8 +231,8 @@ impl Shared {
                 .map_err(|e| format!("its root signature ({e})"))?;
             let blob = blob.ok_or("its root signature (no blob)")?;
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-            let root: ID3D12RootSignature =
-                device.CreateRootSignature(0, bytes).map_err(|e| format!("its root signature ({e})"))?;
+            let root: Root =
+                crate::pso::root(device, bytes).map_err(|e| format!("its root signature ({e})"))?;
             let views: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
@@ -249,8 +250,7 @@ impl Shared {
                 .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
             // SAFETY: the description points at the live code and root signature through the call.
             let pso = unsafe {
-                device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&root),
+                crate::pso::Pso::compute(device, &root, &D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
                     ..Default::default()
                 })

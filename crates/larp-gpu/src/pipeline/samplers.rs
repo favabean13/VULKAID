@@ -20,6 +20,7 @@
 //! The same idea as Darner's static sampler order (TrustNo1/Darner,
 //! GPL-3.0-or-later) and its Wine version in larpcity/larp #1008.
 
+use crate::pso::Root;
 use std::sync::{Mutex, OnceLock};
 
 use larp_shader::emit::StaticSampler;
@@ -65,7 +66,7 @@ const TITLE: [Words; 25] = [
 /// driver keeps the places.
 struct Made {
     samplers: Vec<Words>,
-    _roots: Vec<ID3D12RootSignature>,
+    _roots: Vec<Root>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; these are only held.
@@ -160,7 +161,7 @@ fn words(s: &StaticSampler) -> Words {
 }
 
 /// A root signature with the one static sampler `w`.
-fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12RootSignature> {
+fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<Root> {
     let sampler = D3D12_STATIC_SAMPLER_DESC {
         Filter: D3D12_FILTER(w[0] as i32),
         AddressU: D3D12_TEXTURE_ADDRESS_MODE(w[1] as i32),
@@ -184,7 +185,7 @@ fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12Ro
         D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        device.CreateRootSignature(0, bytes)
+        crate::pso::root(device, bytes)
     }
 }
 

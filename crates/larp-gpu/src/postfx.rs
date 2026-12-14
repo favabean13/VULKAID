@@ -53,6 +53,7 @@
 //! read or draw) is said once and gives the pass up for the run: the
 //! picture stays as the title made it.
 
+use crate::pso::{Pso, Root};
 use crate::rec::Pass as _;
 use crate::res::D3d as _;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -223,8 +224,8 @@ struct Pass {
     gpu: u64,
     step: u32,
     next: AtomicU32,
-    root: ID3D12RootSignature,
-    made: Mutex<Vec<(i32, Option<ID3D12PipelineState>)>>,
+    root: Root,
+    made: Mutex<Vec<(i32, Option<Pso>)>>,
     copy: Mutex<Option<crate::res::Res>>,
 }
 
@@ -274,7 +275,7 @@ impl Pass {
             D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
             let blob = blob.ok_or_else(windows::core::Error::empty)?;
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+            let root: Root = crate::pso::root(device, bytes)?;
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
                 NumDescriptors: VIEWS,
@@ -295,7 +296,7 @@ impl Pass {
     }
 
     /// The pipeline that draws into a target of `format`.
-    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
+    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT) -> Option<Pso> {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, pipeline)) = made.iter().find(|m| m.0 == format.0) {
             return pipeline.clone();
@@ -305,7 +306,7 @@ impl Pass {
         pipeline
     }
 
-    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<Pso> {
         let vs = crate::host::program("postfx.vs")?;
         let ps = crate::host::program("postfx.ps")?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
@@ -315,8 +316,7 @@ impl Pass {
         targets[0] = format;
         // SAFETY: the description points at live data through the call.
         unsafe {
-            device.CreateGraphicsPipelineState(&D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&self.root),
+            crate::pso::Pso::graphics(device, &self.root, &D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 VS: code(&vs[..]),
                 PS: code(&ps[..]),
                 BlendState: blending,

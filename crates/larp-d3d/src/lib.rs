@@ -38,7 +38,7 @@ pub mod list;
 pub mod pipeline;
 pub mod query;
 pub mod queue;
-pub mod reflect;
+pub use larp_vk::reflect;
 pub mod resource;
 pub mod root;
 

@@ -8,6 +8,7 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
+use crate::pso::Pso;
 use crate::res::D3d as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -17,7 +18,6 @@ use crate::askwhy::{Ask, Who};
 use crate::descriptor::View;
 use larp_d3d::RECT;
 use larp_d3d::*;
-use larp_d3d::Interface;
 
 use crate::host::HostList;
 use crate::object::This;
@@ -2033,8 +2033,8 @@ struct Sent {
 struct Pending {
     heaps: Option<Vec<ID3D12DescriptorHeap>>,
     /// Per bind point (graphics, compute).
-    roots: [Option<ID3D12RootSignature>; 2],
-    pipelines: [Option<ID3D12PipelineState>; 2],
+    roots: [Option<crate::pso::Root>; 2],
+    pipelines: [Option<Pso>; 2],
     /// (compute, parameter, kind, address or handle)
     args: Vec<(bool, u32, Arg, u64)>,
     /// (compute, parameter, first of `words`, count)
@@ -2055,7 +2055,7 @@ impl Pending {
 
 impl Sent {
     /// `root` set at the bind point: what was pending for the one before is not.
-    fn root_signature(&mut self, compute: bool, root: &ID3D12RootSignature) {
+    fn root_signature(&mut self, compute: bool, root: &crate::pso::Root) {
         let p = &mut self.pending;
         p.roots[usize::from(compute)] = Some(root.clone());
         p.args.retain(|a| a.0 != compute);
@@ -3640,7 +3640,7 @@ impl State {
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
-        let root = p.root.as_raw() as usize;
+        let root = std::sync::Arc::as_ptr(&p.root) as usize;
         if self.host_roots[usize::from(compute)] != root {
             self.sent.root_signature(compute, &p.root);
             self.host_roots[usize::from(compute)] = root;
@@ -3669,8 +3669,8 @@ impl State {
             if !told {
                 list.used_pipeline(&p.name);
                 // The title may release the pipeline before it submits the list.
-                list.keep(&p.pso);
-                list.keep(&p.root);
+                list.keep_pso(&p.pso);
+                list.keep_root(&p.root);
             }
         }
         for stage in &p.stages {
@@ -7646,7 +7646,7 @@ fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature>
     let result = unsafe {
         crate::host::host()?.device.par_made(9).CreateCommandSignature(
             &desc,
-            None::<&ID3D12RootSignature>,
+            None::<&larp_d3d::ID3D12RootSignature>,
             &mut signature,
         )
     };

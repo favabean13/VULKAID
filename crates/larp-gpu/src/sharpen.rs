@@ -46,6 +46,7 @@
 //! sample or store) is said once and gives the pass up for the run: the
 //! picture stays as DLSS made it.
 
+use crate::pso::{Pso, Root};
 use crate::rec::Pass as _;
 use crate::res::D3d as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -188,8 +189,8 @@ struct Pass {
     gpu: u64,
     step: u32,
     next: AtomicU32,
-    root: ID3D12RootSignature,
-    pipelines: [OnceLock<Option<ID3D12PipelineState>>; 2],
+    root: Root,
+    pipelines: [OnceLock<Option<Pso>>; 2],
     copy: Mutex<Option<crate::res::Res>>,
 }
 
@@ -257,7 +258,7 @@ impl Pass {
             D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
             let blob = blob.ok_or_else(windows::core::Error::empty)?;
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-            let root: ID3D12RootSignature = device.par_made(9).CreateRootSignature(0, bytes)?;
+            let root: Root = crate::pso::root(device.par_made(9), bytes)?;
             let views: ID3D12DescriptorHeap = device.par_made(6).CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
                 NumDescriptors: VIEWS,
@@ -278,7 +279,7 @@ impl Pass {
     }
 
     /// The pipeline of the linear HDR mode (`hdr`) or the SDR one.
-    fn pipeline(&self, device: &ID3D12Device, hdr: bool) -> Option<&ID3D12PipelineState> {
+    fn pipeline(&self, device: &ID3D12Device, hdr: bool) -> Option<&Pso> {
         self.pipelines[usize::from(hdr)]
             .get_or_init(|| {
                 let made = self.make(device, hdr);
@@ -287,13 +288,12 @@ impl Pass {
             .as_ref()
     }
 
-    fn make(&self, device: &ID3D12Device, hdr: bool) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(&self, device: &ID3D12Device, hdr: bool) -> windows::core::Result<Pso> {
         let code = crate::host::program(if hdr { "nis.hdr" } else { "nis.sdr" })?;
         // SAFETY: the description points at the live code and root
         // signature through the call.
         unsafe {
-            device.par_made(7).CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&self.root),
+            crate::pso::Pso::compute(device.par_made(7), &self.root, &D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
                 ..Default::default()
             })

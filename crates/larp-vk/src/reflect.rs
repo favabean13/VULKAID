@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use larp_vk::vk;
+use ash::vk;
 
 /// A resource a module binds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -350,7 +350,7 @@ impl Sizes<'_> {
 }
 
 /// `bytes` as SPIR-V words, where they are SPIR-V (a whole number of words, the magic first).
-pub(crate) fn words(bytes: &[u8]) -> Option<Vec<u32>> {
+pub fn words(bytes: &[u8]) -> Option<Vec<u32>> {
     if !bytes.len().is_multiple_of(4) || bytes.len() < 20 || bytes[..4] != MAGIC.to_le_bytes() {
         return None;
     }
@@ -364,7 +364,7 @@ pub(crate) fn words(bytes: &[u8]) -> Option<Vec<u32>> {
 
 /// A vertex program's inputs: each input variable's name (DXC's `in.var.` prefix dropped, upper
 /// case) and `Location`.
-pub(crate) fn inputs(words: &[u32]) -> Vec<(String, u32)> {
+pub fn inputs(words: &[u32]) -> Vec<(String, u32)> {
     const OP_NAME: u32 = 5;
     const SC_INPUT: u32 = 1;
     const DEC_LOCATION: u32 = 30;
@@ -404,7 +404,7 @@ pub(crate) fn inputs(words: &[u32]) -> Vec<(String, u32)> {
 
 /// The wave size a program asks for: an `OpModuleProcessed "larp.wave_size=<n>"` (the translator
 /// writes one for D3D12's `WaveSize`, which SPIR-V has no execution mode for).
-pub(crate) fn wave_size(words: &[u32]) -> Option<u32> {
+pub fn wave_size(words: &[u32]) -> Option<u32> {
     const OP_MODULE_PROCESSED: u32 = 330;
     let mut at = 5;
     while at < words.len() {

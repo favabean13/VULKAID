@@ -8,7 +8,7 @@
 //! Root arguments are kept as D3D12 sets them, each root parameter marked when it changes, and
 //! applied at the next draw or dispatch ([`Rec::flush`]): only what changed is pushed, by the
 //! per-parameter targets the pipeline's layout worked out when it was made
-//! ([`crate::root::Layout`]).
+//! ([`larp_vk::SignatureLayout`]).
 
 #![allow(non_snake_case)]
 
@@ -331,7 +331,7 @@ impl Rec {
         let (Some(l), true) = (vk.as_mut(), *open) else {
             return Err(fail("a command on a closed list"));
         };
-        l.bind_root(&state.vk, &state.layout.map);
+        l.bind_root(&state.native.vk, &state.native.layout.map);
         let mut resolve = Resolver {
             device,
             ring,
@@ -394,7 +394,7 @@ impl Rec {
 
     /// `SetPipelineState`.
     fn set_pipeline(&mut self, p: &ID3D12PipelineState) {
-        let at = if p.0.compute {
+        let at = if p.0.native.compute {
             &mut self.cmp_pso
         } else {
             &mut self.gfx_pso
@@ -441,7 +441,10 @@ impl Rec {
         }
         *at = root.cloned();
         let (params, dwords) = root.map_or((0, 0), |r| {
-            (r.0.desc.params.len(), r.0.constant_dwords as usize)
+            (
+                r.0.native.desc.params.len(),
+                r.0.native.constant_dwords as usize,
+            )
         });
         if let Some(l) = self.vk.as_mut() {
             l.root_signature(compute, params, dwords);
@@ -457,7 +460,7 @@ impl Rec {
         };
         let Some(&first) = root
             .as_ref()
-            .and_then(|r| r.0.constants_at.get(param as usize))
+            .and_then(|r| r.0.native.constants_at.get(param as usize))
         else {
             return;
         };
@@ -793,6 +796,12 @@ fn placed(f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> larp_vk::Placed {
 }
 
 impl ID3D12GraphicsCommandList {
+    /// Not D3D12's: the open Vulkan list, for work of a caller's own (the launcher's menu); its
+    /// bindings are set again afterwards.
+    pub fn with_vk<R>(&self, f: impl FnOnce(&mut larp_vk::List) -> R) -> Option<R> {
+        self.0.with_vk(f)
+    }
+
     pub unsafe fn Close(&self) -> Result<()> {
         let mut rec = self.0.rec();
         if !rec.open {
@@ -873,7 +882,7 @@ impl ID3D12GraphicsCommandList {
         rec.gfx_pso = None;
         rec.cmp_pso = None;
         if let Some(p) = initial.param() {
-            if p.0.compute {
+            if p.0.native.compute {
                 rec.cmp_pso = Some(p.clone())
             } else {
                 rec.gfx_pso = Some(p.clone())

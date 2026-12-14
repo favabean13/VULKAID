@@ -3,10 +3,9 @@
 
 #![allow(non_snake_case)]
 
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use larp_vk::vk;
 
@@ -21,9 +20,7 @@ pub struct Device {
     /// Its queues' order, fences' events and whether it is lost ([`larp_vk::Lanes`]).
     pub lanes: Arc<larp_vk::Lanes>,
     /// The descriptor heaps' set layouts (every heap's are alike).
-    pub(crate) layouts: larp_vk::DescriptorHeaps,
-    /// Static samplers, by their description's bits.
-    pub(crate) samplers: Mutex<HashMap<Vec<u32>, vk::Sampler>>,
+    pub(crate) layouts: Arc<larp_vk::DescriptorHeaps>,
     pub(crate) luid: LUID,
     /// The pooled heaps of textures placed by the thousand ([`ID3D12Device::CreatePooledTexture`]),
     /// made at the first.
@@ -33,16 +30,6 @@ pub struct Device {
 impl HasCommon for Device {
     fn common(&self) -> &Common {
         &self.common
-    }
-}
-
-impl Drop for Device {
-    fn drop(&mut self) {
-        let samplers = self.samplers.get_mut().unwrap_or_else(|e| e.into_inner());
-        for (_, s) in samplers.drain() {
-            // SAFETY: made on this device, and nothing uses it once the device goes.
-            unsafe { self.vk.raw.destroy_sampler(s, None) };
-        }
     }
 }
 
@@ -68,31 +55,6 @@ impl Device {
     /// The buffer that holds GPU virtual address `address`, and the address's offset in it.
     pub fn buffer_at(&self, address: u64) -> Option<(Arc<larp_vk::Resource>, u64)> {
         self.vk.buffer_at(address)
-    }
-
-    /// A static sampler of `desc` (made once per description).
-    pub(crate) fn static_sampler(&self, desc: &larp_vk::SamplerDesc) -> Result<vk::Sampler> {
-        let key: Vec<u32> = [
-            desc.filter,
-            desc.address[0],
-            desc.address[1],
-            desc.address[2],
-            desc.mip_lod_bias.to_bits(),
-            desc.max_anisotropy,
-            desc.comparison,
-            desc.min_lod.to_bits(),
-            desc.max_lod.to_bits(),
-        ]
-        .into_iter()
-        .chain(desc.border.iter().map(|b| b.to_bits()))
-        .collect();
-        let mut cache = self.samplers.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&s) = cache.get(&key) {
-            return Ok(s);
-        }
-        let s = self.check(self.vk.sampler(desc))?;
-        cache.insert(key, s);
-        Ok(s)
     }
 }
 
@@ -283,7 +245,7 @@ pub fn make_device(vk: Arc<larp_vk::Device>) -> Result<ID3D12Device> {
         LowPart: u32::from_le_bytes([l[0], l[1], l[2], l[3]]),
         HighPart: i32::from_le_bytes([l[4], l[5], l[6], l[7]]),
     });
-    let layouts = larp_vk::DescriptorHeaps::new(&vk, 1, 1).map_err(crate::own::vk)?;
+    let layouts = Arc::new(larp_vk::DescriptorHeaps::new(&vk, 1, 1).map_err(crate::own::vk)?);
     let lanes = larp_vk::Lanes::new(&vk).map_err(crate::own::vk)?;
     crate::dxgi::register(&vk);
     tracing::info!(device = %vk.name(), "D3D12 device on Vulkan");
@@ -291,7 +253,6 @@ pub fn make_device(vk: Arc<larp_vk::Device>) -> Result<ID3D12Device> {
         common: Common::default(),
         lanes,
         layouts,
-        samplers: Mutex::new(HashMap::new()),
         luid,
         textures: std::sync::OnceLock::new(),
         vk,
@@ -347,7 +308,7 @@ impl ID3D12Device {
     }
 
     /// Not D3D12's: the descriptor heaps' layouts, which a list binds before any heap is set.
-    pub fn heap_layouts(&self) -> &larp_vk::DescriptorHeaps {
+    pub fn heap_layouts(&self) -> &Arc<larp_vk::DescriptorHeaps> {
         &self.0.layouts
     }
 

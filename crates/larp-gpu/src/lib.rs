@@ -39,6 +39,7 @@ mod byteviews;
 mod made;
 mod cmd;
 mod sync;
+mod pso;
 mod res;
 mod heaps;
 mod sparse;

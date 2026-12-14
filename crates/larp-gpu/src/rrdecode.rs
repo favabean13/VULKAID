@@ -13,6 +13,7 @@
 //! it against the title's encoding as its pixel shaders do it. Keep the two
 //! alike.
 
+use crate::pso::{Pso, Root};
 use crate::rec::Pass as _;
 use crate::res::D3d as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -35,8 +36,8 @@ const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
 
 /// The compiled pass.
 struct Pass {
-    root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
+    root: Root,
+    pso: Pso,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
@@ -86,20 +87,16 @@ fn make() -> Option<Pass> {
     };
     // SAFETY: the code's own bytes, the root signature inside it; plain creations.
     let made = unsafe {
-        host.device
-            .CreateRootSignature::<ID3D12RootSignature>(0, &code)
+        crate::pso::root(&host.device, &code)
             .and_then(|root| {
                 let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&root),
                     CS: D3D12_SHADER_BYTECODE {
                         pShaderBytecode: code.as_ptr().cast(),
                         BytecodeLength: code.len(),
                     },
                     ..Default::default()
                 };
-                let pso = host
-                    .device
-                    .CreateComputePipelineState::<ID3D12PipelineState>(&desc)?;
+                let pso = Pso::compute(&host.device, &root, &desc)?;
                 Ok(Pass { root, pso })
             })
     };

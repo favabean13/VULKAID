@@ -660,8 +660,8 @@ pub(crate) fn map(
 /// fixed-function state, draws and dispatches, each under the list's lock and straight onto
 /// its Vulkan list. (`compute`: the compute bind point, else the graphics one.)
 pub(crate) trait Pass {
-    fn root_signature(&self, compute: bool, root: &larp_d3d::ID3D12RootSignature);
-    fn pipeline(&self, pso: &larp_d3d::ID3D12PipelineState);
+    fn root_signature(&self, compute: bool, root: &crate::pso::Root);
+    fn pipeline(&self, pso: &crate::pso::Pso);
     /// A root CBV, SRV or UAV at GPU address `va`.
     fn root_view(&self, compute: bool, param: u32, va: u64);
     /// A root table at GPU handle `handle`.
@@ -691,11 +691,11 @@ pub(crate) fn words<T: Copy>(value: &T) -> &[u32] {
 }
 
 impl Pass for crate::cmd::List {
-    fn root_signature(&self, compute: bool, root: &larp_d3d::ID3D12RootSignature) {
+    fn root_signature(&self, compute: bool, root: &crate::pso::Root) {
         self.direct(|d| d.root_signature(compute, root));
     }
 
-    fn pipeline(&self, pso: &larp_d3d::ID3D12PipelineState) {
+    fn pipeline(&self, pso: &crate::pso::Pso) {
         self.direct(|d| d.pipeline(pso));
     }
 

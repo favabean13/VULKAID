@@ -487,8 +487,8 @@ first moved onto unchanged, goes away in steps, each built, tested and played:
 4. Resources and memory, queues and fences, pipelines and root signatures (no RTS0 bytes made
    and read back), then the swap chain, the menu and the SDKs; then `larp-d3d` is deleted.
    *Root signatures done:* `larp-gpu`'s are made from their description
-   (`ID3D12Device::create_root_signature`); the bytes, which name its pipelines in the cache,
-   are made alongside and not parsed back.
+   (`pso::root_of`); the bytes, which name its pipelines in the cache, are made alongside and
+   not parsed back.
    - Barriers: a list holds the barriers asked for since its last command and records them as
      one `vkCmdPipelineBarrier2` before the next command (their stages and accesses joined,
      which orders all each did; two layout changes of one image are never joined). The title's
@@ -555,8 +555,24 @@ first moved onto unchanged, goes away in steps, each built, tested and played:
         card's clock is the device's (`gpu_clock`); `LARP_GPU_PRIORITY`, which Vulkan's equal
         queue priorities made a no-op, is gone.
      8. Root signatures, pipelines and descriptor heaps.
+        - *Done:* root signatures and pipelines. `larp_vk::RootSignature` (`signature.rs`)
+          holds the description (`RootDesc`: parameters, ranges, static samplers as plain
+          numbers), its DXBC `RTS0` form (serialized and parsed), the static samplers (the
+          device's sampler cache, which `larp-d3d` no longer duplicates) and the layouts
+          matched to each set of shader bindings (`layout`, with `larp_vk::reflect`, which
+          moved from `larp-d3d`). `larp-gpu` holds `Arc<larp_vk::RootSignature>`
+          (`pso::Root`) and its own pipelines (`pso::Pso`: the Vulkan pipeline, its root map,
+          its name), made from D3D12's descriptions by `larp_d3d::pipeline::native_compute`,
+          `native_graphics` and `native_stream`, which take the root signature apart from
+          the description (its `pRootSignature`, or a stream's root subobject, is left null).
+          A host list keeps the pipelines and root signatures its commands name
+          (`keep_pso`, `keep_root`). `larp-d3d`'s COM objects wrap the same native ones.
+        - Descriptor heaps, command signatures and query heaps.
      9. The swap chain, the menu and the SDKs.
-     10. `larp-d3d` deleted, its tests moved to `larp-vk` and `larp-gpu`.
+     10. `larp-d3d` deleted, its tests moved to `larp-vk` and `larp-gpu`; the D3D12
+         descriptions' conversion (`pipeline.rs`, `root.rs`'s `from_versioned`) and type
+         definitions moved to `larp-gpu`; the launcher's window (`apps/bandaid-launcher`
+         `gpu.rs`, still a D3D12 device, queue, swap chain and list) on `larp-vk`.
 5. Then the per-draw cost that remains, which is `larp-gpu`'s own: its work for the title's
    state (tables, title memory checks, tracking), which any design has. Measured first with its
    breakdown (`LARP_PAR_PARTS=1`, `series-s-profile.cmd`) on the title, then cut where the time

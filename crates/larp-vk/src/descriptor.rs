@@ -225,6 +225,11 @@ pub struct DescriptorHeaps {
 const STATIC_SAMPLERS_ROOM: u32 = 2048;
 
 impl DescriptorHeaps {
+    /// The device the heaps are on.
+    pub fn device(&self) -> &Arc<Device> {
+        &self.device
+    }
+
     /// A view heap of `views` slots and a sampler heap of `samplers`. More than the device
     /// allows ([`Self::most_views`], [`Self::most_samplers`]) is refused, as D3D12 refuses a
     /// shader-visible heap past its limit: callers size their heaps by what is made (`larp-gpu`

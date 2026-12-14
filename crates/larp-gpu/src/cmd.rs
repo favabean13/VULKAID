@@ -9,12 +9,10 @@
 //! and applied at the next draw or dispatch ([`Rec::flush`]): only what changed is pushed, by
 //! the per-parameter targets the pipeline's layout worked out when it was made.
 
+use crate::pso::{Pso, Root};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use larp_d3d::{
-    ID3D12CommandSignature, ID3D12DescriptorHeap, ID3D12Device, ID3D12PipelineState,
-    ID3D12RootSignature, fail, invalid,
-};
+use larp_d3d::{ID3D12CommandSignature, ID3D12DescriptorHeap, ID3D12Device, fail, invalid};
 use larp_vk::{Desc, HeapBind, Kept, Pushed, QueueKind, vk};
 use windows::core::Result;
 
@@ -37,7 +35,7 @@ struct Ring {
     held: Vec<Arc<larp_vk::BufferView>>,
     /// The pipeline states the lists bound, held until they have run: a state let go of while a
     /// list that ran it is in flight would otherwise free the code the card runs.
-    pipelines: Vec<ID3D12PipelineState>,
+    pipelines: Vec<Pso>,
 }
 
 // SAFETY: the pointers are the chunks' own mappings, used by one list at a time.
@@ -139,8 +137,8 @@ pub(crate) struct Rec {
     sampler_slots: (usize, usize),
     /// Each bind point's root signature: its arguments are the Vulkan list's
     /// ([`larp_vk::List::root_arg`]).
-    roots: [Option<ID3D12RootSignature>; 2],
-    psos: [Option<ID3D12PipelineState>; 2],
+    roots: [Option<Root>; 2],
+    psos: [Option<Pso>; 2],
     /// The pipeline state last held per bind point, by address: each is held by the ring when
     /// it changes.
     held: [usize; 2],
@@ -193,13 +191,7 @@ impl Drop for Shared {
 /// A root SRV or UAV at `va`, `offset` into its buffer: where the offset is off the device's
 /// storage buffer alignment (D3D12 asks 4 bytes, NVIDIA's Vulkan 16) the program reads from
 /// below it. Said once per pipeline and binding (the first 32), naming the pipeline.
-fn misaligned(
-    device: &larp_vk::Device,
-    pipeline: &ID3D12PipelineState,
-    binding: u32,
-    va: u64,
-    offset: u64,
-) {
+fn misaligned(device: &larp_vk::Device, pipeline: &Pso, binding: u32, va: u64, offset: u64) {
     let align = device
         .props
         .limits
@@ -323,7 +315,7 @@ struct Resolver<'a> {
     device: &'a Arc<larp_vk::Device>,
     ring: &'a mut Ring,
     last_buffer: &'a mut Option<(u64, u64, std::sync::Weak<larp_vk::Resource>)>,
-    pipeline: &'a ID3D12PipelineState,
+    pipeline: &'a Pso,
 }
 
 impl larp_vk::Resolve for Resolver<'_> {
@@ -445,11 +437,7 @@ impl List {
     }
 
     /// `Reset`: open again on `allocator`, with pipeline `initial` bound.
-    pub(crate) fn reset(
-        &self,
-        allocator: &Arc<Allocator>,
-        initial: Option<&ID3D12PipelineState>,
-    ) -> Result<()> {
+    pub(crate) fn reset(&self, allocator: &Arc<Allocator>, initial: Option<&Pso>) -> Result<()> {
         let mut rec = self.rec();
         if rec.open {
             return Err(fail("Reset of an open list"));
@@ -566,7 +554,7 @@ impl Rec {
             );
             return Ok(false);
         };
-        let address = larp_d3d::Interface::as_raw(pso) as usize;
+        let address = pso.as_raw() as usize;
         if held[at] != address {
             held[at] = address;
             ring.pipelines.push(pso.clone());
@@ -624,10 +612,10 @@ impl Direct<'_> {
 
     /// `Set*RootSignature`: the bind point's arguments start unset where the signature is
     /// another.
-    pub(crate) fn root_signature(&mut self, compute: bool, root: &ID3D12RootSignature) {
+    pub(crate) fn root_signature(&mut self, compute: bool, root: &Root) {
         let rec = &mut *self.rec;
         let at = &mut rec.roots[usize::from(compute)];
-        if at.as_ref() == Some(root) {
+        if at.as_ref().is_some_and(|r| Arc::ptr_eq(r, root)) {
             return;
         }
         *at = Some(root.clone());
@@ -636,7 +624,7 @@ impl Direct<'_> {
     }
 
     /// `SetPipelineState`.
-    pub(crate) fn pipeline(&mut self, pso: &ID3D12PipelineState) {
+    pub(crate) fn pipeline(&mut self, pso: &Pso) {
         let at = &mut self.rec.psos[usize::from(pso.native().2)];
         if at.as_ref() != Some(pso) {
             *at = Some(pso.clone());

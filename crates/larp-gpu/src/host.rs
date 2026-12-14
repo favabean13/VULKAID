@@ -6,6 +6,7 @@
 //! in the timing run every submission is waited for, so CPU and GPU never
 //! overlap there.
 
+use crate::pso::{Pso, Root};
 use crate::rec::Pass as _;
 use crate::res::D3d as _;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -2424,7 +2425,7 @@ struct PlanePass {
 
 /// The pass's root signature and pipeline for one kind of twin and one
 /// depth format.
-type PlanePipeline = (ID3D12RootSignature, ID3D12PipelineState);
+type PlanePipeline = (Root, Pso);
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for PlanePass {}
@@ -2523,7 +2524,6 @@ impl PlanePass {
             };
             let root = root_signature_from_params(device, &[param])?;
             let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
                 VS: code(&vs[..]),
                 PS: code(&ps[..]),
                 SampleMask: u32::MAX,
@@ -2548,7 +2548,7 @@ impl PlanePass {
                 },
                 ..Default::default()
             };
-            let pipeline: ID3D12PipelineState = device.par_made(7).CreateGraphicsPipelineState(&desc)?;
+            let pipeline = Pso::graphics(device.par_made(7), &root, &desc)?;
             Ok((root, pipeline))
         }
     }
@@ -2854,12 +2854,10 @@ pub(crate) fn name_res(r: &larp_vk::Resource, text: impl FnOnce() -> String) {
     }
 }
 
-pub(crate) fn name(object: &impl Interface, text: impl FnOnce() -> String) {
-    if names_on()
-        && let Ok(object) = object.cast::<ID3D12Object>()
-    {
-        // SAFETY: a plain call on a live object.
-        let _ = unsafe { object.SetName(&windows::core::HSTRING::from(text())) };
+/// Names a host pipeline for debuggers, when names are on.
+pub(crate) fn name_pso(pso: &crate::pso::Pso, text: impl FnOnce() -> String) {
+    if names_on() {
+        pso.set_name(&text());
     }
 }
 
@@ -3074,8 +3072,8 @@ struct CardWork {
     check: Vec<Prelude>,
     /// After it ran: the pieces that differ come down.
     fetch: Prelude,
-    root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
+    root: Root,
+    pso: Pso,
     /// One dword per piece compared, set where the piece differs: PC
     /// memory, mapped (buffer, mapping, bytes).
     differs: (crate::res::Res, usize, u64),
@@ -3093,8 +3091,8 @@ struct CardWork {
 
 /// What the fetch inside flights needs ([`inflight_fetch`], `card_fetch`).
 struct CardInflight {
-    root: ID3D12RootSignature,
-    pso: ID3D12PipelineState,
+    root: Root,
+    pso: Pso,
     /// PC memory, mapped (buffer, mapping, bytes): dword 0 the counter of
     /// tickets, then one dword per dword of `CardWork::differs`, the entry
     /// of that piece.
@@ -3160,7 +3158,7 @@ pub(crate) fn root_param_descriptor(
 pub(crate) fn root_signature_from_params(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER],
-) -> windows::core::Result<ID3D12RootSignature> {
+) -> windows::core::Result<Root> {
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: params.len() as u32,
         pParameters: params.as_ptr(),
@@ -3176,13 +3174,13 @@ pub(crate) fn root_signature_from_params(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        device.par_made(9).CreateRootSignature(0, bytes)
+        crate::pso::root(device.par_made(9), bytes)
     }
 }
 
 pub(crate) fn card_compare_root_signature(
     device: &ID3D12Device,
-) -> windows::core::Result<ID3D12RootSignature> {
+) -> windows::core::Result<Root> {
     root_signature_from_params(
         device,
         &[
@@ -3196,7 +3194,7 @@ pub(crate) fn card_compare_root_signature(
 
 /// `card_fetch`'s root signature: 8 constants, the copy, the tickets'
 /// table, the slots and the compare's results.
-pub(crate) fn card_fetch_root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
+pub(crate) fn card_fetch_root_signature(device: &ID3D12Device) -> windows::core::Result<Root> {
     root_signature_from_params(
         device,
         &[
@@ -3452,7 +3450,10 @@ struct Deferred {
     kept: Vec<larp_d3d::ID3D12Object>,
     /// Host resources the list's commands name.
     kept_res: Vec<crate::res::Res>,
-    /// The objects of `kept` and `kept_res`, by pointer: each is kept once
+    /// Pipelines and root signatures the list's commands name.
+    kept_psos: Vec<crate::pso::Pso>,
+    kept_roots: Vec<crate::pso::Root>,
+    /// The objects of `kept`, `kept_res`, `kept_psos` and `kept_roots`, by pointer: each is kept once
     /// however often the list's commands name it.
     kept_ids: FastSet<usize>,
     /// Host copies whose card buffer is the layer's that the list's commands
@@ -3536,6 +3537,8 @@ impl Deferred {
             upload_bytes,
             kept,
             kept_res,
+            kept_psos,
+            kept_roots,
             kept_ids,
             copies_held,
             held,
@@ -3564,6 +3567,8 @@ impl Deferred {
         *upload_bytes = 0;
         kept.reuse();
         kept_res.reuse();
+        kept_psos.reuse();
+        kept_roots.reuse();
         kept_ids.reuse();
         copies_held.reuse();
         held.reuse();
@@ -7432,8 +7437,7 @@ impl Host {
         // SAFETY: the blob's own bytes.
         unsafe {
             let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-            let pso: ID3D12PipelineState = self.device.par_made(7).CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
+            let pso: Pso = crate::pso::Pso::compute(self.device.par_made(7), &root, &D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 CS: D3D12_SHADER_BYTECODE {
                     pShaderBytecode: bytes.as_ptr().cast(),
                     BytecodeLength: bytes.len(),
@@ -7475,8 +7479,7 @@ impl Host {
             // SAFETY: the blob's own bytes.
             unsafe {
                 let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-                let pso: ID3D12PipelineState = self.device.par_made(7).CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&root),
+                let pso: Pso = crate::pso::Pso::compute(self.device.par_made(7), &root, &D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     CS: D3D12_SHADER_BYTECODE {
                         pShaderBytecode: bytes.as_ptr().cast(),
                         BytecodeLength: bytes.len(),
@@ -10592,6 +10595,8 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.kept_res.is_empty()
+                && deferred.kept_psos.is_empty()
+                && deferred.kept_roots.is_empty()
                 && deferred.copies_held.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
@@ -11247,6 +11252,22 @@ impl HostList {
         let mut deferred = self.deferred();
         if deferred.kept_ids.insert(std::sync::Arc::as_ptr(r) as usize) {
             deferred.kept_res.push(r.clone());
+        }
+    }
+
+    /// Holds a pipeline the list's commands name until the list has run.
+    pub(crate) fn keep_pso(&self, pso: &crate::pso::Pso) {
+        let mut deferred = self.deferred();
+        if deferred.kept_ids.insert(pso.as_raw() as usize) {
+            deferred.kept_psos.push(pso.clone());
+        }
+    }
+
+    /// Holds a root signature the list's commands name until the list has run.
+    pub(crate) fn keep_root(&self, root: &crate::pso::Root) {
+        let mut deferred = self.deferred();
+        if deferred.kept_ids.insert(std::sync::Arc::as_ptr(root) as usize) {
+            deferred.kept_roots.push(root.clone());
         }
     }
 

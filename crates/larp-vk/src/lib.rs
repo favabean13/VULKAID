@@ -42,11 +42,13 @@ mod marks;
 mod memory;
 mod pipeline;
 mod query;
+pub mod reflect;
 mod resolve;
 mod resource;
 mod root;
 mod sampler;
 pub mod sdk;
+mod signature;
 mod slot;
 mod sparse;
 mod structure;
@@ -81,6 +83,10 @@ pub use root::{
     PIXEL_SHIFT, Pushed, RootLayout, RootShape, SHIFT_CBV, SHIFT_SAMPLER, SHIFT_SRV, SHIFT_UAV,
 };
 pub use sampler::SamplerDesc;
+pub use signature::{
+    CBV, Kind, OFFSET_APPEND, Range, RootDesc, RootParam, RootSignature, SRV, SignatureLayout,
+    StaticSampler, UAV, param_type, view_class,
+};
 pub use slot::{Desc, Kept};
 pub use sparse::{TILE, TileRange};
 pub use structure::{

@@ -5,6 +5,7 @@
 //! user data, root views for the title's root views, static samplers for
 //! the immediate samplers, and directly indexed heaps.
 
+use crate::pso::{Pso, Root};
 use std::ffi::{CStr, CString};
 use std::sync::Arc;
 
@@ -539,8 +540,8 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
-    pub(crate) pso: ID3D12PipelineState,
-    pub(crate) root: ID3D12RootSignature,
+    pub(crate) pso: Pso,
+    pub(crate) root: Root,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
@@ -835,8 +836,6 @@ impl HostPipeline {
         };
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                // SAFETY: a borrowed pointer the description never releases.
-                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
                 CS: code(0),
                 ..Default::default()
             };
@@ -848,7 +847,7 @@ impl HostPipeline {
                 &name,
                 "compute",
                 // SAFETY: the description points at live data.
-                || unsafe { host.device.par_made(7).CreateComputePipelineState(&desc) },
+                || unsafe { Pso::compute(host.device.par_made(7), &root, &desc) },
             );
             let pso = match made {
                 Ok(pso) => pso,
@@ -859,7 +858,7 @@ impl HostPipeline {
                 }
             };
             tracing::trace!(?shaders, "host pipeline: made");
-            crate::host::name(&pso, || format!("{shaders:?}"));
+            crate::host::name_pso(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -921,7 +920,7 @@ impl HostPipeline {
                 }
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
-            crate::host::name(&pso, || format!("{shaders:?}"));
+            crate::host::name_pso(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -954,8 +953,6 @@ impl HostPipeline {
             }
         }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-            // SAFETY: a borrowed pointer the description never releases.
-            pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
             PS: code(1),
             GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
@@ -1009,7 +1006,7 @@ impl HostPipeline {
                 name,
                 "graphics",
                 // SAFETY: the description points at live data.
-                || unsafe { host.device.par_made(7).CreateGraphicsPipelineState(desc) },
+                || unsafe { Pso::graphics(host.device.par_made(7), &root, desc) },
             )
         };
         // Before the host compiles it: a crash in the driver's compiler
@@ -1045,7 +1042,7 @@ impl HostPipeline {
             }
         };
         tracing::trace!(?shaders, "host pipeline: made");
-        crate::host::name(&pso, || format!("{shaders:?}"));
+        crate::host::name_pso(&pso, || format!("{shaders:?}"));
         tracing::trace!(
             ?shaders,
             depth = ?g.depth,
@@ -1108,18 +1105,17 @@ struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
 
 fn stream_pipeline<S>(
     device: &ID3D12Device,
+    root: &Root,
     stream: &mut S,
     name: &str,
     kind: &str,
-) -> windows::core::Result<ID3D12PipelineState> {
-    use larp_d3d::Interface;
+) -> windows::core::Result<Pso> {
     let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
         SizeInBytes: size_of::<S>(),
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
-    let device = device.cast::<ID3D12Device2>()?;
     // SAFETY: the stream holds whole subobjects pointing at live data.
-    super::cache::pipeline(name, kind, || unsafe { device.par_made(7).CreatePipelineState(&desc) })
+    super::cache::pipeline(name, kind, || unsafe { Pso::stream(device.par_made(7), root, &desc) })
 }
 
 /// A graphics pipeline enabling the depth bounds test: `D3D12_GRAPHICS_PIPELINE_STATE_DESC`
@@ -1127,12 +1123,11 @@ fn stream_pipeline<S>(
 /// pipeline-state stream with `DEPTH_STENCIL1`.
 fn graphics_depth_bounds_pipeline(
     device: &ID3D12Device,
-    root: &ID3D12RootSignature,
+    root: &Root,
     d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     depth: D3D12_DEPTH_STENCIL_DESC1,
     name: &str,
-) -> windows::core::Result<ID3D12PipelineState> {
-    use larp_d3d::Interface;
+) -> windows::core::Result<Pso> {
     #[repr(C)]
     struct Stream {
         root: Sub<*mut std::ffi::c_void>,
@@ -1159,7 +1154,7 @@ fn graphics_depth_bounds_pipeline(
         NumRenderTargets: d.NumRenderTargets,
     };
     let base = Stream {
-        root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+        root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, std::ptr::null_mut()),
         vs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, d.VS),
         ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, d.PS),
         blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, d.BlendState),
@@ -1175,13 +1170,13 @@ fn graphics_depth_bounds_pipeline(
     };
     if d.GS.pShaderBytecode.is_null() {
         let mut stream = base;
-        stream_pipeline(device, &mut stream, name, "graphics")
+        stream_pipeline(device, root, &mut stream, name, "graphics")
     } else {
         let mut stream = StreamGs {
             base,
             gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
         };
-        stream_pipeline(device, &mut stream, name, "graphics")
+        stream_pipeline(device, root, &mut stream, name, "graphics")
     }
 }
 
@@ -1194,15 +1189,14 @@ fn graphics_depth_bounds_pipeline(
 /// refuses others).
 fn mesh_pipeline(
     device: &ID3D12Device,
-    root: &ID3D12RootSignature,
+    root: &Root,
     ms: D3D12_SHADER_BYTECODE,
     ps: D3D12_SHADER_BYTECODE,
     g: &GraphicsState,
     sample_mask: u32,
     depth_bounds: bool,
     name: &str,
-) -> windows::core::Result<ID3D12PipelineState> {
-    use larp_d3d::Interface;
+) -> windows::core::Result<Pso> {
     #[repr(C)]
     struct Stream<D> {
         root: Sub<*mut std::ffi::c_void>,
@@ -1219,7 +1213,7 @@ fn mesh_pipeline(
     }
     let build = |depth: Sub<_>| {
         let mut stream = Stream {
-            root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+            root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, std::ptr::null_mut()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
@@ -1234,11 +1228,11 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        stream_pipeline(device, root, &mut stream, name, "mesh")
     };
     if depth_bounds {
         let mut stream = Stream {
-            root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+            root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, std::ptr::null_mut()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
@@ -1253,7 +1247,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name, "mesh")
+        stream_pipeline(device, root, &mut stream, name, "mesh")
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
@@ -1282,7 +1276,7 @@ fn root_signature(
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
-) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+) -> windows::core::Result<(Root, Vec<u8>)> {
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1306,7 +1300,7 @@ fn root_signature(
     // not read back. (counted as `par_made(9)` counts it)
     device.par_made(9);
     // SAFETY: the description points at live arrays.
-    let (root, bytes) = match unsafe { device.create_root_signature(&desc) } {
+    let (root, bytes) = match unsafe { crate::pso::root_of(device, &desc) } {
         Ok(made) => made,
         Err(e) => {
             tracing::warn!(error = %e, "host root signature: refused");
@@ -1318,7 +1312,7 @@ fn root_signature(
     // (`crate::draw::State::bind`: `host_roots`, `Sent::begin`). Counted: blobs met again, of them answered by
     // another object than the first (what the sharing saves).
     if root_share() {
-        static SHARED: std::sync::Mutex<Option<std::collections::HashMap<Vec<u8>, ID3D12RootSignature>>> =
+        static SHARED: std::sync::Mutex<Option<std::collections::HashMap<Vec<u8>, Root>>> =
             std::sync::Mutex::new(None);
         let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
         let shared = shared.get_or_insert_with(Default::default);
