@@ -3797,7 +3797,7 @@ mod tests {
         let args = [raw, s.m.i32(0), byte, iu, iu, lb];
         let _ = s.op(b, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
         s.m.terminate(b, Term::Ret);
-        // translated for 32-lane waves: the host reads it from a note (`larp_d3d::reflect`)
+        // translated for 32-lane waves: the host reads it from a note (`larp_vk::reflect`)
         s.wave_size = Some(32);
         let words = s.finish_spirv().unwrap();
         check("group_memory_cs", &words);

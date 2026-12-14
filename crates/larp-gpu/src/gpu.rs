@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use larp_d3d::*;
+use crate::d3d12::*;
 use larp_vk::vk;
 
 /// Vulkan's validation layer on the device (`LARP_D3D12_DEBUG`).

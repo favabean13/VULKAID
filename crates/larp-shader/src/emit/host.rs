@@ -1,47 +1,62 @@
-//! Host checks for emitted shaders: pipeline creation on Vulkan, through the D3D12 calls
-//! `larp-gpu` makes (`larp-d3d`), so a translation is checked as the layer would bind it.
-//! Shaders are checked as SPIR-V: translate inside [`super::for_vulkan`].
+//! Host checks for emitted shaders: pipeline creation on Vulkan (`larp-vk`), through the root
+//! signatures and pipeline layouts `larp-gpu` makes, so a translation is checked as the layer
+//! would bind it. Shaders are checked as SPIR-V: translate inside [`super::for_vulkan`].
 
-use std::ffi::CString;
+use std::sync::Arc;
 
-use larp_d3d::*;
+use larp_vk::reflect::{self, Bound};
+use larp_vk::{
+    CBV, DescriptorHeaps, Device, DeviceOptions, GraphicsDesc, Kind, Pipeline, RootDesc,
+    RootParam, RootSignature, SRV, ShaderCode, UAV, VertexInput, vk,
+};
 
 use super::HostShader;
 use super::container::SigElement;
 
+/// `D3D12_SHADER_VISIBILITY`: all stages, the vertex, pixel and mesh stage.
+pub const ALL: u32 = 0;
+pub const VERTEX: u32 = 1;
+pub const PIXEL: u32 = 5;
+pub const MESH: u32 = 7;
+
+/// The root signature flags: input assembler input, both heaps directly indexed.
+const ROOT_FLAGS: u32 = 0x1 | 0x400 | 0x800;
+
 pub struct Host {
-    pub device: ID3D12Device,
+    pub device: Arc<Device>,
+    heaps: Arc<DescriptorHeaps>,
 }
 
-fn format(e: &SigElement) -> DXGI_FORMAT {
+/// An element's format: its components' type, as many as it has.
+fn format(e: &SigElement) -> vk::Format {
     let i = usize::from(e.cols.clamp(1, 4)) - 1;
     match e.comp {
         9 => [
-            DXGI_FORMAT_R32_FLOAT,
-            DXGI_FORMAT_R32G32_FLOAT,
-            DXGI_FORMAT_R32G32B32_FLOAT,
-            DXGI_FORMAT_R32G32B32A32_FLOAT,
+            vk::Format::R32_SFLOAT,
+            vk::Format::R32G32_SFLOAT,
+            vk::Format::R32G32B32_SFLOAT,
+            vk::Format::R32G32B32A32_SFLOAT,
         ][i],
         4 => [
-            DXGI_FORMAT_R32_SINT,
-            DXGI_FORMAT_R32G32_SINT,
-            DXGI_FORMAT_R32G32B32_SINT,
-            DXGI_FORMAT_R32G32B32A32_SINT,
+            vk::Format::R32_SINT,
+            vk::Format::R32G32_SINT,
+            vk::Format::R32G32B32_SINT,
+            vk::Format::R32G32B32A32_SINT,
         ][i],
         _ => [
-            DXGI_FORMAT_R32_UINT,
-            DXGI_FORMAT_R32G32_UINT,
-            DXGI_FORMAT_R32G32B32_UINT,
-            DXGI_FORMAT_R32G32B32A32_UINT,
+            vk::Format::R32_UINT,
+            vk::Format::R32G32_UINT,
+            vk::Format::R32G32B32_UINT,
+            vk::Format::R32G32B32A32_UINT,
         ][i],
     }
 }
 
-fn target_format(e: &SigElement) -> DXGI_FORMAT {
+fn target_format(e: &SigElement) -> vk::Format {
     match e.comp {
-        9 => DXGI_FORMAT_R32G32B32A32_FLOAT,
-        4 => DXGI_FORMAT_R32G32B32A32_SINT,
-        _ => DXGI_FORMAT_R32G32B32A32_UINT,
+        9 => vk::Format::R32G32B32A32_SFLOAT,
+        4 => vk::Format::R32G32B32A32_SINT,
+        _ => vk::Format::R32G32B32A32_UINT,
     }
 }
 
@@ -49,15 +64,57 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-/// A program's SPIR-V words as the bytes a pipeline takes.
-fn code(s: &HostShader) -> Result<D3D12_SHADER_BYTECODE, String> {
+/// A program's SPIR-V.
+fn code(s: &HostShader) -> Result<ShaderCode<'_>, String> {
     if s.spirv.is_empty() {
         return Err("no SPIR-V (translate inside `emit::for_vulkan`)".to_owned());
     }
-    Ok(D3D12_SHADER_BYTECODE {
-        pShaderBytecode: s.spirv.as_ptr().cast(),
-        BytecodeLength: s.spirv.len() * 4,
+    Ok(ShaderCode {
+        spirv: &s.spirv,
+        wave_size: reflect::wave_size(&s.spirv),
     })
+}
+
+/// The bindings of every program, merged (sorted by set and binding, one entry a binding; a
+/// uniform block's bytes the largest any program reads).
+fn bound<'a>(programs: impl IntoIterator<Item = &'a HostShader>) -> Result<Vec<Bound>, String> {
+    let mut all = Vec::new();
+    for s in programs {
+        all.extend(reflect::bound(&s.spirv).ok_or("a program's SPIR-V is malformed")?);
+    }
+    all.sort_unstable_by_key(|b| (b.set, b.binding, std::cmp::Reverse(b.bytes)));
+    all.dedup_by_key(|b| (b.set, b.binding));
+    Ok(all)
+}
+
+/// The targets and depth a pixel program's outputs need, and the depth test that writes them.
+fn targets(ps: &HostShader) -> (Vec<vk::Format>, vk::Format, larp_vk::DepthStencil) {
+    let outputs = &ps.signature.outputs;
+    let mut targets = Vec::new();
+    for o in outputs.iter().filter(|o| o.kind == 16) {
+        let n = o.row.unwrap_or(0) as usize;
+        if targets.len() <= n {
+            targets.resize(n + 1, vk::Format::UNDEFINED);
+        }
+        targets[n] = target_format(o);
+    }
+    let mut depth = larp_vk::DepthStencil {
+        depth_test: false,
+        depth_write: false,
+        ..Default::default()
+    };
+    let mut format = vk::Format::UNDEFINED;
+    if outputs.iter().any(|o| matches!(o.kind, 17..=19)) {
+        format = vk::Format::D32_SFLOAT;
+        depth.depth_test = true;
+        depth.depth_write = true;
+        depth.depth_compare = vk::CompareOp::ALWAYS;
+    }
+    if outputs.iter().any(|o| o.kind == 20) {
+        format = vk::Format::D32_SFLOAT_S8_UINT;
+        depth.stencil_test = true;
+    }
+    (targets, format, depth)
 }
 
 impl Host {
@@ -69,149 +126,103 @@ impl Host {
 
     /// [`Host::new`], a software device allowed or not.
     pub fn with_software(software: bool) -> Result<Self, String> {
-        let mut device: Option<ID3D12Device> = None;
-        // SAFETY: a valid out pointer.
-        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.map_err(err)?;
-        let device = device.ok_or("no device")?;
-        if device.vk().props.device_type == larp_vk::vk::PhysicalDeviceType::CPU && !software {
+        let device = Device::new(&DeviceOptions::default()).map_err(err)?;
+        if device.props.device_type == vk::PhysicalDeviceType::CPU && !software {
             return Err(format!(
                 "the default device is a software one ({}); LARP_SOFTWARE=1 checks on it all the same",
-                device.vk().name()
+                device.name()
             ));
         }
-        Ok(Host { device })
+        let samplers = 2048.min(DescriptorHeaps::most_samplers(&device));
+        let heaps = Arc::new(DescriptorHeaps::new(&device, 4096, samplers).map_err(err)?);
+        Ok(Host { device, heaps })
     }
 
     /// The root signature translated shaders expect: user data per stage
     /// at `b0`, immediate samplers per stage at `s<n>`, heaps directly
     /// indexed.
-    pub fn root_signature(
-        &self,
-        vs: &HostShader,
-        ps: &HostShader,
-    ) -> Result<ID3D12RootSignature, String> {
-        self.root_signature_for(&[
-            (vs, D3D12_SHADER_VISIBILITY_VERTEX),
-            (ps, D3D12_SHADER_VISIBILITY_PIXEL),
-        ])
+    pub fn root_signature(&self, vs: &HostShader, ps: &HostShader) -> Result<RootSignature, String> {
+        self.root_signature_for(&[(vs, VERTEX), (ps, PIXEL)])
     }
 
-    /// The root signature for these stages: user data of stage k is root
-    /// parameter k, root views follow.
-    pub fn root_signature_for(
-        &self,
-        stages: &[(&HostShader, D3D12_SHADER_VISIBILITY)],
-    ) -> Result<ID3D12RootSignature, String> {
-        let mut params: Vec<D3D12_ROOT_PARAMETER1> = stages
+    /// The root signature for these stages (each with its `D3D12_SHADER_VISIBILITY`): user data
+    /// of stage k is root parameter k, root views follow.
+    pub fn root_signature_for(&self, stages: &[(&HostShader, u32)]) -> Result<RootSignature, String> {
+        let mut params: Vec<RootParam> = stages
             .iter()
-            .map(|&(s, vis)| D3D12_ROOT_PARAMETER1 {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                    Constants: D3D12_ROOT_CONSTANTS {
-                        ShaderRegister: 0,
-                        RegisterSpace: super::USER_DATA_SPACE,
-                        Num32BitValues: s.user_data_dwords().max(1),
-                    },
+            .map(|&(s, vis)| RootParam {
+                kind: Kind::Constants {
+                    reg: 0,
+                    space: super::USER_DATA_SPACE,
+                    count: s.user_data_dwords().max(1),
                 },
-                ShaderVisibility: vis,
+                vis,
             })
             .collect();
-        // By slot, then kind: 0 CBV, 1 SRV, 2 UAV.
-        let mut views: Vec<(u8, u8)> = stages
+        // By slot, then kind.
+        let mut views: Vec<(u8, u32)> = stages
             .iter()
             .flat_map(|(s, _)| {
-                let cbvs = s.root_cbvs.iter().map(|&r| (r, 0));
-                let srvs = s.root_srvs.iter().map(|&r| (r, 1));
-                cbvs.chain(srvs).chain(s.root_uavs.iter().map(|&r| (r, 2)))
+                let cbvs = s.root_cbvs.iter().map(|&r| (r, CBV));
+                let srvs = s.root_srvs.iter().map(|&r| (r, SRV));
+                cbvs.chain(srvs).chain(s.root_uavs.iter().map(|&r| (r, UAV)))
             })
             .collect();
         views.sort_unstable();
         views.dedup();
-        for (slot, kind) in views {
-            params.push(D3D12_ROOT_PARAMETER1 {
-                ParameterType: match kind {
-                    1 => D3D12_ROOT_PARAMETER_TYPE_SRV,
-                    2 => D3D12_ROOT_PARAMETER_TYPE_UAV,
-                    _ => D3D12_ROOT_PARAMETER_TYPE_CBV,
-                },
-                Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                        ShaderRegister: u32::from(slot),
-                        RegisterSpace: super::ROOT_CBV_SPACE,
-                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE,
-                    },
-                },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-            });
-        }
-        let mut samplers = Vec::new();
-        for &(s, vis) in stages {
-            for (n, d) in s.static_samplers.iter().enumerate() {
-                let [u, v, w] = d.address.map(|a| D3D12_TEXTURE_ADDRESS_MODE(a as i32));
-                samplers.push(D3D12_STATIC_SAMPLER_DESC {
-                    Filter: D3D12_FILTER(d.filter as i32),
-                    AddressU: u,
-                    AddressV: v,
-                    AddressW: w,
-                    MipLODBias: d.mip_lod_bias,
-                    MaxAnisotropy: d.max_anisotropy,
-                    ComparisonFunc: D3D12_COMPARISON_FUNC(d.comparison as i32),
-                    BorderColor: D3D12_STATIC_BORDER_COLOR(d.border as i32),
-                    MinLOD: d.min_lod,
-                    MaxLOD: d.max_lod,
-                    ShaderRegister: n as u32,
-                    RegisterSpace: super::SAMPLER_SPACE,
-                    ShaderVisibility: vis,
-                });
-            }
-        }
-        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
-            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
-            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
-                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
-                    NumParameters: params.len() as u32,
-                    pParameters: params.as_ptr(),
-                    NumStaticSamplers: samplers.len() as u32,
-                    pStaticSamplers: samplers.as_ptr(),
-                    Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
-                        | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
-                },
+        params.extend(views.into_iter().map(|(slot, ty)| RootParam {
+            kind: Kind::View {
+                ty,
+                reg: u32::from(slot),
+                space: super::ROOT_CBV_SPACE,
+                flags: 0,
             },
+            vis: ALL,
+        }));
+        let samplers = stages
+            .iter()
+            .flat_map(|&(s, vis)| {
+                s.static_samplers.iter().enumerate().map(move |(n, d)| larp_vk::StaticSampler {
+                    filter: d.filter,
+                    address: d.address,
+                    mip_lod_bias: d.mip_lod_bias,
+                    max_anisotropy: d.max_anisotropy,
+                    comparison: d.comparison,
+                    border: d.border,
+                    min_lod: d.min_lod,
+                    max_lod: d.max_lod,
+                    reg: n as u32,
+                    space: super::SAMPLER_SPACE,
+                    vis,
+                    flags: 0,
+                })
+            })
+            .collect();
+        let desc = RootDesc {
+            version: 2,
+            flags: ROOT_FLAGS,
+            params,
+            samplers,
         };
-        // SAFETY: the description points at live arrays.
-        unsafe {
-            let mut blob = None;
-            D3D12SerializeVersionedRootSignature(&desc, &mut blob, None).map_err(err)?;
-            let blob: ID3DBlob = blob.ok_or("no root signature blob")?;
-            self.device.CreateRootSignature(0, blob.bytes()).map_err(err)
-        }
+        RootSignature::new(&self.heaps, desc).map_err(err)
     }
 
     /// A compute pipeline; user data is root parameter 0.
-    pub fn compute_pipeline(
-        &self,
-        cs: &HostShader,
-    ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
-        let root = self.root_signature_for(&[(cs, D3D12_SHADER_VISIBILITY_ALL)])?;
+    pub fn compute_pipeline(&self, cs: &HostShader) -> Result<(RootSignature, Pipeline), String> {
+        let root = self.root_signature_for(&[(cs, ALL)])?;
         let pso = self.compute_pipeline_with(&root, cs)?;
         Ok((root, pso))
     }
 
     pub fn compute_pipeline_with(
         &self,
-        root: &ID3D12RootSignature,
+        root: &RootSignature,
         cs: &HostShader,
-    ) -> Result<ID3D12PipelineState, String> {
-        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            // SAFETY: a borrowed pointer the descriptor never releases.
-            pRootSignature: unsafe { std::mem::transmute_copy(root) },
-            CS: code(cs)?,
-            ..Default::default()
-        };
+    ) -> Result<Pipeline, String> {
+        let code = code(cs)?;
+        let layout = root.layout(&bound([cs])?).map_err(err)?;
         let _zone = larp_tracy::zone!("pipeline: create (compute)");
-        // SAFETY: the description points at live data.
-        unsafe { self.device.CreateComputePipelineState(&desc) }.map_err(err)
+        Pipeline::compute(&self.device, &layout.vk, code.spirv, code.wave_size).map_err(err)
     }
 
     /// A graphics pipeline from a vertex and a pixel shader, with float or
@@ -220,85 +231,55 @@ impl Host {
         &self,
         vs: &HostShader,
         ps: &HostShader,
-    ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+    ) -> Result<(RootSignature, Pipeline), String> {
         let root = self.root_signature(vs, ps)?;
         let pso = self.pipeline_with(&root, vs, ps)?;
         Ok((root, pso))
     }
 
     /// A graphics pipeline with the given root signature; vertex inputs
-    /// packed in register order.
+    /// packed in register order, each at the location of its semantic.
     pub fn pipeline_with(
         &self,
-        root: &ID3D12RootSignature,
+        root: &RootSignature,
         vs: &HostShader,
         ps: &HostShader,
-    ) -> Result<ID3D12PipelineState, String> {
-        let inputs = &vs.signature.inputs;
-        let names: Vec<CString> = inputs
-            .iter()
-            .map(|e| CString::new(e.name.clone()).unwrap())
-            .collect();
-        let layout: Vec<D3D12_INPUT_ELEMENT_DESC> = inputs
-            .iter()
-            .zip(&names)
-            .filter(|(e, _)| e.kind == 0)
-            .map(|(e, n)| D3D12_INPUT_ELEMENT_DESC {
-                SemanticName: PCSTR(n.as_ptr().cast()),
-                SemanticIndex: e.index,
-                Format: format(e),
-                InputSlot: 0,
-                AlignedByteOffset: D3D12_APPEND_ALIGNED_ELEMENT,
-                InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
-                InstanceDataStepRate: 0,
-            })
-            .collect();
-        let outputs = &ps.signature.outputs;
-        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-            // SAFETY: a borrowed pointer the descriptor never releases.
-            pRootSignature: unsafe { std::mem::transmute_copy(root) },
-            VS: code(vs)?,
-            PS: code(ps)?,
-            SampleMask: u32::MAX,
-            RasterizerState: D3D12_RASTERIZER_DESC {
-                FillMode: D3D12_FILL_MODE_SOLID,
-                CullMode: D3D12_CULL_MODE_NONE,
-                DepthClipEnable: true.into(),
-                ..Default::default()
-            },
-            InputLayout: D3D12_INPUT_LAYOUT_DESC {
-                pInputElementDescs: layout.as_ptr(),
-                NumElements: layout.len() as u32,
-            },
-            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            ..Default::default()
-        };
-        for rt in &mut desc.BlendState.RenderTarget {
-            rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    ) -> Result<Pipeline, String> {
+        let located = reflect::inputs(&vs.spirv);
+        let mut offset = 0;
+        let mut inputs = Vec::new();
+        for e in vs.signature.inputs.iter().filter(|e| e.kind == 0) {
+            let format = format(e);
+            let at = offset;
+            offset += 4 * u32::from(e.cols.clamp(1, 4));
+            let name = e.name.to_ascii_uppercase();
+            let indexed = format!("{name}{}", e.index);
+            let location = located
+                .iter()
+                .find(|(n, _)| *n == indexed || (e.index == 0 && *n == name))
+                .map(|&(_, l)| l);
+            // An element the program does not read is left out, as D3D12 leaves it unread.
+            if let Some(location) = location {
+                inputs.push(VertexInput {
+                    location,
+                    slot: 0,
+                    format,
+                    offset: at,
+                    per_instance: false,
+                    step_rate: 0,
+                });
+            }
         }
-        for o in outputs.iter().filter(|o| o.kind == 16) {
-            let n = o.row.unwrap_or(0) as usize;
-            desc.RTVFormats[n] = target_format(o);
-            desc.NumRenderTargets = desc.NumRenderTargets.max(n as u32 + 1);
-        }
-        if outputs.iter().any(|o| matches!(o.kind, 17..=19)) {
-            desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
-            desc.DepthStencilState.DepthEnable = true.into();
-            desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
-            desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-        }
-        if outputs.iter().any(|o| o.kind == 20) {
-            desc.DSVFormat = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
-            desc.DepthStencilState.StencilEnable = true.into();
-        }
-        let _zone = larp_tracy::zone!("pipeline: create (graphics)");
-        // SAFETY: the description points at live data.
-        let pso = unsafe { self.device.CreateGraphicsPipelineState(&desc) };
-        pso.map_err(err)
+        let (targets, depth_format, depth_stencil) = targets(ps);
+        self.graphics(root, &[vs, ps], &GraphicsDesc {
+            vertex: Some(code(vs)?),
+            pixel: Some(code(ps)?),
+            inputs: &inputs,
+            depth_stencil,
+            targets: &targets,
+            depth_format,
+            ..Self::graphics_defaults()
+        })
     }
 
     /// A mesh pipeline from a mesh and a pixel shader (user data of the mesh
@@ -307,104 +288,51 @@ impl Host {
         &self,
         ms: &HostShader,
         ps: &HostShader,
-    ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
-        let root = self.root_signature_for(&[
-            (ms, D3D12_SHADER_VISIBILITY_MESH),
-            (ps, D3D12_SHADER_VISIBILITY_PIXEL),
-        ])?;
+    ) -> Result<(RootSignature, Pipeline), String> {
+        let root = self.root_signature_for(&[(ms, MESH), (ps, PIXEL)])?;
         let pso = self.mesh_pipeline_with(&root, ms, ps)?;
         Ok((root, pso))
     }
 
-    /// A mesh pipeline with the given root signature: the pipeline-state
-    /// stream form, with the targets [`Host::pipeline_with`] would use.
+    /// A mesh pipeline with the given root signature, with the targets [`Host::pipeline_with`]
+    /// would use.
     pub fn mesh_pipeline_with(
         &self,
-        root: &ID3D12RootSignature,
+        root: &RootSignature,
         ms: &HostShader,
         ps: &HostShader,
-    ) -> Result<ID3D12PipelineState, String> {
-        /// A stream subobject: its type, then its description, pointer-aligned.
-        #[repr(C, align(8))]
-        struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
-        #[repr(C)]
-        struct Stream {
-            root: Sub<*mut std::ffi::c_void>,
-            ms: Sub<D3D12_SHADER_BYTECODE>,
-            ps: Sub<D3D12_SHADER_BYTECODE>,
-            blend: Sub<D3D12_BLEND_DESC>,
-            mask: Sub<u32>,
-            raster: Sub<D3D12_RASTERIZER_DESC>,
-            depth: Sub<D3D12_DEPTH_STENCIL_DESC>,
-            targets: Sub<D3D12_RT_FORMAT_ARRAY>,
-            dsv: Sub<DXGI_FORMAT>,
-            samples: Sub<DXGI_SAMPLE_DESC>,
+    ) -> Result<Pipeline, String> {
+        let (targets, depth_format, depth_stencil) = targets(ps);
+        self.graphics(root, &[ms, ps], &GraphicsDesc {
+            mesh: Some(code(ms)?),
+            pixel: Some(code(ps)?),
+            depth_stencil,
+            targets: &targets,
+            depth_format,
+            ..Self::graphics_defaults()
+        })
+    }
+
+    /// No culling: the state the checks make pipelines with.
+    fn graphics_defaults() -> GraphicsDesc<'static> {
+        GraphicsDesc {
+            rasterizer: larp_vk::Rasterizer {
+                cull: vk::CullModeFlags::NONE,
+                ..Default::default()
+            },
+            ..Default::default()
         }
-        let outputs = &ps.signature.outputs;
-        let mut blend = D3D12_BLEND_DESC::default();
-        for rt in &mut blend.RenderTarget {
-            rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
-        }
-        let mut targets = D3D12_RT_FORMAT_ARRAY::default();
-        for o in outputs.iter().filter(|o| o.kind == 16) {
-            let n = o.row.unwrap_or(0) as usize;
-            targets.RTFormats[n] = target_format(o);
-            targets.NumRenderTargets = targets.NumRenderTargets.max(n as u32 + 1);
-        }
-        let mut depth = D3D12_DEPTH_STENCIL_DESC::default();
-        let mut dsv = DXGI_FORMAT_UNKNOWN;
-        if outputs.iter().any(|o| matches!(o.kind, 17..=19)) {
-            dsv = DXGI_FORMAT_D32_FLOAT;
-            depth.DepthEnable = true.into();
-            depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
-            depth.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-        }
-        if outputs.iter().any(|o| o.kind == 20) {
-            dsv = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
-            depth.StencilEnable = true.into();
-        }
-        let mut stream = Stream {
-            root: Sub(
-                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
-                root.as_raw(),
-            ),
-            ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, code(ms)?),
-            ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, code(ps)?),
-            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend),
-            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, u32::MAX),
-            raster: Sub(
-                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER,
-                D3D12_RASTERIZER_DESC {
-                    FillMode: D3D12_FILL_MODE_SOLID,
-                    CullMode: D3D12_CULL_MODE_NONE,
-                    DepthClipEnable: true.into(),
-                    ..Default::default()
-                },
-            ),
-            depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, depth),
-            targets: Sub(
-                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
-                targets,
-            ),
-            dsv: Sub(
-                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
-                dsv,
-            ),
-            samples: Sub(
-                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC,
-                DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-            ),
-        };
-        let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
-            SizeInBytes: size_of::<Stream>(),
-            pPipelineStateSubobjectStream: (&raw mut stream).cast(),
-        };
-        let _zone = larp_tracy::zone!("pipeline: create (mesh)");
-        // SAFETY: the stream points at live data and outlives the call.
-        unsafe { self.device.CreatePipelineState(&desc) }.map_err(err)
+    }
+
+    fn graphics(
+        &self,
+        root: &RootSignature,
+        programs: &[&HostShader],
+        desc: &GraphicsDesc<'_>,
+    ) -> Result<Pipeline, String> {
+        let layout = root.layout(&bound(programs.iter().copied())?).map_err(err)?;
+        let _zone = larp_tracy::zone!("pipeline: create (graphics)");
+        Pipeline::graphics(&self.device, &layout.vk, desc).map_err(err)
     }
 }
 

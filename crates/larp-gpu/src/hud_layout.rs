@@ -44,9 +44,9 @@ pub(crate) fn virtual_size(output: (u32, u32), edges: bool, scale: f32) -> Optio
 }
 
 pub(crate) fn viewport(
-    original: larp_d3d::D3D12_VIEWPORT,
+    original: crate::d3d12::D3D12_VIEWPORT,
     minimap: bool,
-) -> Option<larp_d3d::D3D12_VIEWPORT> {
+) -> Option<crate::d3d12::D3D12_VIEWPORT> {
     if !active() { return None; }
     let &(width, height) = larp_core::NATIVE_OUTPUT.get()?;
     let (stage_width, stage_height) = virtual_size((width, height), false, 1.0)?;
@@ -55,7 +55,7 @@ pub(crate) fn viewport(
     let edges = minimap && EDGES.load(Ordering::Relaxed);
     virtual_size((width, height), edges, scale)?;
     let left = if edges { 0.0 } else { 1920.0 * (1.0 - ratio) };
-    Some(larp_d3d::D3D12_VIEWPORT {
+    Some(crate::d3d12::D3D12_VIEWPORT {
         TopLeftX: left,
         TopLeftY: 2160.0 * (1.0 - scale),
         Width: 3840.0 * ratio * scale,

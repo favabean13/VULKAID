@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use larp_d3d::*;
+use crate::d3d12::*;
 
 /// What `LARP_INPLACE` asks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

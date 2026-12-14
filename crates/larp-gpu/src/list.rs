@@ -1581,7 +1581,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     crate::barriers::wait(list, crate::barriers::Wait::BufferCopyBefore);
     if std::sync::Arc::ptr_eq(&from, &to) {
         // One buffer: through one of the list's own.
-        use larp_d3d::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        use crate::d3d12::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
         let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, len) else {
             crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
             return true;
@@ -1854,7 +1854,7 @@ fn owned_footprint_source(
     data: u64,
     bytes: u64,
 ) -> Option<(crate::res::Res, u64)> {
-    use larp_d3d::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT};
+    use crate::d3d12::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT};
     let Some(shadow) = crate::shadow::find(data, bytes).filter(|s| s.left(data) >= bytes) else {
         crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
         return None;
@@ -1913,7 +1913,7 @@ fn read_back(
     // the title's rows are pitched as the host's and the offset suits a
     // placed footprint; else not made (said once).
     let owned = if crate::regions::owned(data as usize, bytes as usize) {
-        use larp_d3d::D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+        use crate::d3d12::D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
         let mut title = dst.footprint;
         title.offset = 0;
         let copy = crate::shadow::find(data as u64, bytes).filter(|s| s.left(data as u64) >= bytes);
@@ -1977,7 +1977,7 @@ pub(crate) fn copy_into_block(
     resource: This,
     subresource: u32,
     buffer: &crate::res::Res,
-    footprint: larp_d3d::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    footprint: crate::d3d12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
     let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
         return false;
@@ -2448,8 +2448,8 @@ extern "system" fn ignored_state(_: This) {}
 mod state {
     use super::{This, with_state};
     use crate::draw::{IndexView, VertexView};
-    use larp_d3d::RECT;
-    use larp_d3d::D3D12_VIEWPORT;
+    use crate::d3d12::RECT;
+    use crate::d3d12::D3D12_VIEWPORT;
 
     /// `count` items at `items`, or none.
     fn items<'a, T>(items: *const T, count: u32) -> &'a [T] {

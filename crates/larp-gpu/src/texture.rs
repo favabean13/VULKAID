@@ -14,7 +14,7 @@ use crate::res::D3d as _;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use larp_d3d::*;
+use crate::d3d12::*;
 
 use crate::host::{HostList, host};
 use crate::object::This;

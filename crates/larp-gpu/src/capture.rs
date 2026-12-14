@@ -9,7 +9,7 @@
 use crate::res::D3d as _;
 use std::path::PathBuf;
 
-use larp_d3d::*;
+use crate::d3d12::*;
 use larp_vk::HeapKind;
 
 use crate::hostmem::Pool;

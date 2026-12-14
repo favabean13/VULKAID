@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::gpu::error as vk;
-use larp_d3d::{
+use crate::d3d12::{
     D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
     D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
 };

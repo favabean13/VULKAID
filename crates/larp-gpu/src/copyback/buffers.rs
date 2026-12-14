@@ -70,7 +70,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
-use larp_d3d::*;
+use crate::d3d12::*;
 
 use crate::host::HostList;
 use crate::resource::HostTexture;

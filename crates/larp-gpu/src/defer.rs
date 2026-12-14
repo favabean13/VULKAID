@@ -107,8 +107,8 @@ pub(crate) struct Notes {
     /// records' place in this vector for their address, then the records).
     pub(crate) wide: Vec<u64>,
     pub(crate) vertex: Vec<VertexView>,
-    pub(crate) viewports: Vec<larp_d3d::D3D12_VIEWPORT>,
-    pub(crate) rects: Vec<larp_d3d::RECT>,
+    pub(crate) viewports: Vec<crate::d3d12::D3D12_VIEWPORT>,
+    pub(crate) rects: Vec<crate::d3d12::RECT>,
     pub(crate) targets: Vec<Targets>,
     pub(crate) clears: Vec<Clear>,
     /// Pipelines held until the notes have run.

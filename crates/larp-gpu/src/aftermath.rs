@@ -26,7 +26,7 @@
 //!
 //! The dumps watched are Vulkan's. The device is made with
 //! `VK_NV_device_diagnostics_config` (asked for through
-//! `larp_d3d::ask_extensions`, configured by `larp-vk`): resource tracking,
+//! `crate::d3d12::ask_extensions`, configured by `larp-vk`): resource tracking,
 //! the shaders' debug information and the driver's own checkpoints. Not
 //! its shader error reporting, with which the card stops at reads it
 //! otherwise lets pass; not call stacks.

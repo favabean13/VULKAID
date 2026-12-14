@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use larp_d3d::*;
+use crate::d3d12::*;
 
 use crate::descriptor::View;
 use crate::host::HostList;

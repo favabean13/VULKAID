@@ -11,7 +11,7 @@
 use crate::res::D3d as _;
 use std::sync::Mutex;
 
-use larp_d3d::*;
+use crate::d3d12::*;
 
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;

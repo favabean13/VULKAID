@@ -3,8 +3,8 @@
 use std::sync::{Arc, Mutex};
 
 use crate::gpu::error as vk;
-use larp_d3d::pipeline::Native;
-use larp_d3d::{
+use crate::d3d12::pipeline::Native;
+use crate::d3d12::{
     D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     D3D12_PIPELINE_STATE_STREAM_DESC, D3D12_VERSIONED_ROOT_SIGNATURE_DESC, invalid,
 };
@@ -28,7 +28,7 @@ pub(crate) unsafe fn root_of(
     desc: &D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
 ) -> Result<(Root, Vec<u8>)> {
     // SAFETY: the caller's.
-    let desc = unsafe { larp_d3d::root::from_versioned(desc) }?;
+    let desc = unsafe { crate::d3d12::root::from_versioned(desc) }?;
     let bytes = desc.serialize();
     Ok((made_root(device, desc)?, bytes))
 }
@@ -39,10 +39,10 @@ pub(crate) unsafe fn root_of(
 /// `desc` points at live parameters, ranges and samplers, as D3D12 asks.
 pub(crate) unsafe fn root_from(
     device: &crate::gpu::Device,
-    desc: &larp_d3d::D3D12_ROOT_SIGNATURE_DESC,
+    desc: &crate::d3d12::D3D12_ROOT_SIGNATURE_DESC,
 ) -> Result<Root> {
     // SAFETY: the caller's.
-    made_root(device, unsafe { larp_d3d::root::desc_1_0(desc) })
+    made_root(device, unsafe { crate::d3d12::root::desc_1_0(desc) })
 }
 
 fn made_root(device: &crate::gpu::Device, desc: larp_vk::RootDesc) -> Result<Root> {
@@ -88,7 +88,7 @@ impl Pso {
     ) -> Result<Self> {
         // SAFETY: the caller's.
         Self::of(device, unsafe {
-            larp_d3d::pipeline::native_compute(device.lanes(), root, d)
+            crate::d3d12::pipeline::native_compute(device.lanes(), root, d)
         })
     }
 
@@ -97,7 +97,7 @@ impl Pso {
         let words =
             larp_spirv::module(name).ok_or_else(|| invalid(format!("no program {name}")))?;
         let d = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            CS: larp_d3d::D3D12_SHADER_BYTECODE {
+            CS: crate::d3d12::D3D12_SHADER_BYTECODE {
                 pShaderBytecode: words.as_ptr().cast(),
                 BytecodeLength: words.len() * 4,
             },
@@ -118,7 +118,7 @@ impl Pso {
     ) -> Result<Self> {
         // SAFETY: the caller's.
         Self::of(device, unsafe {
-            larp_d3d::pipeline::native_graphics(device.lanes(), root, d)
+            crate::d3d12::pipeline::native_graphics(device.lanes(), root, d)
         })
     }
 
@@ -133,7 +133,7 @@ impl Pso {
     ) -> Result<Self> {
         // SAFETY: the caller's.
         Self::of(device, unsafe {
-            larp_d3d::pipeline::native_stream(device.lanes(), root, d)
+            crate::d3d12::pipeline::native_stream(device.lanes(), root, d)
         })
     }
 

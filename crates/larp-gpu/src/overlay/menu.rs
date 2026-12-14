@@ -9,7 +9,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use larp_d3d::*;
+use crate::d3d12::*;
 
 pub use larp_imgui::{Kind, MenuRow, MenuView, Tone};
 

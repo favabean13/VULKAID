@@ -70,8 +70,8 @@ pub struct OverrideVersion {
 
 /// A DXGI format as the runtime names it (`FfxApiSurfaceFormat`, whichever its backend; 0,
 /// unknown, for the ones it has none for).
-pub fn surface_format(format: larp_d3d::DXGI_FORMAT) -> u32 {
-    use larp_d3d::*;
+pub fn surface_format(format: crate::d3d12::DXGI_FORMAT) -> u32 {
+    use crate::d3d12::*;
     match format {
         DXGI_FORMAT_R32G32B32A32_TYPELESS => 1,
         DXGI_FORMAT_R32G32B32A32_UINT => 2,

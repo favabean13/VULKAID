@@ -38,7 +38,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 
-use larp_d3d::{DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
+use crate::d3d12::{DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
 
 use crate::ffx::{self, Header, OK, Resource};
 
@@ -404,7 +404,7 @@ impl Context {
 
 #[cfg(test)]
 mod tests {
-    use larp_d3d::DXGI_FORMAT_R8G8B8A8_UNORM;
+    use crate::d3d12::DXGI_FORMAT_R8G8B8A8_UNORM;
 
     use super::*;
 

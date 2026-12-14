@@ -14,8 +14,8 @@ use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 
-use larp_d3d::RECT;
-use larp_d3d::*;
+use crate::d3d12::RECT;
+use crate::d3d12::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -2027,9 +2027,9 @@ fn host_device() -> windows::core::Result<crate::gpu::Device> {
 
 /// The LUID of the card the host device is made on ([`host_device`]), for
 /// what asks before the device exists (Skodar's feature checks).
-pub(crate) fn host_adapter_luid() -> Option<larp_d3d::LUID> {
+pub(crate) fn host_adapter_luid() -> Option<crate::d3d12::LUID> {
     let l = host_card()?.luid?;
-    Some(larp_d3d::LUID {
+    Some(crate::d3d12::LUID {
         LowPart: u32::from_le_bytes([l[0], l[1], l[2], l[3]]),
         HighPart: i32::from_le_bytes([l[4], l[5], l[6], l[7]]),
     })
@@ -12983,7 +12983,7 @@ pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
 /// knows each monitor's DPI, whatever the process declared of itself (one
 /// that declared nothing is told 96 and a client area scaled to match).
 pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
-    use larp_d3d::RECT;
+    use crate::d3d12::RECT;
     use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
     use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
     #[link(name = "user32")]
@@ -13546,7 +13546,7 @@ fn chosen_monitor() -> Option<windows::Win32::Graphics::Gdi::MONITORINFO> {
 }
 
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
-    use larp_d3d::POINT;
+    use crate::d3d12::POINT;
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
     const CLASS: PCWSTR = w!("larp");
     // SAFETY: registers our class once and creates a window of it.

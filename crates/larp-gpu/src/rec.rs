@@ -120,7 +120,7 @@ pub(crate) fn copy_texture_region(
 
 /// A D3D12 box as `larp-vk`'s.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn box3(b: &larp_d3d::D3D12_BOX) -> larp_vk::Box3 {
+pub(crate) fn box3(b: &crate::d3d12::D3D12_BOX) -> larp_vk::Box3 {
     larp_vk::Box3 {
         left: b.left,
         top: b.top,
@@ -132,7 +132,7 @@ pub(crate) fn box3(b: &larp_d3d::D3D12_BOX) -> larp_vk::Box3 {
 }
 
 /// A placed footprint as `larp-vk`'s.
-pub(crate) fn placed(f: &larp_d3d::D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> larp_vk::Placed {
+pub(crate) fn placed(f: &crate::d3d12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> larp_vk::Placed {
     larp_vk::Placed {
         offset: f.Offset,
         width: f.Footprint.Width,
@@ -251,7 +251,7 @@ fn buffer_of<'a>(r: &'a larp_vk::Resource, what: &str) -> larp_vk::Result<&'a la
 /// `compacted` where not 0.
 pub(crate) fn build_structure(
     list: &crate::cmd::List,
-    d: &larp_d3d::D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
+    d: &crate::d3d12::D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
     compacted: u64,
 ) {
     on(list, "a ray-tracing structure build", |l| {
@@ -314,7 +314,7 @@ pub(crate) fn copy_structure(list: &crate::cmd::List, to: u64, from: u64, compac
 /// # Safety
 /// `d`'s arrays (of descriptions or pointers to them) hold `NumDescs` entries.
 pub(crate) unsafe fn build_inputs<'a>(
-    d: &larp_d3d::D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+    d: &crate::d3d12::D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
     geometries: &'a mut Vec<larp_vk::Geometry>,
 ) -> larp_vk::BuildInputs<'a> {
     const POINTERS: i32 = 1;
@@ -374,8 +374,8 @@ pub(crate) enum Bar<'a> {
     /// All of a resource from one D3D12 state to another.
     Move(
         &'a crate::res::Res,
-        larp_d3d::D3D12_RESOURCE_STATES,
-        larp_d3d::D3D12_RESOURCE_STATES,
+        crate::d3d12::D3D12_RESOURCE_STATES,
+        crate::d3d12::D3D12_RESOURCE_STATES,
     ),
     /// Unordered accesses before against those after.
     Uav,
@@ -388,7 +388,7 @@ pub(crate) fn barrier(list: &crate::cmd::List, bars: &[Bar<'_>]) {
     /// Barriers converted at once on the stack.
     const AT_ONCE: usize = 16;
     // (COMMON and PRESENT are one: the back buffers are ordinary images)
-    let state = |s: larp_d3d::D3D12_RESOURCE_STATES| match larp_vk::State::from_d3d12(s.0 as u32) {
+    let state = |s: crate::d3d12::D3D12_RESOURCE_STATES| match larp_vk::State::from_d3d12(s.0 as u32) {
         larp_vk::State::Present => larp_vk::State::Common,
         s => s,
     };
@@ -432,7 +432,7 @@ pub(crate) fn barrier(list: &crate::cmd::List, bars: &[Bar<'_>]) {
 
 /// The render-target or depth-stencil view in the slot `at`.
 fn target_view(
-    at: larp_d3d::D3D12_CPU_DESCRIPTOR_HANDLE,
+    at: crate::d3d12::D3D12_CPU_DESCRIPTOR_HANDLE,
     what: &str,
 ) -> larp_vk::Result<std::sync::Arc<larp_vk::ImageView>> {
     // SAFETY: the layer's handles are slots of its live heaps.
@@ -443,7 +443,7 @@ fn target_view(
 }
 
 /// D3D12's rectangles as Vulkan's.
-fn rects(rects: Option<&[larp_d3d::RECT]>) -> Vec<larp_vk::vk::Rect2D> {
+fn rects(rects: Option<&[crate::d3d12::RECT]>) -> Vec<larp_vk::vk::Rect2D> {
     rects
         .unwrap_or(&[])
         .iter()
@@ -466,7 +466,7 @@ const VIEWPORTS: usize = 16;
 const TARGETS: usize = 8;
 const SLOTS: usize = 32;
 
-fn rect(r: &larp_d3d::RECT) -> larp_vk::vk::Rect2D {
+fn rect(r: &crate::d3d12::RECT) -> larp_vk::vk::Rect2D {
     let (x, y) = (r.left.max(0), r.top.max(0));
     larp_vk::vk::Rect2D {
         offset: larp_vk::vk::Offset2D { x, y },
@@ -478,7 +478,7 @@ fn rect(r: &larp_d3d::RECT) -> larp_vk::vk::Rect2D {
 }
 
 /// `RSSetViewports`.
-pub(crate) fn viewports(list: &crate::cmd::List, viewports: &[larp_d3d::D3D12_VIEWPORT]) {
+pub(crate) fn viewports(list: &crate::cmd::List, viewports: &[crate::d3d12::D3D12_VIEWPORT]) {
     let mut v = [larp_vk::Viewport::default(); VIEWPORTS];
     for (to, from) in v.iter_mut().zip(viewports) {
         *to = larp_vk::Viewport {
@@ -495,7 +495,7 @@ pub(crate) fn viewports(list: &crate::cmd::List, viewports: &[larp_d3d::D3D12_VI
 }
 
 /// `RSSetScissorRects`.
-pub(crate) fn scissors(list: &crate::cmd::List, rects: &[larp_d3d::RECT]) {
+pub(crate) fn scissors(list: &crate::cmd::List, rects: &[crate::d3d12::RECT]) {
     let mut r = [larp_vk::vk::Rect2D::default(); VIEWPORTS];
     for (to, from) in r.iter_mut().zip(rects) {
         *to = rect(from);
@@ -532,9 +532,9 @@ pub(crate) fn depth_bounds(list: &crate::cmd::List, min: f32, max: f32) {
 pub(crate) fn targets_of(
     list: &crate::cmd::List,
     count: u32,
-    targets: Option<*const larp_d3d::D3D12_CPU_DESCRIPTOR_HANDLE>,
+    targets: Option<*const crate::d3d12::D3D12_CPU_DESCRIPTOR_HANDLE>,
     single: bool,
-    depth: Option<*const larp_d3d::D3D12_CPU_DESCRIPTOR_HANDLE>,
+    depth: Option<*const crate::d3d12::D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) {
     let view = |ptr: usize| {
         // SAFETY: the layer's handles are slots of its live heaps.
@@ -598,9 +598,9 @@ pub(crate) fn index_buffer(list: &crate::cmd::List, view: (&crate::res::Res, u64
 /// `ClearRenderTargetView`: the target in the slot `at` (an integer format's as integers).
 pub(crate) fn clear_target(
     list: &crate::cmd::List,
-    at: larp_d3d::D3D12_CPU_DESCRIPTOR_HANDLE,
+    at: crate::d3d12::D3D12_CPU_DESCRIPTOR_HANDLE,
     color: &[f32; 4],
-    within: Option<&[larp_d3d::RECT]>,
+    within: Option<&[crate::d3d12::RECT]>,
 ) {
     on(list, "a target clear", |l| {
         let view = target_view(at, "render-target")?;
@@ -619,11 +619,11 @@ pub(crate) fn clear_target(
 /// `ClearDepthStencilView`: depth (`flags` 1) and stencil (2) of the view in the slot `at`.
 pub(crate) fn clear_depth(
     list: &crate::cmd::List,
-    at: larp_d3d::D3D12_CPU_DESCRIPTOR_HANDLE,
+    at: crate::d3d12::D3D12_CPU_DESCRIPTOR_HANDLE,
     flags: u32,
     depth: f32,
     stencil: u8,
-    within: Option<&[larp_d3d::RECT]>,
+    within: Option<&[crate::d3d12::RECT]>,
 ) {
     on(list, "a depth clear", |l| {
         let view = target_view(at, "depth-stencil")?;
@@ -670,12 +670,12 @@ pub(crate) trait Pass {
     fn targets(
         &self,
         count: u32,
-        targets: Option<*const larp_d3d::D3D12_CPU_DESCRIPTOR_HANDLE>,
+        targets: Option<*const crate::d3d12::D3D12_CPU_DESCRIPTOR_HANDLE>,
         single: bool,
-        depth: Option<*const larp_d3d::D3D12_CPU_DESCRIPTOR_HANDLE>,
+        depth: Option<*const crate::d3d12::D3D12_CPU_DESCRIPTOR_HANDLE>,
     );
-    fn viewports(&self, viewports: &[larp_d3d::D3D12_VIEWPORT]);
-    fn scissors(&self, rects: &[larp_d3d::RECT]);
+    fn viewports(&self, viewports: &[crate::d3d12::D3D12_VIEWPORT]);
+    fn scissors(&self, rects: &[crate::d3d12::RECT]);
     fn topology(&self, topology: u32);
     fn draw(&self, vertices: u32, instances: u32, first: u32, first_instance: u32);
     fn dispatch(&self, x: u32, y: u32, z: u32);
@@ -717,18 +717,18 @@ impl Pass for crate::cmd::List {
     fn targets(
         &self,
         count: u32,
-        targets: Option<*const larp_d3d::D3D12_CPU_DESCRIPTOR_HANDLE>,
+        targets: Option<*const crate::d3d12::D3D12_CPU_DESCRIPTOR_HANDLE>,
         single: bool,
-        depth: Option<*const larp_d3d::D3D12_CPU_DESCRIPTOR_HANDLE>,
+        depth: Option<*const crate::d3d12::D3D12_CPU_DESCRIPTOR_HANDLE>,
     ) {
         targets_of(self, count, targets, single, depth);
     }
 
-    fn viewports(&self, v: &[larp_d3d::D3D12_VIEWPORT]) {
+    fn viewports(&self, v: &[crate::d3d12::D3D12_VIEWPORT]) {
         viewports(self, v);
     }
 
-    fn scissors(&self, rects: &[larp_d3d::RECT]) {
+    fn scissors(&self, rects: &[crate::d3d12::RECT]) {
         scissors(self, rects);
     }
 

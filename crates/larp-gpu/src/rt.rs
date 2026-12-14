@@ -102,7 +102,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use larp_d3d::*;
+use crate::d3d12::*;
 
 use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};

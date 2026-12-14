@@ -16,8 +16,8 @@ use larp_shader::{ResourceType, RootType, UsedResource};
 
 use crate::askwhy::{Ask, Who};
 use crate::descriptor::View;
-use larp_d3d::RECT;
-use larp_d3d::*;
+use crate::d3d12::RECT;
+use crate::d3d12::*;
 
 use crate::host::HostList;
 use crate::object::This;

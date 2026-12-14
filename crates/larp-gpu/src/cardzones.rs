@@ -338,7 +338,7 @@ fn stamps(count: u32) -> Option<Stamps> {
     let device = &crate::host::host()?.device;
     let mut at = std::ptr::null_mut();
     let heap = crate::rec::query_heap(device.par_made(9), larp_vk::QueryKind::Timestamp, count).ok()?;
-    let back = crate::res::buffer(device.vk(), crate::hostmem::Pool::Diagnostics, larp_vk::HeapKind::Readback, u64::from(count) * 8 * 2, larp_d3d::D3D12_RESOURCE_FLAG_NONE).ok()?;
+    let back = crate::res::buffer(device.vk(), crate::hostmem::Pool::Diagnostics, larp_vk::HeapKind::Readback, u64::from(count) * 8 * 2, crate::d3d12::D3D12_RESOURCE_FLAG_NONE).ok()?;
     crate::rec::map(&back, &mut at).ok()?;
     Some(Stamps { heap, back, at: at.cast(), count })
 }

@@ -420,7 +420,6 @@ dependencies = [
  "anyhow",
  "blake3",
  "larp-core",
- "larp-d3d",
  "larp-formats",
  "larp-imgui",
  "larp-pipeline",
@@ -510,7 +509,6 @@ name = "larp-shader"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "larp-d3d",
  "larp-tracy",
  "larp-vk",
  "thiserror",

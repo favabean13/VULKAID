@@ -2,7 +2,7 @@
 //! (`larp_vk::Resource`) and views as `larp-vk` takes them: no D3D12 view description is made
 //! or read. The slots are `larp-vk`'s ([`larp_vk::SlotHeap`]).
 
-use larp_d3d::{D3D12_CPU_DESCRIPTOR_HANDLE};
+use crate::d3d12::{D3D12_CPU_DESCRIPTOR_HANDLE};
 use larp_vk::{Desc, TexView, ViewUse, vk};
 
 /// Writes `desc` into the slot `at`.
@@ -145,7 +145,7 @@ pub(crate) fn null(at: D3D12_CPU_DESCRIPTOR_HANDLE, uav: bool) {
 }
 
 /// A D3D12 sampler description as larp-vk's.
-pub(crate) fn sampler_desc(d: &larp_d3d::D3D12_SAMPLER_DESC) -> larp_vk::SamplerDesc {
+pub(crate) fn sampler_desc(d: &crate::d3d12::D3D12_SAMPLER_DESC) -> larp_vk::SamplerDesc {
     larp_vk::SamplerDesc {
         filter: d.Filter.0 as u32,
         address: [d.AddressU.0 as u32, d.AddressV.0 as u32, d.AddressW.0 as u32],
@@ -203,8 +203,8 @@ pub(crate) fn empty(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 
 /// A render-target view's description (the title's, or the layer's) as `larp-vk`'s; `None`
 /// for a dimension the host does not draw into.
-pub(crate) fn rtv_view(d: &larp_d3d::D3D12_RENDER_TARGET_VIEW_DESC) -> Option<TexView> {
-    use larp_d3d::*;
+pub(crate) fn rtv_view(d: &crate::d3d12::D3D12_RENDER_TARGET_VIEW_DESC) -> Option<TexView> {
+    use crate::d3d12::*;
     use vk::ImageViewType as T;
     // SAFETY: each arm reads the member its dimension names.
     let (dim, mip, layers) = unsafe {
@@ -249,8 +249,8 @@ pub(crate) fn rtv_view(d: &larp_d3d::D3D12_RENDER_TARGET_VIEW_DESC) -> Option<Te
 
 /// A depth-stencil view's description as `larp-vk`'s, and whether it is read only (depth or
 /// stencil); `None` for a dimension the host does not draw into.
-pub(crate) fn dsv_view(d: &larp_d3d::D3D12_DEPTH_STENCIL_VIEW_DESC) -> Option<(TexView, bool)> {
-    use larp_d3d::*;
+pub(crate) fn dsv_view(d: &crate::d3d12::D3D12_DEPTH_STENCIL_VIEW_DESC) -> Option<(TexView, bool)> {
+    use crate::d3d12::*;
     use vk::ImageViewType as T;
     // SAFETY: each arm reads the member its dimension names.
     let (dim, mip, layers) = unsafe {

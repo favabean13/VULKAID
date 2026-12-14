@@ -199,7 +199,7 @@ pub fn run(
     }
     let host = if pipelines {
         let h = Host::new().map_err(anyhow::Error::msg)?;
-        println!("host         {}", h.device.vk().name());
+        println!("host         {}", h.device.name());
         Some(Arc::new((h, host::stub_ps())))
     } else {
         None

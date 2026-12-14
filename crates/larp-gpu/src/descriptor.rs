@@ -357,7 +357,7 @@ impl RtvRecord {
     /// The view description in the host's type (the same layout).
     pub(crate) fn desc(
         &self,
-    ) -> Option<larp_d3d::D3D12_RENDER_TARGET_VIEW_DESC> {
+    ) -> Option<crate::d3d12::D3D12_RENDER_TARGET_VIEW_DESC> {
         const TEXTURE_2D: u32 = 4;
         self.host_desc(TEXTURE_2D)
     }
@@ -365,7 +365,7 @@ impl RtvRecord {
     /// The depth view description in the host's type (the same layout).
     pub(crate) fn depth_desc(
         &self,
-    ) -> Option<larp_d3d::D3D12_DEPTH_STENCIL_VIEW_DESC> {
+    ) -> Option<crate::d3d12::D3D12_DEPTH_STENCIL_VIEW_DESC> {
         const TEXTURE_2D: u32 = 3;
         self.host_desc(TEXTURE_2D)
     }

@@ -31,8 +31,8 @@ use crate::res::D3d as _;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use larp_d3d::RECT;
-use larp_d3d::*;
+use crate::d3d12::RECT;
+use crate::d3d12::*;
 
 /// Live exposure offset in EV (`LARP_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
 static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0);

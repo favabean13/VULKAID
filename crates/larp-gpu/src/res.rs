@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use larp_d3d::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAGS};
+use crate::d3d12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAGS};
 use larp_vk::{HeapKind, Place, ResourceDesc};
 
 use crate::hostmem::Pool;

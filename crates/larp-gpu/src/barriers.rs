@@ -80,7 +80,7 @@
 //! With diagnostics each call and each wait of the layer's own is a line of
 //! the frame dump's ops file, and the diagnostics report counts them.
 
-use larp_d3d::{D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER};
+use crate::d3d12::{D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER};
 
 use crate::host::HostList;
 
@@ -123,7 +123,7 @@ const ACCESS_SHADING_RATE_SOURCE: u32 = 0x10000;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 
 const _: () = {
-    use larp_d3d::*;
+    use crate::d3d12::*;
     assert!(SYNC_DRAW == D3D12_BARRIER_SYNC_DRAW.0 as u32);
     assert!(SYNC_INDEX_INPUT == D3D12_BARRIER_SYNC_INDEX_INPUT.0 as u32);
     assert!(SYNC_VERTEX_SHADING == D3D12_BARRIER_SYNC_VERTEX_SHADING.0 as u32);

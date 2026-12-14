@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use larp_d3d::HANDLE;
+use crate::d3d12::HANDLE;
 use larp_vk::{Lane, Lanes};
 use windows::core::Result;
 

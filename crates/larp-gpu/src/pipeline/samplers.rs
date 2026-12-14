@@ -24,7 +24,7 @@ use crate::pso::Root;
 use std::sync::{Mutex, OnceLock};
 
 use larp_shader::emit::StaticSampler;
-use larp_d3d::*;
+use crate::d3d12::*;
 
 /// Filter, the three address modes, LOD bias (bits), anisotropy, comparison,
 /// border, least and greatest LOD (bits).

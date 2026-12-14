@@ -3,7 +3,7 @@
 //! fields. (Immediate samplers in shader code come decoded with the
 //! translation.)
 
-use larp_d3d::*;
+use crate::d3d12::*;
 
 /// The fields both forms share.
 #[derive(Debug, Clone, Copy, PartialEq)]

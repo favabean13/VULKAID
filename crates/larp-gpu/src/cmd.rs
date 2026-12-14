@@ -12,7 +12,7 @@
 use crate::pso::{Pso, Root};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use larp_d3d::{fail, invalid};
+use crate::d3d12::{fail, invalid};
 use larp_vk::{Desc, HeapBind, Kept, Pushed, QueueKind, vk};
 use windows::core::Result;
 

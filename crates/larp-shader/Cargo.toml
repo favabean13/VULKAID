@@ -14,12 +14,11 @@ zlib-rs.workspace = true
 blake3.workspace = true
 larp-tracy.workspace = true
 windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
-larp-d3d = { workspace = true, optional = true }
 larp-vk = { workspace = true, optional = true }
 
 [features]
 # Host pipeline checks on Vulkan (`emit::host`).
-host = ["dep:larp-d3d", "dep:larp-vk"]
+host = ["dep:larp-vk"]
 # Debugging switches (emitted-module dumps and the like).
 diagnostics = []
 

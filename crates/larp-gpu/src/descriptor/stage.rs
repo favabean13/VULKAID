@@ -130,7 +130,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use larp_tracy::locks::Counted as _;
 
-use larp_d3d::*;
+use crate::d3d12::*;
 
 use super::{KIND_SHIFT, MIP, PLACED, Record, View, view_at};
 use crate::object::This;

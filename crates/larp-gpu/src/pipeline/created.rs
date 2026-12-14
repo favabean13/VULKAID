@@ -44,9 +44,9 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use larp_d3d::*;
-use larp_d3d::DXGI_FORMAT;
-use larp_d3d::PCSTR;
+use crate::d3d12::*;
+use crate::d3d12::DXGI_FORMAT;
+use crate::d3d12::PCSTR;
 
 use super::Shader;
 use super::host::GraphicsState;

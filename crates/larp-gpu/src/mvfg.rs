@@ -26,7 +26,7 @@ use crate::res::D3d as _;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
-use larp_d3d::*;
+use crate::d3d12::*;
 
 use crate::host::transition;
 
@@ -74,7 +74,7 @@ fn pq(format: DXGI_FORMAT) -> bool {
 
 #[cfg(test)]
 mod hdr_tests {
-    use larp_d3d::DXGI_FORMAT_R8G8B8A8_UNORM;
+    use crate::d3d12::DXGI_FORMAT_R8G8B8A8_UNORM;
 
     use super::*;
 

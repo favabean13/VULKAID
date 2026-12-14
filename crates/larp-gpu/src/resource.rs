@@ -261,7 +261,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
     let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
         return format;
     };
-    use larp_d3d::*;
+    use crate::d3d12::*;
     static REFUSED: std::sync::OnceLock<[bool; 3]> = std::sync::OnceLock::new();
     let refused = REFUSED.get_or_init(|| {
         STAND_INS.map(|(f, stand_in)| {
@@ -270,7 +270,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
             };
             let both = D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0
                 | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
-            let refused = !host.device.supports(larp_d3d::DXGI_FORMAT(f as i32), both, 0);
+            let refused = !host.device.supports(crate::d3d12::DXGI_FORMAT(f as i32), both, 0);
             if refused {
                 tracing::debug!(
                     format = f,
@@ -1791,7 +1791,7 @@ pub(crate) static HOST_TEXTURES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The bytes the host allocates for a texture described by `desc`.
-fn host_bytes(desc: larp_d3d::D3D12_RESOURCE_DESC) -> u64 {
+fn host_bytes(desc: crate::d3d12::D3D12_RESOURCE_DESC) -> u64 {
     let Some(host) = crate::host::host() else {
         return 0;
     };
@@ -2551,7 +2551,7 @@ pub(crate) extern "system" fn create_at_address(
             let d = host_desc(&desc);
             // SAFETY: the description has the host layout (as in
             // `host_texture`).
-            let plain = unsafe { std::ptr::from_ref(&d).cast::<larp_d3d::D3D12_RESOURCE_DESC>().read() };
+            let plain = unsafe { std::ptr::from_ref(&d).cast::<crate::d3d12::D3D12_RESOURCE_DESC>().read() };
             // (The title gives an object at an address no castable list.)
             let casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, &[]);
             crate::poolheap::member(object, address as usize, (address + title.size) as usize, plain, casts.into_boxed_slice());
@@ -2800,7 +2800,7 @@ pub(crate) fn placed_layout(desc: &[u32; 14]) -> Option<texture::Layout> {
 /// The description [`placed_host_texture`] makes the host texture of
 /// `desc` (words) with; `None` for a buffer's. The host texture's
 /// subresources and their footprints follow from it alone.
-pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<larp_d3d::D3D12_RESOURCE_DESC> {
+pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<crate::d3d12::D3D12_RESOURCE_DESC> {
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     if d.dimension == BUFFER {
@@ -2809,7 +2809,7 @@ pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<larp_d3d::D3D12_RESOU
     let d = host_desc(&d);
     // SAFETY: the description has the host layout (checked size, same
     // fields).
-    Some(unsafe { std::ptr::from_ref(&d).cast::<larp_d3d::D3D12_RESOURCE_DESC>().read() })
+    Some(unsafe { std::ptr::from_ref(&d).cast::<crate::d3d12::D3D12_RESOURCE_DESC>().read() })
 }
 
 /// A host texture for a texture the title placed in memory, with the

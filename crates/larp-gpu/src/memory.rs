@@ -41,7 +41,7 @@ use crate::res::D3d as _;
 use std::sync::{Arc, Mutex};
 
 use larp_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES};
-use larp_d3d::*;
+use crate::d3d12::*;
 
 use crate::askwhy::{Ask, Who};
 use crate::descriptor::host::HostHeap;

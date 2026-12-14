@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use larp_d3d::*;
+use crate::d3d12::*;
 
 use super::{Look, Panel, Picture};
 

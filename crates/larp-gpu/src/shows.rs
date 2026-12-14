@@ -16,7 +16,7 @@
 //!
 //! In a build without diagnostics the functions are empty.
 
-use larp_d3d::{D3D12_CPU_DESCRIPTOR_HANDLE};
+use crate::d3d12::{D3D12_CPU_DESCRIPTOR_HANDLE};
 
 #[cfg(feature = "diagnostics")]
 pub(crate) use on::{WHAT, gone, heap, line, listed, stale_any};

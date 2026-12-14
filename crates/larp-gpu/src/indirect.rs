@@ -36,7 +36,7 @@
 
 use crate::pso::{Pso, Root};
 use crate::rec::Pass as _;
-use larp_d3d::*;
+use crate::d3d12::*;
 
 use crate::host::{HostList, host};
 

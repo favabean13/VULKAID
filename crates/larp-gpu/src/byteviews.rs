@@ -6,7 +6,7 @@
 //! a buffer view's offset and range are 64-bit, so the facade's
 //! `CreateShaderResourceView` places any view by element: one path.
 
-use larp_d3d::*;
+use crate::d3d12::*;
 
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`, of `element`
 /// bytes an element: written straight into the host's view heap as larp-vk takes it (bytes

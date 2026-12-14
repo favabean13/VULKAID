@@ -15,7 +15,7 @@
 //! Chosen at the start (`frame_generator = skodar` in the settings, or
 //! `LARP_FRAME_GENERATOR=skodar`): Streamline has to be in before the
 //! host device is made, which then loads Vulkan from Streamline's interposer
-//! (`larp_d3d::use_loader`): its `vkCreateDevice` adds the extensions, features
+//! (`crate::d3d12::use_loader`): its `vkCreateDevice` adds the extensions, features
 //! and queues its features need, and its swap chain and present calls are
 //! the ones the host's swap chain makes and presents with. With anything
 //! missing (the folder, a signature, the feature on this card, a device
@@ -293,7 +293,7 @@ fn requirements(sl: &Sl, feature: u32) -> String {
 
 /// The adapter the host device is made on (`crate::host` chooses it: the
 /// default one, or a discrete card beside an integrated default), by its LUID.
-fn default_adapter_luid() -> Option<larp_d3d::LUID> {
+fn default_adapter_luid() -> Option<crate::d3d12::LUID> {
     crate::host::host_adapter_luid()
 }
 

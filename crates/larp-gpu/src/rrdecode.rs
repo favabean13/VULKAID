@@ -19,7 +19,7 @@ use crate::res::D3d as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use larp_d3d::*;
+use crate::d3d12::*;
 
 /// A side of the square of pixels a thread group decodes.
 const GROUP: u32 = 8;

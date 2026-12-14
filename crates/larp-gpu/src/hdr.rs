@@ -8,8 +8,8 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use larp_d3d::{DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM};
-use larp_d3d::DXGI_HDR_METADATA_HDR10;
+use crate::d3d12::{DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM};
+use crate::d3d12::DXGI_HDR_METADATA_HDR10;
 
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 

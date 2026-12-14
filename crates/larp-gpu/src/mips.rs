@@ -230,7 +230,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
-use larp_d3d::*;
+use crate::d3d12::*;
 
 use crate::descriptor::View;
 use crate::texevents::{Hosted, Shape};

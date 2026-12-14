@@ -8,9 +8,9 @@
 
 use std::ffi::c_void;
 
-use larp_d3d::{
+use crate::d3d12::{
     D3D_ROOT_SIGNATURE_VERSION, D3D12_ROOT_SIGNATURE_DESC, D3D12_ROOT_SIGNATURE_FLAGS,
-    D3D12_VERSIONED_ROOT_SIGNATURE_DESC, D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0, Deserialized,
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC, D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0,
 };
 
 use crate::object::{
@@ -87,7 +87,7 @@ unsafe fn serialized(
         *flags = D3D12_ROOT_SIGNATURE_FLAGS(flags.0 & !CONSOLE_FLAGS);
     }
     // SAFETY: the caller's.
-    match unsafe { larp_d3d::root::from_versioned(&desc) } {
+    match unsafe { crate::d3d12::root::from_versioned(&desc) } {
         Ok(desc) => {
             let blob_object = Box::new(Blob {
                 object: Object::new(&BLOB_FUNCTIONS),
@@ -172,7 +172,7 @@ static BLOB_FUNCTIONS: Table<5> = Table([
 #[repr(C)]
 struct Deserializer {
     object: Object,
-    read: Deserialized,
+    read: crate::d3d12::root::Deserialized,
 }
 
 /// `d3d12_xs!D3D12CreateRootSignatureDeserializer`. The title's upscaler
@@ -188,7 +188,7 @@ pub extern "system" fn create_deserializer(
     }
     // SAFETY: the title passes `size` bytes.
     let bytes = unsafe { std::slice::from_raw_parts(blob, size) };
-    match larp_d3d::root::deserialize_root_signature(bytes) {
+    match crate::d3d12::root::deserialize_root_signature(bytes) {
         Ok(read) => {
             let made = Box::new(Deserializer {
                 object: Object::new(&DESERIALIZER_FUNCTIONS),

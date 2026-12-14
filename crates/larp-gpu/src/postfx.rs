@@ -59,8 +59,8 @@ use crate::res::D3d as _;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
-use larp_d3d::RECT;
-use larp_d3d::*;
+use crate::d3d12::RECT;
+use crate::d3d12::*;
 
 use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_RENDER_TARGET};
 use crate::host::HostList;
@@ -442,7 +442,7 @@ pub(crate) fn record(list: &HostList, target: &crate::res::Res, view: Option<D3D
         MaxDepth: 1.0,
     }]);
     l.scissors(&[RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 }]);
-    l.topology(larp_d3d::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32);
+    l.topology(crate::d3d12::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32);
     l.draw(3, 1, 0, 0);
     list.keep_res(&copy);
     PASSES.fetch_add(1, Relaxed);

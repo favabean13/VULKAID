@@ -351,7 +351,7 @@ fn finish(list: &crate::host::HostList, q: &Open) {
 
 /// A chunk of host slots: an occlusion heap and a mapped read-back buffer.
 fn chunk() -> Option<Chunk> {
-    use larp_d3d::*;
+    use crate::d3d12::*;
     
     let device = &crate::host::host()?.device;
     let mut data = std::ptr::null_mut();
