@@ -97,9 +97,9 @@ dependencies = [
 name = "bandaid-launcher"
 version = "0.1.0"
 dependencies = [
- "larp-d3d",
  "larp-imgui",
  "larp-vk",
+ "raw-window-handle",
  "windows",
 ]
 
@@ -373,19 +373,6 @@ dependencies = [
  "thiserror",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "larp-d3d"
-version = "0.1.0"
-dependencies = [
- "larp-spirv",
- "larp-vk",
- "raw-window-handle",
- "tracing",
- "windows",
- "windows-result",
- "windows-sys",
 ]
 
 [[package]]

@@ -26,7 +26,6 @@ larp-deflate = { path = "crates/larp-deflate" }
 larp-imgui = { path = "crates/larp-imgui" }
 larp-vk = { path = "crates/larp-vk" }
 larp-spirv = { path = "crates/larp-spirv" }
-larp-d3d = { path = "crates/larp-d3d" }
 
 # External crates
 anyhow = "1.0.104"

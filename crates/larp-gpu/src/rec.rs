@@ -1,7 +1,6 @@
 //! Commands the layer records on a host list's Vulkan list itself (`larp_vk::List`), with the
 //! Vulkan buffers and images of the resources they name: copies, resolves, clears, queries and
-//! ray-tracing structures. What `larp-d3d`'s list did with them, without its D3D12 types: a
-//! step of moving `larp-gpu` off `larp-d3d` (`docs/vulkan-port.md`).
+//! ray-tracing structures.
 
 /// Runs `f` on the open Vulkan list of `list`; what fails (`what` names the command) is left
 /// out with a warning, as a closed list's commands are.

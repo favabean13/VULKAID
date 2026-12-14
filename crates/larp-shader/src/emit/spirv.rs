@@ -552,7 +552,7 @@ impl Builder {
     }
 
     /// An `OpModuleProcessed` note: what a host reads of the module that SPIR-V has no
-    /// instruction for (`larp.wave_size=<n>`, `larp_d3d::reflect`).
+    /// instruction for (`larp.wave_size=<n>`, `larp_vk::reflect`).
     pub fn processed(&mut self, note: &str) {
         inst(&mut self.processed, op::MODULE_PROCESSED, &string(note));
     }

@@ -12,9 +12,9 @@ name = "bandaid-launcher"
 path = "src/main.rs"
 
 [dependencies]
-larp-d3d.workspace = true
 larp-imgui.workspace = true
 larp-vk.workspace = true
+raw-window-handle = "0.6.2"
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

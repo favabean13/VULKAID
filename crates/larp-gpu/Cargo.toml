@@ -1,6 +1,6 @@
 [package]
 name = "larp-gpu"
-description = "D3D12.X command streams and GPU memory, translated onto the host's Vulkan (through larp-d3d)."
+description = "D3D12.X command streams and GPU memory, translated onto the host's Vulkan (larp-vk)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
