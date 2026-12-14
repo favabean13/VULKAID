@@ -1,15 +1,15 @@
-//! What a descriptor slot holds on the processor side ([`Desc`]), and the Vulkan views a
-//! resource makes for it, kept by the resource, one per description, so that a view made
-//! again each frame makes nothing new.
+//! Descriptor heaps' slots ([`SlotHeap`]): what a slot holds on the processor side ([`Desc`]),
+//! and the Vulkan views a resource makes for it, kept by the resource, one per description, so
+//! that a view made again each frame makes nothing new.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex};
 
 use ash::vk;
 
 use crate::{
-    Buffer, BufferView, Device, Error, ImageView, Resource, Result, Structure, TexView, View,
-    ViewUse,
+    Buffer, BufferView, DescriptorHeaps, Device, Error, ImageView, Resource, Result, Structure,
+    TexView, View, ViewUse,
 };
 
 /// A Vulkan object a view made, kept by its resource.
@@ -289,5 +289,180 @@ impl Device {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
         )
+    }
+}
+
+/// A slot of a [`SlotHeap`]: what a descriptor handle (CPU or GPU) points at, its address being
+/// the handle, so that a handle is read without a lookup.
+#[repr(C)]
+pub struct Slot {
+    heap: *const SlotHeap,
+    index: u32,
+    desc: Mutex<Desc>,
+}
+
+// SAFETY: the heap pointer is read only while the heap lives (as D3D12's handles are).
+unsafe impl Send for Slot {}
+// SAFETY: as above.
+unsafe impl Sync for Slot {}
+
+/// The bytes from one slot to the next (D3D12's descriptor handle increment).
+pub const INCREMENT: u32 = size_of::<Slot>() as u32;
+
+/// A descriptor heap: its slots, kept on the processor side, and, shader-visible, the Vulkan
+/// descriptors the translated programs index directly ([`DescriptorHeaps`]).
+pub struct SlotHeap {
+    sampler: bool,
+    slots: Box<[Slot]>,
+    /// A shader-visible heap's Vulkan sets.
+    pub vk: Option<DescriptorHeaps>,
+}
+
+impl SlotHeap {
+    /// A heap of `count` slots (at least one) of samplers or of views, shader-visible or not.
+    pub fn new(
+        device: &Arc<Device>,
+        sampler: bool,
+        count: u32,
+        visible: bool,
+    ) -> Result<Arc<SlotHeap>> {
+        let n = count.max(1);
+        let vk = if visible {
+            let (views, samplers) = if sampler { (1, n) } else { (n, 1) };
+            Some(DescriptorHeaps::new(device, views, samplers)?)
+        } else {
+            None
+        };
+        let mut heap = Arc::new(SlotHeap {
+            sampler,
+            slots: Box::new([]),
+            vk,
+        });
+        let at: *const SlotHeap = Arc::as_ptr(&heap);
+        let slots: Box<[Slot]> = (0..n)
+            .map(|index| Slot {
+                heap: at,
+                index,
+                desc: Mutex::new(Desc::Empty),
+            })
+            .collect();
+        Arc::get_mut(&mut heap).expect("just made").slots = slots;
+        Ok(heap)
+    }
+
+    /// The address of its first slot: the handle of its start.
+    pub fn base(&self) -> usize {
+        self.slots.as_ptr() as usize
+    }
+
+    /// The address past its last slot.
+    pub fn end(&self) -> usize {
+        self.base() + self.slots.len() * INCREMENT as usize
+    }
+
+    /// Its slots.
+    pub fn len(&self) -> u32 {
+        self.slots.len() as u32
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    pub fn is_sampler(&self) -> bool {
+        self.sampler
+    }
+
+    /// Writes slot `index` and, in a shader-visible heap, its Vulkan descriptor.
+    pub fn write(&self, index: u32, desc: Desc) {
+        if let Some(sets) = &self.vk {
+            match &desc {
+                Desc::View { view, .. } => sets.write_view(index, view),
+                Desc::Cbv {
+                    buffer,
+                    address,
+                    offset,
+                    size,
+                } => sets.write_view(
+                    index,
+                    &View::Bytes {
+                        buffer: *buffer,
+                        address: *address,
+                        offset: *offset,
+                        range: *size,
+                    },
+                ),
+                Desc::Sampler(s) => sets.write_sampler(index, *s),
+                Desc::Empty => {
+                    if !self.sampler {
+                        sets.null_views(index, 1)
+                    }
+                }
+                Desc::Target { .. } => {}
+            }
+        }
+        *self.slots[index as usize]
+            .desc
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = desc;
+    }
+}
+
+/// The slot at handle `ptr`.
+///
+/// # Safety
+/// `ptr` is a handle of a live [`SlotHeap`].
+pub unsafe fn slot<'a>(ptr: usize) -> &'a Slot {
+    // SAFETY: the caller's handle, a slot's address.
+    unsafe { &*(ptr as *const Slot) }
+}
+
+/// What the slot at handle `ptr` holds.
+///
+/// # Safety
+/// As [`slot`].
+pub unsafe fn read_slot(ptr: usize) -> Desc {
+    // SAFETY: the caller's.
+    unsafe { slot(ptr) }
+        .desc
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Whether the slot at handle `ptr` is written by description ([`View::Image`],
+/// [`View::Texel`]): a slot of a shader-visible heap, with descriptor heaps.
+///
+/// # Safety
+/// As [`slot`].
+pub unsafe fn described(ptr: usize) -> bool {
+    // SAFETY: the caller's handle; its heap lives.
+    unsafe { (*slot(ptr).heap).vk.as_ref() }.is_some_and(|h| h.writes_described())
+}
+
+/// Writes `desc` into the slot at handle `ptr`.
+///
+/// # Safety
+/// As [`slot`].
+pub unsafe fn write_slot(ptr: usize, desc: Desc) {
+    // SAFETY: the caller's handle; its heap lives.
+    unsafe {
+        let s = slot(ptr);
+        (*s.heap).write(s.index, desc);
+    }
+}
+
+/// Copies `count` slots from handle `from` to handle `to` (D3D12's `CopyDescriptorsSimple`).
+///
+/// # Safety
+/// Both ranges are slots of live heaps.
+pub unsafe fn copy_slots(count: u32, to: usize, from: usize) {
+    let step = INCREMENT as usize;
+    // (in order, or backwards where the ranges overlap so that each is read first)
+    let backwards = to > from && to < from + count as usize * step;
+    for k in 0..count as usize {
+        let i = if backwards { count as usize - 1 - k } else { k };
+        // SAFETY: the caller's handles, of live heaps.
+        unsafe { write_slot(to + i * step, read_slot(from + i * step)) };
     }
 }

@@ -87,7 +87,9 @@ pub use signature::{
     CBV, Kind, OFFSET_APPEND, Range, RootDesc, RootParam, RootSignature, SRV, SignatureLayout,
     StaticSampler, UAV, param_type, view_class,
 };
-pub use slot::{Desc, Kept};
+pub use slot::{
+    Desc, INCREMENT, Kept, Slot, SlotHeap, copy_slots, described, read_slot, slot, write_slot,
+};
 pub use sparse::{TILE, TileRange};
 pub use structure::{
     Aabbs, BuildInputs, CopyMode, Geometry, Level, PrebuildInfo, Structure, Triangles,

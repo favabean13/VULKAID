@@ -166,7 +166,7 @@ impl<T> std::ops::Deref for Apart<T> {
 
 struct Heap {
     /// Held for its slots.
-    _heap: ID3D12DescriptorHeap,
+    _heap: crate::slots::Heap,
     cpu: usize,
     step: usize,
     /// The heap's slot of staging slot 0 (the region's first slot in the
@@ -204,7 +204,7 @@ static REGION: Apart<OnceLock<Heap>> = Apart(OnceLock::new());
 /// `shifts`. The first view heap made gives them; a later one is told
 /// nothing.
 pub(crate) fn use_region(
-    heap: &ID3D12DescriptorHeap,
+    heap: &crate::slots::Heap,
     cpu: usize,
     step: u32,
     base: u32,
@@ -229,8 +229,8 @@ pub(crate) fn use_region(
 }
 
 /// Whether `heap` is the view heap that holds the staged views.
-pub(crate) fn region_in(heap: &ID3D12DescriptorHeap) -> bool {
-    REGION.get().is_some_and(|r| larp_d3d::Interface::as_raw(&r._heap) == larp_d3d::Interface::as_raw(heap))
+pub(crate) fn region_in(heap: &crate::slots::Heap) -> bool {
+    REGION.get().is_some_and(|r| std::sync::Arc::ptr_eq(&r._heap, heap))
 }
 
 fn heap() -> Option<&'static Heap> {

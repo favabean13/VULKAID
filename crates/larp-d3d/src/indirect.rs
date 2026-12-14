@@ -44,13 +44,8 @@ impl ID3D12Device {
         }
         // SAFETY: one argument, as counted.
         let ty = unsafe { (*d.pArgumentDescs).Type.0 };
-        let kind = match ty {
-            0 => larp_vk::Indirect::Draw,
-            1 => larp_vk::Indirect::DrawIndexed,
-            2 => larp_vk::Indirect::Dispatch,
-            10 => larp_vk::Indirect::Mesh,
-            t => return Err(invalid(format!("indirect argument type {t}"))),
-        };
+        let kind = larp_vk::Indirect::from_d3d12(ty as u32)
+            .ok_or_else(|| invalid(format!("indirect argument type {ty}")))?;
         let signature = ID3D12CommandSignature(
             Arc::new(Signature {
                 common: Common::default(),

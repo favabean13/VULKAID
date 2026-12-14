@@ -28,6 +28,17 @@ pub enum Indirect {
 }
 
 impl Indirect {
+    /// From a `D3D12_INDIRECT_ARGUMENT_TYPE` (none for another argument).
+    pub fn from_d3d12(ty: u32) -> Option<Self> {
+        Some(match ty {
+            0 => Self::Draw,
+            1 => Self::DrawIndexed,
+            2 => Self::Dispatch,
+            10 => Self::Mesh,
+            _ => return None,
+        })
+    }
+
     /// The bytes of one record.
     pub fn bytes(self) -> u32 {
         match self {

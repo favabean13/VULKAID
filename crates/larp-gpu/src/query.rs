@@ -225,7 +225,7 @@ struct Queries {
 }
 
 struct Chunk {
-    heap: larp_d3d::ID3D12QueryHeap,
+    heap: larp_vk::QueryHeap,
     back: crate::res::Res,
     data: *const u64,
 }
@@ -354,21 +354,17 @@ fn chunk() -> Option<Chunk> {
     use larp_d3d::*;
     
     let device = &crate::host::host()?.device;
-    let mut heap: Option<ID3D12QueryHeap> = None;
     let mut data = std::ptr::null_mut();
-    // SAFETY: plain object creation; a read-back buffer stays mapped (it
-    // is read only after the lists that resolve into it have run).
-    let made = unsafe {
-        device
-            .par_made(9).CreateQueryHeap(
-                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_OCCLUSION, Count: CHUNK, NodeMask: 0 },
-                &mut heap,
-            )
-            .and_then(|()| crate::res::buffer(device.vk(), crate::hostmem::Pool::ReadBack, larp_vk::HeapKind::Readback, u64::from(CHUNK) * 8, D3D12_RESOURCE_FLAG_NONE))
-            .and_then(|back| crate::rec::map(&back, &mut data).map(|()| back))
-    };
-    let back = match made {
-        Ok(back) => back,
+    // (a read-back buffer stays mapped: it is read only after the lists that resolve into it have
+    // run)
+    let made = crate::rec::query_heap(device.par_made(9), larp_vk::QueryKind::Occlusion, CHUNK)
+        .and_then(|heap| {
+            crate::res::buffer(device.vk(), crate::hostmem::Pool::ReadBack, larp_vk::HeapKind::Readback, u64::from(CHUNK) * 8, D3D12_RESOURCE_FLAG_NONE)
+                .map(|back| (heap, back))
+        })
+        .and_then(|(heap, back)| crate::rec::map(&back, &mut data).map(|()| (heap, back)));
+    let (heap, back) = match made {
+        Ok(made) => made,
         Err(e) => {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(error = %e, "occlusion queries: no host query heap, the title's queries answer a million samples"));
@@ -377,7 +373,7 @@ fn chunk() -> Option<Chunk> {
     };
     count(C_CHUNKS, 1);
     crate::host::name_res(&back, || "host occlusion query results".into());
-    Some(Chunk { heap: heap?, back, data: data.cast() })
+    Some(Chunk { heap, back, data: data.cast() })
 }
 
 /// The title's `BeginQuery(heap, kind, index)` on host list `list`.

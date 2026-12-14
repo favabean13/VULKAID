@@ -219,7 +219,7 @@ fn give_up(why: String) {
 /// What the pass records with: the heap of its views, the root signature,
 /// a pipeline for each target format (None: the host refused), our copy.
 struct Pass {
-    views: ID3D12DescriptorHeap,
+    views: crate::slots::Heap,
     cpu: usize,
     gpu: u64,
     step: u32,
@@ -276,16 +276,16 @@ impl Pass {
             let blob = blob.ok_or_else(windows::core::Error::empty)?;
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
             let root: Root = crate::pso::root(device, bytes)?;
-            let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            let views: crate::slots::Heap = crate::slots::heap(device, &D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
                 NumDescriptors: VIEWS,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })?;
             Ok(Pass {
-                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
-                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
-                step: device.GetDescriptorHandleIncrementSize(kind),
+                cpu: views.base(),
+                gpu: views.base() as u64,
+                step: larp_vk::INCREMENT,
                 views,
                 next: AtomicU32::new(0),
                 root,

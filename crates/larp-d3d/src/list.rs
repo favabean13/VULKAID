@@ -375,12 +375,10 @@ impl Rec {
     /// `SetDescriptorHeaps`.
     fn set_heaps<'h>(&mut self, heaps: impl Iterator<Item = &'h ID3D12DescriptorHeap>) {
         for h in heaps {
-            let Some(sets) = &h.0.vk else { continue };
-            let slots = (
-                h.0.base(),
-                h.0.base() + h.0.slots.len() * INCREMENT as usize,
-            );
-            if h.0.is_sampler() {
+            let h = &h.0.native;
+            let Some(sets) = &h.vk else { continue };
+            let slots = (h.base(), h.end());
+            if h.is_sampler() {
                 (self.samplers, self.sampler_slots) = (sets.sampler_bind(), slots);
             } else {
                 (self.views, self.view_slots) = (sets.view_bind(), slots);

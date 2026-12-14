@@ -171,18 +171,23 @@ pub(crate) fn resolve(
     });
 }
 
+/// A query heap of `count` queries of `kind`.
+pub(crate) fn query_heap(
+    device: &larp_d3d::ID3D12Device,
+    kind: larp_vk::QueryKind,
+    count: u32,
+) -> windows::core::Result<larp_vk::QueryHeap> {
+    let made = larp_vk::QueryHeap::new(device.vk(), kind, count.max(1));
+    device.lanes().check(made).map_err(larp_d3d::vk)
+}
+
 /// `BeginQuery` (`begin`) or `EndQuery` of query `index` of `heap`.
-pub(crate) fn query(
-    list: &crate::cmd::List,
-    heap: &larp_d3d::ID3D12QueryHeap,
-    index: u32,
-    begin: bool,
-) {
+pub(crate) fn query(list: &crate::cmd::List, heap: &larp_vk::QueryHeap, index: u32, begin: bool) {
     on(list, "a query", |l| {
         if begin {
-            l.begin_query(heap.native(), index);
+            l.begin_query(heap, index);
         } else {
-            l.end_query(heap.native(), index);
+            l.end_query(heap, index);
         }
         Ok(())
     });
@@ -191,20 +196,14 @@ pub(crate) fn query(
 /// `ResolveQueryData`: `count` results of `heap` from `first` into buffer `to` at `offset`.
 pub(crate) fn resolve_queries(
     list: &crate::cmd::List,
-    heap: &larp_d3d::ID3D12QueryHeap,
+    heap: &larp_vk::QueryHeap,
     first: u32,
     count: u32,
     to: &crate::res::Res,
     offset: u64,
 ) {
     on(list, "a query resolve", |l| {
-        l.resolve_queries(
-            heap.native(),
-            first,
-            count,
-            buffer(to, "query results")?,
-            offset,
-        );
+        l.resolve_queries(heap, first, count, buffer(to, "query results")?, offset);
         Ok(())
     });
 }
@@ -437,7 +436,7 @@ fn target_view(
     what: &str,
 ) -> larp_vk::Result<std::sync::Arc<larp_vk::ImageView>> {
     // SAFETY: the layer's handles are slots of its live heaps.
-    match unsafe { larp_d3d::descriptor::read(at.ptr) } {
+    match unsafe { larp_vk::read_slot(at.ptr) } {
         larp_vk::Desc::Target { view, .. } => Ok(view),
         _ => Err(larp_vk::Error::Other(format!("not a {what} view"))),
     }
@@ -539,7 +538,7 @@ pub(crate) fn targets_of(
 ) {
     let view = |ptr: usize| {
         // SAFETY: the layer's handles are slots of its live heaps.
-        match unsafe { larp_d3d::descriptor::read(ptr) } {
+        match unsafe { larp_vk::read_slot(ptr) } {
             larp_vk::Desc::Target { view, read_only } => Some((view, read_only)),
             _ => None,
         }
@@ -553,7 +552,7 @@ pub(crate) fn targets_of(
             // SAFETY: the caller's handles: one (a range) or `count`.
             let ptr = unsafe {
                 if single {
-                    (*t).ptr + i * larp_d3d::descriptor::INCREMENT as usize
+                    (*t).ptr + i * larp_vk::INCREMENT as usize
                 } else {
                     (*t.add(i)).ptr
                 }
@@ -667,7 +666,7 @@ pub(crate) trait Pass {
     /// A root table at GPU handle `handle`.
     fn root_table(&self, compute: bool, param: u32, handle: u64);
     fn root_constants(&self, compute: bool, param: u32, values: &[u32], offset: u32);
-    fn heaps(&self, heaps: &[&larp_d3d::ID3D12DescriptorHeap]);
+    fn heaps(&self, heaps: &[&crate::slots::Heap]);
     fn targets(
         &self,
         count: u32,
@@ -711,7 +710,7 @@ impl Pass for crate::cmd::List {
         self.direct(|d| d.constants(compute, param, values, offset));
     }
 
-    fn heaps(&self, heaps: &[&larp_d3d::ID3D12DescriptorHeap]) {
+    fn heaps(&self, heaps: &[&crate::slots::Heap]) {
         self.direct(|d| d.heaps(heaps.iter().copied()));
     }
 

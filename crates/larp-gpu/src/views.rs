@@ -1,7 +1,6 @@
 //! The layer's descriptors, written into slots of its heaps from the Vulkan resources
 //! (`larp_vk::Resource`) and views as `larp-vk` takes them: no D3D12 view description is made
-//! or read. A step of moving `larp-gpu` off `larp-d3d` (`docs/vulkan-port.md`); the slots are
-//! still `larp-d3d`'s heaps'.
+//! or read. The slots are `larp-vk`'s ([`larp_vk::SlotHeap`]).
 
 use larp_d3d::{D3D12_CPU_DESCRIPTOR_HANDLE};
 use larp_vk::{Desc, TexView, ViewUse, vk};
@@ -9,13 +8,13 @@ use larp_vk::{Desc, TexView, ViewUse, vk};
 /// Writes `desc` into the slot `at`.
 fn put(at: D3D12_CPU_DESCRIPTOR_HANDLE, desc: Desc) {
     // SAFETY: the layer's handles are slots of its live heaps.
-    unsafe { larp_d3d::descriptor::write(at, desc) };
+    unsafe { larp_vk::write_slot(at.ptr, desc) };
 }
 
 /// Whether the slot `at` is written by description (no Vulkan view made).
 fn described(at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
     // SAFETY: as [`put`].
-    unsafe { larp_d3d::descriptor::described(at) }
+    unsafe { larp_vk::described(at.ptr) }
 }
 
 /// `made` into the slot `at`, or (refused, `what` saying what it was) a null view; whether it

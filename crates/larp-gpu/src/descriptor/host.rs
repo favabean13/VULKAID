@@ -53,7 +53,7 @@ pub(crate) fn view_mirror() -> bool {
 }
 
 pub(crate) struct HostHeap {
-    pub(crate) heap: ID3D12DescriptorHeap,
+    pub(crate) heap: crate::slots::Heap,
     cpu: usize,
     /// The heap's first shader-visible handle (`GetGPUDescriptorHandleForHeapStart`).
     gpu: u64,
@@ -77,7 +77,7 @@ pub(crate) struct HostHeap {
     slots: Option<std::sync::Arc<Slots>>,
     /// With [`Slots`]: a slot of a heap of its own, never shader-visible,
     /// that takes the views of title slots no host slot was left for.
-    sink: Option<(ID3D12DescriptorHeap, usize)>,
+    sink: Option<(crate::slots::Heap, usize)>,
     sampler: bool,
     /// View heaps: the title memory the raw view at the first dynamic slot
     /// shows, its first address and its end (both 0: no view), and under
@@ -281,17 +281,13 @@ pub(crate) fn probe_view_limit() {
     ONCE.call_once(|| {
         let Some(host) = host() else { return };
         let fits = |count: u32| {
-            // SAFETY: plain heap creation; the heap is released at once.
-            let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
-                host.device
-                    .par_made(6).CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                        NumDescriptors: count,
-                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                        NodeMask: 0,
-                    })
-            };
-            made.is_ok()
+            crate::slots::heap(host.device.par_made(6), &D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: count,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+            .is_ok()
         };
         // Not the most the host takes below that (NVIDIA: 1,045,551 with
         // descriptor heaps): the replacement shaders name the slots of a
@@ -456,22 +452,18 @@ impl HostHeap {
         } else {
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
         };
-        let make = |count: u32| -> windows::core::Result<ID3D12DescriptorHeap> {
+        let make = |count: u32| -> windows::core::Result<crate::slots::Heap> {
             // (A view heap's memory is in no pool of the account: the
             // system's figures around its making say what it takes.)
             if !sampler {
                 host.log_video_memory(&format!("right before a view heap of {count} is made"));
             }
-            // SAFETY: plain heap creation.
-            let heap = unsafe {
-                host.device
-                    .par_made(6).CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                        Type: kind,
-                        NumDescriptors: count,
-                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                        NodeMask: 0,
-                    })
-            };
+            let heap = crate::slots::heap(host.device.par_made(6), &D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: kind,
+                NumDescriptors: count,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            });
             if !sampler {
                 host.log_video_memory("right after that view heap is made");
             }
@@ -503,24 +495,21 @@ impl HostHeap {
             let size = count.max(SAMPLERS);
             match make(size) {
                 Ok(heap) => {
-                    // SAFETY: a live heap; slots inside it.
-                    unsafe {
-                        let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-                        let step = host.device.GetDescriptorHandleIncrementSize(kind) as usize;
-                        let plain = D3D12_SAMPLER_DESC {
-                            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
-                            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-                            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-                            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-                            MaxLOD: f32::MAX,
-                            MaxAnisotropy: 1,
-                            ..Default::default()
-                        };
-                        let plain = larp_d3d::descriptor::sampler_desc(&plain);
-                        for i in count..size {
-                            let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i as usize * step };
-                            crate::views::sampler(at, host.device.vk(), &plain);
-                        }
+                    let start = heap.base();
+                    let step = larp_vk::INCREMENT as usize;
+                    let plain = D3D12_SAMPLER_DESC {
+                        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+                        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                        MaxLOD: f32::MAX,
+                        MaxAnisotropy: 1,
+                        ..Default::default()
+                    };
+                    let plain = larp_d3d::descriptor::sampler_desc(&plain);
+                    for i in count..size {
+                        let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i as usize * step };
+                        crate::views::sampler(at, host.device.vk(), &plain);
                     }
                     (heap, count, size)
                 }
@@ -555,16 +544,9 @@ impl HostHeap {
                 }
             }
         };
-        // SAFETY: a live heap.
-        let (cpu, step) = unsafe {
-            (
-                heap.GetCPUDescriptorHandleForHeapStart().ptr,
-                host.device.GetDescriptorHandleIncrementSize(kind),
-            )
-        };
+        let (cpu, step) = (heap.base(), larp_vk::INCREMENT);
         tracing::debug!(count, sampler, "host descriptor heap: made");
-        // SAFETY: a live shader-visible heap.
-        let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
+        let gpu = heap.base() as u64;
         GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
             gpu,
             u64::from(size) * u64::from(step),
@@ -626,17 +608,13 @@ impl HostHeap {
                 })
             });
         let sink = slots.as_ref().and_then(|_| {
-            // SAFETY: plain heap creation.
-            let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
-                host.device.par_made(6).CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: kind,
-                    NumDescriptors: 1,
-                    ..Default::default()
-                })
-            };
-            // SAFETY: a live heap.
+            let made = crate::slots::heap(host.device.par_made(6), &D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: kind,
+                NumDescriptors: 1,
+                ..Default::default()
+            });
             made.ok().map(|heap| {
-                let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+                let at = heap.base();
                 (heap, at)
             })
         });
@@ -719,13 +697,13 @@ impl HostHeap {
         let Some(host) = host() else { return Ok(()) };
         // SAFETY: plain heap creation and copies inside live heaps.
         unsafe {
-            let block: ID3D12DescriptorHeap =
-                host.device.par_made(6).CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            let block: crate::slots::Heap =
+                crate::slots::heap(host.device.par_made(6), &D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
                     NumDescriptors: BLOCK,
                     ..Default::default()
                 })?;
-            let start = block.GetCPUDescriptorHandleForHeapStart();
+            let start = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: block.base() };
             let at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
                 ptr: start.ptr + (i * self.step) as usize,
             };
@@ -737,13 +715,13 @@ impl HostHeap {
             let mut filled = 1;
             while filled < BLOCK {
                 let n = filled.min(BLOCK - filled);
-                host.device.CopyDescriptorsSimple(n, at(filled), start, kind);
+                larp_vk::copy_slots(n, at(filled).ptr, start.ptr);
                 filled += n;
             }
             let mut done = 0;
             while done < total {
                 let n = BLOCK.min(total - done);
-                host.device.CopyDescriptorsSimple(n, self.at(done), start, kind);
+                larp_vk::copy_slots(n, self.at(done).ptr, start.ptr);
                 done += n;
             }
         }

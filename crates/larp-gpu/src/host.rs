@@ -56,8 +56,8 @@ const TARGET_SLOTS: u32 = D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT;
 /// once. The heaps are released when the thread ends; the host device,
 /// static, outlives them.
 struct TargetViews {
-    rtvs: ID3D12DescriptorHeap,
-    dsvs: ID3D12DescriptorHeap,
+    rtvs: crate::slots::Heap,
+    dsvs: crate::slots::Heap,
 }
 
 thread_local! {
@@ -2051,7 +2051,7 @@ fn create() -> windows::core::Result<Host> {
         let copy_fence = crate::sync::Fence::new(device.par_made(8))?;
         let tiles_fence = crate::sync::Fence::new(device.par_made(8))?;
         let event = CreateEventW(None, false, false, None)?;
-        let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        let rtv_size = larp_vk::INCREMENT;
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
@@ -2321,7 +2321,7 @@ pub(crate) struct HostList {
     /// With `LARP_GPU_TIMING`: a GPU timestamp before each noted command
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
-    stamps: OnceLock<Option<(ID3D12QueryHeap, crate::res::Res)>>,
+    stamps: OnceLock<Option<(larp_vk::QueryHeap, crate::res::Res)>>,
     /// What `crate::barriers` keeps of the list's draws and barrier calls
     /// (`crate::barriers::Marks`).
     #[cfg(feature = "diagnostics")]
@@ -2415,7 +2415,7 @@ const PLANE_VIEWS: u32 = 256;
 /// of twin (16-bit steps or floats) and depth format the root signature
 /// and pipeline, made when first needed (`None`: the host refused).
 struct PlanePass {
-    views: ID3D12DescriptorHeap,
+    views: crate::slots::Heap,
     cpu: usize,
     gpu: u64,
     step: u32,
@@ -2437,26 +2437,21 @@ fn plane_pass() -> Option<&'static PlanePass> {
     PASS.get_or_init(|| {
         let host = host()?;
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        // SAFETY: plain heap creation and queries.
-        unsafe {
-            let views: ID3D12DescriptorHeap = host
-                .device
-                .par_made(6).CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: kind,
-                    NumDescriptors: PLANE_VIEWS,
-                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                    NodeMask: 0,
-                })
-                .ok()?;
-            Some(PlanePass {
-                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
-                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
-                step: host.device.GetDescriptorHandleIncrementSize(kind),
-                views,
-                next: AtomicU32::new(0),
-                made: Mutex::default(),
-            })
-        }
+        let views = crate::slots::heap(host.device.par_made(6), &D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: kind,
+            NumDescriptors: PLANE_VIEWS,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        })
+        .ok()?;
+        Some(PlanePass {
+            cpu: views.base(),
+            gpu: views.base() as u64,
+            step: larp_vk::INCREMENT,
+            views,
+            next: AtomicU32::new(0),
+            made: Mutex::default(),
+        })
     })
     .as_ref()
 }
@@ -3434,6 +3429,14 @@ enum Step {
     Exact(std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask),
 }
 
+/// A host object a list's commands name, held until the list has run.
+#[allow(dead_code)]
+enum Kept {
+    Pso(crate::pso::Pso),
+    Root(crate::pso::Root),
+    Heap(crate::slots::Heap),
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -3444,16 +3447,12 @@ struct Deferred {
     uploads: Vec<crate::res::Res>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
-    /// Host objects the list's commands name (pipelines, root signatures,
-    /// descriptor heaps): the title may release its objects before it
-    /// submits the list.
-    kept: Vec<larp_d3d::ID3D12Object>,
     /// Host resources the list's commands name.
     kept_res: Vec<crate::res::Res>,
-    /// Pipelines and root signatures the list's commands name.
-    kept_psos: Vec<crate::pso::Pso>,
-    kept_roots: Vec<crate::pso::Root>,
-    /// The objects of `kept`, `kept_res`, `kept_psos` and `kept_roots`, by pointer: each is kept once
+    /// Pipelines, root signatures and descriptor heaps the list's commands name: the title
+    /// may release its objects before it submits the list.
+    kept_native: Vec<Kept>,
+    /// The objects of `kept_res` and `kept_native`, by pointer: each is kept once
     /// however often the list's commands name it.
     kept_ids: FastSet<usize>,
     /// Host copies whose card buffer is the layer's that the list's commands
@@ -3535,10 +3534,8 @@ impl Deferred {
             copies,
             uploads,
             upload_bytes,
-            kept,
             kept_res,
-            kept_psos,
-            kept_roots,
+            kept_native,
             kept_ids,
             copies_held,
             held,
@@ -3565,10 +3562,8 @@ impl Deferred {
         copies.reuse();
         uploads.reuse();
         *upload_bytes = 0;
-        kept.reuse();
         kept_res.reuse();
-        kept_psos.reuse();
-        kept_roots.reuse();
+        kept_native.reuse();
         kept_ids.reuse();
         copies_held.reuse();
         held.reuse();
@@ -9881,14 +9876,11 @@ impl Host {
         TARGET_VIEWS.with(|views| {
             let views = views.get_or_init(|| {
                 let heap = |kind, count| {
-                    // SAFETY: a plain creation on our device.
-                    unsafe {
-                        self.device.par_made(6).CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
-                            Type: kind,
-                            NumDescriptors: count,
-                            ..Default::default()
-                        })
-                    }
+                    crate::slots::heap(self.device.par_made(6), &D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: kind,
+                        NumDescriptors: count,
+                        ..Default::default()
+                    })
                     .unwrap_or_else(|e| fail(format_args!("no heap for a thread's target views ({e})")))
                 };
                 TargetViews {
@@ -9896,8 +9888,7 @@ impl Host {
                     dsvs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1),
                 }
             });
-            // SAFETY: plain queries of live heaps.
-            unsafe { (views.rtvs.GetCPUDescriptorHandleForHeapStart(), views.dsvs.GetCPUDescriptorHandleForHeapStart()) }
+            (D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.rtvs.base() }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.dsvs.base() })
         })
     }
 
@@ -9972,26 +9963,17 @@ impl Host {
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
-    fn stamps(&self) -> Option<&(ID3D12QueryHeap, crate::res::Res)> {
+    fn stamps(&self) -> Option<&(larp_vk::QueryHeap, crate::res::Res)> {
         if !timing() {
             return None;
         }
         self.stamps
             .get_or_init(|| {
                 let device = &host()?.device;
-                let mut heap: Option<ID3D12QueryHeap> = None;
-                // SAFETY: plain object creation.
-                unsafe {
-                    device
-                        .par_made(9).CreateQueryHeap(
-                            &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: STAMPS, NodeMask: 0 },
-                            &mut heap,
-                        )
-                        .ok()?;
-                }
+                let heap = crate::rec::query_heap(device.par_made(9), larp_vk::QueryKind::Timestamp, STAMPS).ok()?;
                 let bytes = u64::from(STAMPS) * 8;
                 let back = crate::res::buffer(device.vk(), Pool::Diagnostics, larp_vk::HeapKind::Readback, bytes, D3D12_RESOURCE_FLAG_NONE);
-                Some((heap?, back.ok()?))
+                Some((heap, back.ok()?))
             })
             .as_ref()
     }
@@ -10593,10 +10575,8 @@ impl HostList {
             let deferred = self.deferred();
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
-                && deferred.kept.is_empty()
                 && deferred.kept_res.is_empty()
-                && deferred.kept_psos.is_empty()
-                && deferred.kept_roots.is_empty()
+                && deferred.kept_native.is_empty()
                 && deferred.copies_held.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
@@ -11246,7 +11226,6 @@ impl HostList {
         self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
     }
 
-    /// Keeps `object` alive until the list is reset.
     /// Holds a host resource the list's commands name until the list has run.
     pub(crate) fn keep_res(&self, r: &crate::res::Res) {
         let mut deferred = self.deferred();
@@ -11255,31 +11234,27 @@ impl HostList {
         }
     }
 
+    /// Holds `kept`, at address `id`, until the list has run (once however often it is named).
+    fn keep_native(&self, id: usize, kept: impl FnOnce() -> Kept) {
+        let mut deferred = self.deferred();
+        if deferred.kept_ids.insert(id) {
+            deferred.kept_native.push(kept());
+        }
+    }
+
     /// Holds a pipeline the list's commands name until the list has run.
     pub(crate) fn keep_pso(&self, pso: &crate::pso::Pso) {
-        let mut deferred = self.deferred();
-        if deferred.kept_ids.insert(pso.as_raw() as usize) {
-            deferred.kept_psos.push(pso.clone());
-        }
+        self.keep_native(pso.as_raw() as usize, || Kept::Pso(pso.clone()));
     }
 
     /// Holds a root signature the list's commands name until the list has run.
     pub(crate) fn keep_root(&self, root: &crate::pso::Root) {
-        let mut deferred = self.deferred();
-        if deferred.kept_ids.insert(std::sync::Arc::as_ptr(root) as usize) {
-            deferred.kept_roots.push(root.clone());
-        }
+        self.keep_native(std::sync::Arc::as_ptr(root) as usize, || Kept::Root(root.clone()));
     }
 
-    pub(crate) fn keep(&self, object: &impl Interface) {
-        let mut deferred = self.deferred();
-        // Once per list: a pipeline and its root signature are named at
-        // every change of pipeline, and one hold keeps them.
-        if deferred.kept_ids.insert(object.as_raw() as usize)
-            && let Ok(object) = object.cast::<larp_d3d::ID3D12Object>()
-        {
-            deferred.kept.push(object);
-        }
+    /// Holds a descriptor heap the list's commands name until the list has run.
+    pub(crate) fn keep_heap(&self, heap: &crate::slots::Heap) {
+        self.keep_native(std::sync::Arc::as_ptr(heap) as usize, || Kept::Heap(heap.clone()));
     }
 
     /// Whether this is the list's first sight of `id` since its reset: the

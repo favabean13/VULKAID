@@ -12,7 +12,7 @@
 use crate::pso::{Pso, Root};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use larp_d3d::{ID3D12CommandSignature, ID3D12DescriptorHeap, ID3D12Device, fail, invalid};
+use larp_d3d::{ID3D12Device, fail, invalid};
 use larp_vk::{Desc, HeapBind, Kept, Pushed, QueueKind, vk};
 use windows::core::Result;
 
@@ -21,7 +21,10 @@ const RING_CHUNK: u64 = 4 << 20;
 /// What every ring allocation is aligned to (`minUniformBufferOffsetAlignment` is at most this).
 const RING_ALIGN: u64 = 256;
 /// The bytes from one descriptor slot to the next.
-const INCREMENT: usize = larp_d3d::descriptor::INCREMENT as usize;
+const INCREMENT: usize = larp_vk::INCREMENT as usize;
+
+/// A command signature: what each command runs and the bytes of its arguments.
+pub(crate) type Signature = (larp_vk::Indirect, u32);
 
 /// Upload memory for root constants, in chunks; allocations only go forward until the
 /// allocator is reset.
@@ -322,7 +325,7 @@ impl larp_vk::Resolve for Resolver<'_> {
     fn table(&mut self, at: u64, index: u32, ty: vk::DescriptorType) -> larp_vk::Result<Pushed> {
         let at = at as usize + index as usize * INCREMENT;
         // SAFETY: a table of a live heap, as the layer's tables are.
-        let desc = unsafe { larp_d3d::descriptor::read(at) };
+        let desc = unsafe { larp_vk::read_slot(at) };
         if let Desc::View {
             kept: Some(Kept::Buffer(b)),
             ..
@@ -594,10 +597,9 @@ impl Direct<'_> {
     }
 
     /// `SetDescriptorHeaps`: the view and sampler heaps tables are in.
-    pub(crate) fn heaps<'h>(&mut self, heaps: impl Iterator<Item = &'h ID3D12DescriptorHeap>) {
+    pub(crate) fn heaps<'h>(&mut self, heaps: impl Iterator<Item = &'h crate::slots::Heap>) {
         let rec = &mut *self.rec;
         for h in heaps {
-            let h = h.native();
             let Some(sets) = &h.vk else { continue };
             let slots = (h.base(), h.end());
             if h.is_sampler() {
@@ -701,18 +703,17 @@ impl Direct<'_> {
         self.flushed(false, "a mesh draw", |l| l.draw_mesh(x, y, z));
     }
 
-    /// `ExecuteIndirect`: up to `max` commands of `signature` from `arguments` at `offset`,
+    /// `ExecuteIndirect`: up to `max` commands of a signature from `arguments` at `offset`,
     /// as many as the count at `count_offset` of `count` says where there is one.
     pub(crate) fn execute_indirect(
         &mut self,
-        signature: &ID3D12CommandSignature,
+        (kind, stride): Signature,
         max: u32,
         arguments: &larp_vk::Resource,
         offset: u64,
         count: Option<&larp_vk::Resource>,
         count_offset: u64,
     ) {
-        let (kind, stride) = signature.native();
         let compute = kind == larp_vk::Indirect::Dispatch;
         let r = (|| -> Result<()> {
             if !self.rec.flush(self.device, compute)? {

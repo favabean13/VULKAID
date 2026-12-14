@@ -12,7 +12,7 @@
 
 #![allow(non_snake_case)]
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use larp_vk::vk;
 
@@ -24,30 +24,14 @@ use crate::types::*;
 
 pub use larp_vk::{Desc, Kept};
 
-/// A slot: what a descriptor handle points at.
-#[repr(C)]
-pub struct Slot {
-    pub(crate) heap: *const Heap,
-    pub(crate) index: u32,
-    pub(crate) desc: Mutex<Desc>,
-}
-
-// SAFETY: the heap pointer is read only while the heap lives (as D3D12's handles are).
-unsafe impl Send for Slot {}
-// SAFETY: as above.
-unsafe impl Sync for Slot {}
-
-/// The bytes from one slot to the next: `GetDescriptorHandleIncrementSize`.
-pub const INCREMENT: u32 = size_of::<Slot>() as u32;
+pub use larp_vk::INCREMENT;
 
 /// `ID3D12DescriptorHeap`.
 pub struct Heap {
     common: Common,
     pub(crate) device: Arc<Device>,
     pub(crate) desc: D3D12_DESCRIPTOR_HEAP_DESC,
-    pub(crate) slots: Box<[Slot]>,
-    /// A shader-visible heap's Vulkan sets.
-    pub vk: Option<larp_vk::DescriptorHeaps>,
+    pub(crate) native: Arc<larp_vk::SlotHeap>,
 }
 
 impl HasCommon for Heap {
@@ -56,103 +40,37 @@ impl HasCommon for Heap {
     }
 }
 
-impl Heap {
-    pub fn base(&self) -> usize {
-        self.slots.as_ptr() as usize
-    }
-
-    /// The address past its last slot.
-    pub fn end(&self) -> usize {
-        self.base() + self.slots.len() * INCREMENT as usize
-    }
-
-    pub fn is_sampler(&self) -> bool {
-        self.desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
-    }
-
-    /// Writes slot `index` and, in a shader-visible heap, its Vulkan descriptor.
-    pub(crate) fn write(&self, index: u32, desc: Desc) {
-        if let Some(sets) = &self.vk {
-            match &desc {
-                Desc::View { view, .. } => sets.write_view(index, view),
-                Desc::Cbv {
-                    buffer,
-                    address,
-                    offset,
-                    size,
-                } => sets.write_view(
-                    index,
-                    &larp_vk::View::Bytes {
-                        buffer: *buffer,
-                        address: *address,
-                        offset: *offset,
-                        range: *size,
-                    },
-                ),
-                Desc::Sampler(s) => sets.write_sampler(index, *s),
-                Desc::Empty => {
-                    if !self.is_sampler() {
-                        sets.null_views(index, 1)
-                    }
-                }
-                Desc::Target { .. } => {}
-            }
-        }
-        *self.slots[index as usize]
-            .desc
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = desc;
-    }
-}
-
-/// The slot a CPU handle points at.
-///
-/// # Safety
-/// `handle` is a handle of a live heap of this crate's.
-pub unsafe fn slot<'a>(ptr: usize) -> &'a Slot {
-    // SAFETY: the caller's handle, a slot's address.
-    unsafe { &*(ptr as *const Slot) }
-}
-
 /// What slot `ptr` holds.
 ///
 /// # Safety
-/// As [`slot`].
+/// `ptr` is a handle of a live heap.
 pub unsafe fn read(ptr: usize) -> Desc {
     // SAFETY: the caller's.
-    unsafe { slot(ptr) }
-        .desc
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
+    unsafe { larp_vk::read_slot(ptr) }
 }
 
-/// Whether the slot of `handle` is written by description ([`larp_vk::View::Image`],
-/// [`larp_vk::View::Texel`]): a slot of a shader-visible heap, with descriptor heaps.
+/// Whether the slot of `handle` is written by description ([`larp_vk::described`]).
 ///
 /// # Safety
-/// As [`slot`].
+/// As [`read`].
 pub unsafe fn described(handle: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
-    // SAFETY: the caller's handle; its heap lives.
-    unsafe { (*slot(handle.ptr).heap).vk.as_ref() }.is_some_and(|h| h.writes_described())
+    // SAFETY: the caller's.
+    unsafe { larp_vk::described(handle.ptr) }
 }
 
 /// Writes `desc` into the slot of `handle`.
 ///
 /// # Safety
-/// As [`slot`].
+/// As [`read`].
 pub unsafe fn write(handle: D3D12_CPU_DESCRIPTOR_HANDLE, desc: Desc) {
-    // SAFETY: the caller's handle; its heap lives.
-    unsafe {
-        let s = slot(handle.ptr);
-        (*s.heap).write(s.index, desc);
-    }
+    // SAFETY: the caller's.
+    unsafe { larp_vk::write_slot(handle.ptr, desc) }
 }
 
 impl ID3D12DescriptorHeap {
     /// Not D3D12's: the heap (its Vulkan sets, its slots' addresses).
-    pub fn native(&self) -> &Heap {
-        &self.0
+    pub fn native(&self) -> &Arc<larp_vk::SlotHeap> {
+        &self.0.native
     }
 
     pub unsafe fn GetDevice<T: Interface>(&self, out: *mut Option<T>) -> Result<()> {
@@ -165,12 +83,14 @@ impl ID3D12DescriptorHeap {
     }
 
     pub unsafe fn GetCPUDescriptorHandleForHeapStart(&self) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.0.base() }
+        D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.0.native.base(),
+        }
     }
 
     pub unsafe fn GetGPUDescriptorHandleForHeapStart(&self) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         D3D12_GPU_DESCRIPTOR_HANDLE {
-            ptr: self.0.base() as u64,
+            ptr: self.0.native.base() as u64,
         }
     }
 }
@@ -241,37 +161,20 @@ impl ID3D12Device {
         self.0.alive()?;
         // SAFETY: the caller's description.
         let desc = unsafe { *desc };
-        let n = desc.NumDescriptors.max(1);
-        let visible = desc
-            .Flags
-            .contains(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
-        let vk = if visible {
-            let sampler = desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
-            let (views, samplers) = if sampler { (1, n) } else { (n, 1) };
-            Some(
-                self.0
-                    .check(larp_vk::DescriptorHeaps::new(&self.0.vk, views, samplers))?,
-            )
-        } else {
-            None
-        };
-        let mut heap = Arc::new(Heap {
+        let native = self.0.check(larp_vk::SlotHeap::new(
+            &self.0.vk,
+            desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+            desc.NumDescriptors,
+            desc.Flags
+                .contains(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE),
+        ))?;
+        let heap = Heap {
             common: Common::default(),
             device: self.0.arc(),
             desc,
-            slots: Box::new([]),
-            vk,
-        });
-        let at: *const Heap = Arc::as_ptr(&heap);
-        let slots: Box<[Slot]> = (0..n)
-            .map(|index| Slot {
-                heap: at,
-                index,
-                desc: Mutex::new(Desc::Empty),
-            })
-            .collect();
-        Arc::get_mut(&mut heap).expect("just made").slots = slots;
-        ID3D12DescriptorHeap(heap.into()).cast()
+            native,
+        };
+        ID3D12DescriptorHeap(Arc::new(heap).into()).cast()
     }
 
     pub unsafe fn GetDescriptorHandleIncrementSize(
@@ -288,22 +191,8 @@ impl ID3D12Device {
         from: D3D12_CPU_DESCRIPTOR_HANDLE,
         _kind: D3D12_DESCRIPTOR_HEAP_TYPE,
     ) {
-        let step = INCREMENT as usize;
-        // (in order, or backwards where the ranges overlap so that each is read first)
-        let backwards = to.ptr > from.ptr && to.ptr < from.ptr + count as usize * step;
-        for k in 0..count as usize {
-            let i = if backwards { count as usize - 1 - k } else { k };
-            // SAFETY: the caller's handles, of live heaps.
-            unsafe {
-                let d = read(from.ptr + i * step);
-                write(
-                    D3D12_CPU_DESCRIPTOR_HANDLE {
-                        ptr: to.ptr + i * step,
-                    },
-                    d,
-                );
-            }
-        }
+        // SAFETY: the caller's handles, of live heaps.
+        unsafe { larp_vk::copy_slots(count, to.ptr, from.ptr) }
     }
 
     pub unsafe fn CreateSampler(

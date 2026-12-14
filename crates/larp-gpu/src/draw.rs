@@ -2031,7 +2031,7 @@ struct Sent {
 /// rather than call by call.
 #[derive(Default)]
 struct Pending {
-    heaps: Option<Vec<ID3D12DescriptorHeap>>,
+    heaps: Option<Vec<crate::slots::Heap>>,
     /// Per bind point (graphics, compute).
     roots: [Option<crate::pso::Root>; 2],
     pipelines: [Option<Pso>; 2],
@@ -3627,14 +3627,14 @@ impl State {
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
-            let heaps: Vec<Option<ID3D12DescriptorHeap>> = self
+            let heaps: Vec<Option<crate::slots::Heap>> = self
                 .heaps
                 .iter()
                 .filter(|&&h| h != 0)
                 .filter_map(|&h| crate::descriptor::heap(h as This).host())
                 .map(|h| Some(h.heap.clone()))
                 .collect();
-            heaps.iter().flatten().for_each(|h| list.keep(h));
+            heaps.iter().flatten().for_each(|h| list.keep_heap(h));
             self.sent.pending.heaps = Some(heaps.into_iter().flatten().collect());
             hostcalls::add(hostcalls::HEAP_SETS, 1);
             self.host_heaps = self.heaps;
@@ -7454,18 +7454,18 @@ impl State {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
         // SAFETY: an open list with everything set; the scratch buffer and
-        // host copies are kept alive by the list, and the signature is cached.
+        // host copies are kept alive by the list.
         self.sent.run(list, |d| {
             if let Some(((param, dword), signature)) = &parts {
                 for part in 0..crate::indirect::SPLIT {
                     d.constants(true, *param, &[part * crate::indirect::PART], *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    d.execute_indirect(signature, 1, &bounded, at, None, 0);
+                    d.execute_indirect(*signature, 1, &bounded, at, None, 0);
                 }
                 d.constants(true, *param, &[0], *dword);
             } else {
                 d.execute_indirect(
-                    &signature,
+                    signature,
                     max,
                     &bounded,
                     at,
@@ -7604,59 +7604,11 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
     Some((param, word.index))
 }
 
-/// The host command signature for one argument of `kind` with records
-/// `stride` bytes apart (no root arguments, so no root signature), made
-/// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    type Made = Vec<((u32, u32), ID3D12CommandSignature)>;
-    // Each thread keeps the ones it asked for: the lock is taken at a
-    // thread's first ask of a kind only.
-    thread_local! {
-        static MINE: std::cell::RefCell<Made> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-    let mine = MINE.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| s.clone()));
-    if mine.is_some() {
-        return mine;
-    }
-    let signature = host_signature_made(kind, stride)?;
-    MINE.with_borrow_mut(|m| m.push(((kind, stride), signature.clone())));
-    Some(signature)
-}
-
-/// [`host_signature`], from the signatures every thread shares.
-fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
-        std::sync::Mutex::new(Vec::new());
-    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
-        return Some(s.clone());
-    }
-    let argument = D3D12_INDIRECT_ARGUMENT_DESC {
-        Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32),
-        ..Default::default()
-    };
-    let desc = D3D12_COMMAND_SIGNATURE_DESC {
-        ByteStride: stride,
-        NumArgumentDescs: 1,
-        pArgumentDescs: &argument,
-        NodeMask: 0,
-    };
-    let mut signature: Option<ID3D12CommandSignature> = None;
-    // SAFETY: a description of one argument; no root arguments.
-    let result = unsafe {
-        crate::host::host()?.device.par_made(9).CreateCommandSignature(
-            &desc,
-            None::<&larp_d3d::ID3D12RootSignature>,
-            &mut signature,
-        )
-    };
-    if let Err(e) = result {
-        once!(error = %e, kind, stride, "host command signature: refused");
-        return None;
-    }
-    let signature = signature?;
-    made.push(((kind, stride), signature.clone()));
-    Some(signature)
+/// The host command signature for one argument of `kind` (a `D3D12_INDIRECT_ARGUMENT_TYPE`)
+/// with records `stride` bytes apart.
+fn host_signature(kind: u32, stride: u32) -> Option<crate::cmd::Signature> {
+    let kind = larp_vk::Indirect::from_d3d12(kind)?;
+    Some((kind, stride.max(kind.bytes())))
 }
 
 /// For the table at `table`, the entries among the shader's half places

@@ -160,7 +160,7 @@ pub(crate) struct Frame<'a> {
 struct Shared {
     root: Root,
     pipelines: Vec<Pso>,
-    views: ID3D12DescriptorHeap,
+    views: crate::slots::Heap,
     cpu: usize,
     gpu: u64,
     step: u32,
@@ -233,8 +233,7 @@ impl Shared {
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
             let root: Root =
                 crate::pso::root(device, bytes).map_err(|e| format!("its root signature ({e})"))?;
-            let views: ID3D12DescriptorHeap = device
-                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            let views: crate::slots::Heap = crate::slots::heap(device, &D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
                     NumDescriptors: TABLE * TABLES,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
@@ -259,18 +258,15 @@ impl Shared {
             pipelines.push(pso);
         }
         tracing::info!(ms = started.elapsed().as_millis() as u64, "MVFG frame generation: {PASSES} passes compiled");
-        // SAFETY: plain queries of a live heap and device.
-        unsafe {
-            Ok(Shared {
-                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
-                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
-                step: device.GetDescriptorHandleIncrementSize(kind),
-                views,
-                root,
-                pipelines,
-                next: AtomicU32::new(0),
-            })
-        }
+        Ok(Shared {
+            cpu: views.base(),
+            gpu: views.base() as u64,
+            step: larp_vk::INCREMENT,
+            views,
+            root,
+            pipelines,
+            next: AtomicU32::new(0),
+        })
     }
 }
 

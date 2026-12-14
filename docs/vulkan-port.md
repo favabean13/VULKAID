@@ -567,7 +567,16 @@ first moved onto unchanged, goes away in steps, each built, tested and played:
           the description (its `pRootSignature`, or a stream's root subobject, is left null).
           A host list keeps the pipelines and root signatures its commands name
           (`keep_pso`, `keep_root`). `larp-d3d`'s COM objects wrap the same native ones.
-        - Descriptor heaps, command signatures and query heaps.
+        - *Done:* descriptor heaps. `larp_vk::SlotHeap` (`slot.rs`) holds a heap's slots, each
+          a `Desc` behind its own address (the handle), and, shader-visible, its Vulkan
+          descriptors; `copy_slots`, `read_slot`, `write_slot` and `described` work on
+          handles. `larp-gpu` holds `Arc<larp_vk::SlotHeap>` (`slots::Heap`): a heap's start
+          is its `base()` and every increment `larp_vk::INCREMENT`, with no queries of the
+          device. Host lists keep the heaps their commands name as they keep pipelines.
+        - *Done:* command signatures and query heaps. A command signature is what each
+          command runs and its stride (`cmd::Signature`, `larp_vk::Indirect::from_d3d12`):
+          nothing is made or cached. `larp-gpu`'s query heaps are `larp_vk::QueryHeap`s
+          (`rec::query_heap`), owned by their chunks as before.
      9. The swap chain, the menu and the SDKs.
      10. `larp-d3d` deleted, its tests moved to `larp-vk` and `larp-gpu`; the D3D12
          descriptions' conversion (`pipeline.rs`, `root.rs`'s `from_versioned`) and type

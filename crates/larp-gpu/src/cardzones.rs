@@ -89,7 +89,6 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use larp_d3d::{D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, ID3D12QueryHeap};
 
 /// The mark at the start of a list ([`own`]): what the title records before
 /// its first draw or dispatch there (clears, copies, barriers).
@@ -188,7 +187,7 @@ pub fn title_records(what: Option<&'static str>) -> Option<&'static str> {
 
 /// The timestamps of a list and where they are read.
 struct Stamps {
-    heap: ID3D12QueryHeap,
+    heap: larp_vk::QueryHeap,
     /// Room for the heap's timestamps twice: a close reads them back into
     /// the first half, and a close that measures the read-back
     /// ([`PROBE_EVERY`]) into the second half first.
@@ -337,20 +336,11 @@ impl OnList {
 /// measures its read-back takes.
 fn stamps(count: u32) -> Option<Stamps> {
     let device = &crate::host::host()?.device;
-    let mut heap: Option<ID3D12QueryHeap> = None;
     let mut at = std::ptr::null_mut();
-    // SAFETY: plain object creation; a read-back buffer may stay mapped.
-    unsafe {
-        device
-            .par_made(9).CreateQueryHeap(
-                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: count, NodeMask: 0 },
-                &mut heap,
-            )
-            .ok()?;
-    }
+    let heap = crate::rec::query_heap(device.par_made(9), larp_vk::QueryKind::Timestamp, count).ok()?;
     let back = crate::res::buffer(device.vk(), crate::hostmem::Pool::Diagnostics, larp_vk::HeapKind::Readback, u64::from(count) * 8 * 2, larp_d3d::D3D12_RESOURCE_FLAG_NONE).ok()?;
     crate::rec::map(&back, &mut at).ok()?;
-    Some(Stamps { heap: heap?, back, at: at.cast(), count })
+    Some(Stamps { heap, back, at: at.cast(), count })
 }
 
 /// Before work of kind `what` (not 0) is recorded into `list`: a mark

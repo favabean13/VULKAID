@@ -184,7 +184,7 @@ fn config(sharpness: f32, width: u32, height: u32, hdr: bool) -> Config {
 /// a pipeline for each mode (SDR, linear HDR; made at its first pass, None
 /// if it could not be), and our texture.
 struct Pass {
-    views: ID3D12DescriptorHeap,
+    views: crate::slots::Heap,
     cpu: usize,
     gpu: u64,
     step: u32,
@@ -259,16 +259,16 @@ impl Pass {
             let blob = blob.ok_or_else(windows::core::Error::empty)?;
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
             let root: Root = crate::pso::root(device.par_made(9), bytes)?;
-            let views: ID3D12DescriptorHeap = device.par_made(6).CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            let views: crate::slots::Heap = crate::slots::heap(device.par_made(6), &D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
                 NumDescriptors: VIEWS,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })?;
             Ok(Pass {
-                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
-                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
-                step: device.GetDescriptorHandleIncrementSize(kind),
+                cpu: views.base(),
+                gpu: views.base() as u64,
+                step: larp_vk::INCREMENT,
                 views,
                 next: AtomicU32::new(0),
                 root,

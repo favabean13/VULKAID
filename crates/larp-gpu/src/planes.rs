@@ -80,7 +80,7 @@ enum Paint {
 }
 
 struct Pass {
-    views: ID3D12DescriptorHeap,
+    views: crate::slots::Heap,
     cpu: usize,
     gpu: u64,
     step: u32,
@@ -112,26 +112,22 @@ impl Pass {
     fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let root = Self::make_root(device, 1)?;
-        // SAFETY: plain heap creation and queries. Two views a slot: a draw's plane, and the
-        // composite's interface plane after it.
-        unsafe {
-            let views: ID3D12DescriptorHeap = device.par_made(6).CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: kind,
-                NumDescriptors: VIEWS * 2,
-                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                NodeMask: 0,
-            })?;
-            Ok(Pass {
-                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
-                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
-                step: device.GetDescriptorHandleIncrementSize(kind),
-                views,
-                next: AtomicU32::new(0),
-                root,
-                composite_root: OnceLock::new(),
-                made: Mutex::default(),
-            })
-        }
+        let views: crate::slots::Heap = crate::slots::heap(device.par_made(6), &D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: kind,
+            NumDescriptors: VIEWS * 2,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        })?;
+        Ok(Pass {
+            cpu: views.base(),
+            gpu: views.base() as u64,
+            step: larp_vk::INCREMENT,
+            views,
+            next: AtomicU32::new(0),
+            root,
+            composite_root: OnceLock::new(),
+            made: Mutex::default(),
+        })
     }
 
     /// The root signature: a table of `descriptors` plane views (t0 on), three constants, the sampler.

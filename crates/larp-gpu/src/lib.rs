@@ -40,6 +40,7 @@ mod made;
 mod cmd;
 mod sync;
 mod pso;
+mod slots;
 mod res;
 mod heaps;
 mod sparse;

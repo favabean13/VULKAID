@@ -126,7 +126,7 @@ unsafe impl Send for Outputs {}
 unsafe impl Sync for Outputs {}
 
 static OUTPUTS: Mutex<Option<Arc<Outputs>>> = Mutex::new(None);
-struct Heaps(Vec<ID3D12DescriptorHeap>);
+struct Heaps(Vec<crate::slots::Heap>);
 // SAFETY: as above.
 unsafe impl Send for Heaps {}
 static HEAP_LIST: Mutex<Heaps> = Mutex::new(Heaps(Vec::new()));
@@ -199,15 +199,12 @@ pub(crate) fn record(
     let heap = {
         let mut heaps = HEAP_LIST.lock().unwrap_or_else(|e| e.into_inner());
         while heaps.0.len() < HEAPS {
-            // SAFETY: plain creation.
-            let made = unsafe {
-                device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: VIEWS,
-                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                    NodeMask: 0,
-                })
-            };
+            let made = crate::slots::heap(device, &D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: VIEWS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            });
             heaps
                 .0
                 .push(made.map_err(|_| "no descriptor heap for the guide decode")?);
@@ -221,37 +218,31 @@ pub(crate) fn record(
         &outputs.specular,
     ];
     let l = &list.list;
-    // SAFETY: an open list; views of live textures in a heap no frame in
-    // flight reads (taken in turn); the outputs go from READ to unordered
-    // access and back around the dispatch.
-    unsafe {
-        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
-            as usize;
-        let cpu = heap.GetCPUDescriptorHandleForHeapStart();
-        let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
-            ptr: cpu.ptr + i * step,
-        };
-        use larp_vk::{ViewUse, vk::ImageViewType};
-        for (i, input) in inputs.iter().enumerate() {
-            let format = view_format(input.d3d().Format, i == 0 && albedo_srgb).0 as u32;
-            let view = crate::views::tex(format, ImageViewType::TYPE_2D, (0, 1), (0, 1), ViewUse::Sampled);
-            crate::views::texture(at(i), input, &view);
-        }
-        let format = DXGI_FORMAT_R16G16B16A16_FLOAT.0 as u32;
-        let view = crate::views::tex(format, ImageViewType::TYPE_2D, (0, 1), (0, 1), ViewUse::Storage);
-        for (i, out) in outs.iter().enumerate() {
-            crate::views::texture(at(3 + i), out, &view);
-        }
-        let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        crate::rec::barrier(&l, &outs.map(|o| crate::host::transition(o, READ, uav)));
-        l.heaps(&[&heap]);
-        l.root_signature(true, &pass.root);
-        l.pipeline(&pass.pso);
-        l.root_constants(true, 0, &words[..2], 0);
-        l.root_table(true, 1, heap.GetGPUDescriptorHandleForHeapStart().ptr);
-        l.dispatch(size[0].div_ceil(GROUP), size[1].div_ceil(GROUP), 1);
-        crate::rec::barrier(&l, &outs.map(|o| crate::host::transition(o, uav, READ)));
+    let step = larp_vk::INCREMENT as usize;
+    let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.base() };
+    let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: cpu.ptr + i * step,
+    };
+    use larp_vk::{ViewUse, vk::ImageViewType};
+    for (i, input) in inputs.iter().enumerate() {
+        let format = view_format(input.d3d().Format, i == 0 && albedo_srgb).0 as u32;
+        let view = crate::views::tex(format, ImageViewType::TYPE_2D, (0, 1), (0, 1), ViewUse::Sampled);
+        crate::views::texture(at(i), input, &view);
     }
+    let format = DXGI_FORMAT_R16G16B16A16_FLOAT.0 as u32;
+    let view = crate::views::tex(format, ImageViewType::TYPE_2D, (0, 1), (0, 1), ViewUse::Storage);
+    for (i, out) in outs.iter().enumerate() {
+        crate::views::texture(at(3 + i), out, &view);
+    }
+    let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    crate::rec::barrier(&l, &outs.map(|o| crate::host::transition(o, READ, uav)));
+    l.heaps(&[&heap]);
+    l.root_signature(true, &pass.root);
+    l.pipeline(&pass.pso);
+    l.root_constants(true, 0, &words[..2], 0);
+    l.root_table(true, 1, heap.base() as u64);
+    l.dispatch(size[0].div_ceil(GROUP), size[1].div_ceil(GROUP), 1);
+    crate::rec::barrier(&l, &outs.map(|o| crate::host::transition(o, uav, READ)));
     list.hold(Box::new(outputs.clone()));
     Ok(outputs)
 }
