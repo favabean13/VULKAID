@@ -236,6 +236,16 @@ impl List {
             p.pipeline = pipeline.raw;
             let (views, samplers) = self.root.heaps;
             self.bind_pipeline_sets(pipeline, views, samplers);
+            return;
+        }
+        // Bound there still, but the other point's pipeline was bound since: root arguments go
+        // to this point's layout again, and with descriptor heaps the push data (one for both
+        // points) is this point's again.
+        if !matches!(&self.bound, Some((point, _)) if *point == pipeline.bind_point) {
+            self.bound = Some((pipeline.bind_point, pipeline.root.clone()));
+        }
+        if pipeline.root.heap.is_some() {
+            self.own_push_data(usize::from(compute));
         }
     }
 

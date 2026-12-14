@@ -359,6 +359,100 @@ fn pixel_constants(device: &ID3D12Device) -> ID3D12RootSignature {
 /// buffer, read back through a placed footprint.
 #[test]
 fn draw_through_d3d12() {
+    draw_through(false);
+}
+
+/// [`draw_through_d3d12`], then a dispatch and a draw of the right half in green with the same
+/// pipeline: the second draw's root constants reach its own bind point, though its pipeline was
+/// not bound again (with descriptor heaps, the push data both points share is the draw's again).
+#[test]
+fn a_draw_after_a_dispatch_reads_its_own_root_arguments() {
+    draw_through(true);
+}
+
+/// A dispatch of the compute test's program, for [`draw_through`]: its root signature,
+/// pipeline, view heap, buffers and table.
+struct Dispatch {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    heap: ID3D12DescriptorHeap,
+    buffers: [ID3D12Resource; 3],
+    table: D3D12_GPU_DESCRIPTOR_HANDLE,
+}
+
+impl Dispatch {
+    fn new(device: &ID3D12Device) -> Self {
+        let bytes = u64::from(N) * 4;
+        let root = root_signature(device, false);
+        let code = include_bytes!("shaders/scale.cs.spv");
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: code.as_ptr().cast(),
+                BytecodeLength: code.len(),
+            },
+            ..Default::default()
+        };
+        let pso = unsafe { device.CreateComputePipelineState(&desc) }.unwrap();
+        drop(ManuallyDrop::into_inner(desc.pRootSignature));
+        let heap: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }
+        .unwrap();
+        let buffers = [
+            buffer(device, D3D12_HEAP_TYPE_UPLOAD, bytes, false),
+            buffer(device, D3D12_HEAP_TYPE_DEFAULT, bytes, true),
+            buffer(device, D3D12_HEAP_TYPE_DEFAULT, bytes, true),
+        ];
+        let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV {
+                    FirstElement: 0,
+                    NumElements: N,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    ..Default::default()
+                },
+            },
+        };
+        let cpu = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        unsafe {
+            device.CreateUnorderedAccessView(&buffers[2], None::<&ID3D12Resource>, Some(&uav), cpu)
+        };
+        let table = unsafe { heap.GetGPUDescriptorHandleForHeapStart() };
+        Self {
+            root,
+            pso,
+            heap,
+            buffers,
+            table,
+        }
+    }
+
+    /// Records the dispatch on `list`, whose graphics pipeline stays set, and whose view heap is
+    /// set already (setting heaps binds every pipeline again).
+    unsafe fn record(&self, list: &ID3D12GraphicsCommandList, graphics: &ID3D12PipelineState) {
+        unsafe {
+            list.SetComputeRootSignature(&self.root);
+            list.SetPipelineState(&self.pso);
+            list.SetComputeRoot32BitConstant(0, 7, 0);
+            list.SetComputeRootShaderResourceView(1, self.buffers[0].GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(2, self.buffers[1].GetGPUVirtualAddress());
+            list.SetComputeRootDescriptorTable(3, self.table);
+            list.Dispatch(N / 64, 1, 1);
+            // (the graphics pipeline state again, as D3D12 has one of each)
+            list.SetPipelineState(graphics);
+        }
+    }
+}
+
+fn draw_through(between: bool) {
     const SIZE: u32 = 16;
     const PITCH: u32 = 256;
     let Some(device) = device() else { return };
@@ -460,14 +554,20 @@ fn draw_through_d3d12() {
     let rtv = unsafe { rtvs.GetCPUDescriptorHandleForHeapStart() };
     unsafe { device.CreateRenderTargetView(&target, None, rtv) };
 
-    // Two triangles over the left half (x from -1 to 0).
-    let quad: [[f32; 2]; 6] = [
+    // Two triangles over the left half (x from -1 to 0), then two over the right half.
+    let quad: [[f32; 2]; 12] = [
         [-1.0, -1.0],
         [0.0, -1.0],
         [-1.0, 1.0],
         [0.0, -1.0],
         [0.0, 1.0],
         [-1.0, 1.0],
+        [0.0, -1.0],
+        [1.0, -1.0],
+        [0.0, 1.0],
+        [1.0, -1.0],
+        [1.0, 1.0],
+        [0.0, 1.0],
     ];
     let vertices = buffer(
         &device,
@@ -475,13 +575,14 @@ fn draw_through_d3d12() {
         size_of_val(&quad) as u64,
         false,
     );
-    unsafe { std::ptr::copy_nonoverlapping(quad.as_ptr().cast::<u32>(), mapped(&vertices), 12) };
+    unsafe { std::ptr::copy_nonoverlapping(quad.as_ptr().cast::<u32>(), mapped(&vertices), 24) };
     let readback = buffer(
         &device,
         D3D12_HEAP_TYPE_READBACK,
         u64::from(PITCH * SIZE),
         false,
     );
+    let dispatch = between.then(|| Dispatch::new(&device));
 
     let queue: ID3D12CommandQueue = unsafe {
         device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
@@ -524,6 +625,9 @@ fn draw_through_d3d12() {
         drop(ManuallyDrop::into_inner(discard.pResource));
         list.ClearRenderTargetView(rtv, &[0.0, 0.0, 1.0, 1.0], None);
         list.OMSetRenderTargets(1, Some(&rtv), false, None);
+        if let Some(dispatch) = &dispatch {
+            list.SetDescriptorHeaps(&[Some(dispatch.heap.clone())]);
+        }
         list.SetGraphicsRootSignature(&root);
         list.SetGraphicsRoot32BitConstants(0, 4, orange.as_ptr().cast(), 0);
         list.RSSetViewports(&[D3D12_VIEWPORT {
@@ -557,6 +661,12 @@ fn draw_through_d3d12() {
         assert_eq!(vertices.references(), 2);
         assert_eq!(ID3D12Object(held.object()).references(), 2);
         drop(held);
+        if let Some(dispatch) = &dispatch {
+            dispatch.record(&list, &pso);
+            let green = [0.0f32, 1.0, 0.0, 1.0];
+            list.SetGraphicsRoot32BitConstants(0, 4, green.as_ptr().cast(), 0);
+            list.DrawInstanced(6, 1, 6, 0);
+        }
         list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -604,10 +714,11 @@ fn draw_through_d3d12() {
         unsafe { std::slice::from_raw_parts(mapped(&readback), (PITCH * SIZE / 4) as usize) };
     let at = |x: u32, y: u32| texels[(y * PITCH / 4 + x) as usize];
     // RGBA bytes, little-endian: orange 255,128,0,255 and blue 0,0,255,255.
-    let (orange, blue) = (0xff00_80ffu32, 0xffff_0000u32);
+    let (orange, blue, green) = (0xff00_80ffu32, 0xffff_0000u32, 0xff00_ff00u32);
+    let right = if between { green } else { blue };
     for y in [0, SIZE / 2, SIZE - 1] {
         assert_eq!(at(1, y), orange, "left at row {y}");
-        assert_eq!(at(SIZE - 2, y), blue, "right at row {y}");
+        assert_eq!(at(SIZE - 2, y), right, "right at row {y}");
     }
     assert_eq!(
         device.vk().validation_errors(),

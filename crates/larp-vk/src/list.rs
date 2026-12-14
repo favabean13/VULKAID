@@ -1154,6 +1154,15 @@ impl List {
         unsafe { (self.device.heap_mode().fns.push_data)(self.raw, &info) };
     }
 
+    /// With descriptor heaps, bind point `at`'s push data to the command buffer, unless it holds
+    /// it.
+    pub(crate) fn own_push_data(&mut self, at: usize) {
+        if self.heaps.owner != Some(at) {
+            let used = self.heaps.used[at];
+            self.push_data(at, 0, used);
+        }
+    }
+
     /// With descriptor heaps, the bound compute pipeline's push data again, after the list's
     /// own program pushed constants.
     pub(crate) fn push_compute_again(&mut self) {

@@ -436,6 +436,14 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     layer's own count pass for dispatches with a count buffer is a heap pipeline there, its
     constants in push data. It ran between the batch cull's indirect dispatches, which then
     faulted at the world load.
+  - Push data is one for both bind points. A draw after a dispatch whose graphics pipeline was
+    still bound (D3D12 keeps one pipeline of each kind) bound nothing, so it ran on the
+    compute program's push data, and its root arguments were applied to the compute point's
+    layout: the mesh draws of the world load read root views at the compute program's
+    addresses, or at the 64 KiB of zeros at the heap buffer's end and past it (the fault's
+    page was the one after that buffer, the same in every run). `List::bind_root` now makes
+    the point it binds for the one root arguments go to, and pushes its data where the other
+    point's is held (`a_draw_after_a_dispatch_reads_its_own_root_arguments`).
   - The heap path (`VK_EXT_descriptor_heap`, on where the driver has it; `LARP_VK_HEAPS=0` keeps
     the set path above): each shader-visible heap is one host-visible buffer (the card's
     mapped memory where it has some) holding the view heap, the sampler heap, the ranges the
