@@ -376,3 +376,65 @@ unsafe fn build_inputs<'a>(
     }
     larp_vk::BuildInputs::Bottom { flags, geometries }
 }
+
+/// A barrier the layer records on its own resources (`D3D12_RESOURCE_BARRIER`).
+#[derive(Clone, Copy)]
+pub(crate) enum Bar<'a> {
+    /// All of a resource from one D3D12 state to another.
+    Move(
+        &'a ID3D12Resource,
+        larp_d3d::D3D12_RESOURCE_STATES,
+        larp_d3d::D3D12_RESOURCE_STATES,
+    ),
+    /// Unordered accesses before against those after.
+    Uav,
+    /// All work before against all after (a resource another now overlaps).
+    Aliasing,
+}
+
+/// `ResourceBarrier`: `bars`, as one barrier on the list's next command.
+pub(crate) fn barrier(list: &ID3D12GraphicsCommandList, bars: &[Bar<'_>]) {
+    /// Barriers converted at once on the stack.
+    const AT_ONCE: usize = 16;
+    // (COMMON and PRESENT are one: the back buffers are ordinary images)
+    let state = |s: larp_d3d::D3D12_RESOURCE_STATES| match larp_vk::State::from_d3d12(s.0 as u32) {
+        larp_vk::State::Present => larp_vk::State::Common,
+        s => s,
+    };
+    on(list, "a barrier", |l| {
+        for chunk in bars.chunks(AT_ONCE) {
+            let mut out = [larp_vk::Barrier::Uav; AT_ONCE];
+            let mut n = 0;
+            for b in chunk {
+                out[n] = match *b {
+                    Bar::Move(r, before, after) => {
+                        let (before, after) = (state(before), state(after));
+                        let native = r.native();
+                        if let Some(buffer) = native.buffer() {
+                            larp_vk::Barrier::Buffer {
+                                buffer,
+                                before,
+                                after,
+                            }
+                        } else if let Some(image) = native.texture() {
+                            larp_vk::Barrier::Image {
+                                image,
+                                before,
+                                after,
+                                mips: None,
+                                layers: None,
+                            }
+                        } else {
+                            continue;
+                        }
+                    }
+                    Bar::Uav => larp_vk::Barrier::Uav,
+                    Bar::Aliasing => larp_vk::Barrier::Aliasing,
+                };
+                n += 1;
+            }
+            l.barrier(&out[..n]);
+        }
+        Ok(())
+    });
+}

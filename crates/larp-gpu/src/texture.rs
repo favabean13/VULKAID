@@ -210,22 +210,15 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             ),
         );
     }
-    // SAFETY: an open list and live resources; the buffer is as big as
-    // the footprints and rests in the common state between copies.
-    unsafe {
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
-        for (index, (of_written, _)) in through.parts.iter().enumerate() {
-            crate::rec::copy_texture_region(&list.list, rows(of_written), [0; 3], part(from, index), None);
-        }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
-        for (index, (_, of_read)) in through.parts.iter().enumerate() {
-            crate::rec::copy_texture_region(&list.list, part(to, index), [0; 3], rows(of_read), None);
-        }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
+    crate::rec::barrier(&list.list, &[crate::host::transition(&through.buffer, common, written)]);
+    for (index, (of_written, _)) in through.parts.iter().enumerate() {
+        crate::rec::copy_texture_region(&list.list, rows(of_written), [0; 3], part(from, index), None);
     }
+    crate::rec::barrier(&list.list, &[crate::host::transition(&through.buffer, written, read)]);
+    for (index, (_, of_read)) in through.parts.iter().enumerate() {
+        crate::rec::copy_texture_region(&list.list, part(to, index), [0; 3], rows(of_read), None);
+    }
+    crate::rec::barrier(&list.list, &[crate::host::transition(&through.buffer, read, common)]);
     list.keep(&through.buffer);
     true
 }

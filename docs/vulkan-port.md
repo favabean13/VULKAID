@@ -517,9 +517,10 @@ first moved onto unchanged, goes away in steps, each built, tested and played:
         image, its ray-tracing structures), which the Vulkan device finds by address
         (`Device::buffer_at`) and lists for its first layout (`Device::take_new_textures`);
         `larp-d3d`'s `ID3D12Resource` holds one (`native`) with what D3D12 says of it.
-     2. Copies, clears, resolves, queries and ray-tracing builds recorded on the Vulkan list
-        from native resources.
-     3. Descriptors written from native resources.
+     2. *Done:* the layer's copies, barriers, resolves, queries, markers, immediate writes and
+        ray-tracing builds and copies, and the title's texture copies, recorded straight on
+        the Vulkan list of a host list from native resources (`larp-gpu` `rec.rs`).
+     3. Descriptors written from native resources, and the clears that name targets by them.
      4. A resource's description, address and mapping read from the native resource and
         `larp-gpu`'s own records of the title's descriptions.
      5. Resources and heaps made natively: `larp-gpu` holds `Arc<larp_vk::Resource>`, no

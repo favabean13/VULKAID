@@ -528,14 +528,11 @@ pub(crate) fn record(
                 let texture_at = crate::rec::Loc::Sub(texture, 0);
                 if !r.in_card {
                     crate::rec::copy_texture_region(list, texture_at, [0; 3], buffer, None);
-                    // SAFETY: an open list; the texture, new, was the copy's destination.
-                    unsafe {
-                        list.ResourceBarrier(&[crate::host::transition(
-                            texture,
-                            D3D12_RESOURCE_STATE_COPY_DEST,
-                            D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        )]);
-                    }
+                    crate::rec::barrier(&list, &[crate::host::transition(
+                        texture,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
                     r.in_card = true;
                     buffers.push(r.buffer.clone());
                 }

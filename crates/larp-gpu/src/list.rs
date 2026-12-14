@@ -1429,17 +1429,14 @@ pub(crate) struct Barrier {
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far), or is a transition of a texture:
 /// recorded here as the texture barrier it stands for
-/// (`crate::barriers::title_transition`).
-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
-    use larp_d3d::Interface;
+/// (`crate::barriers::title_transition`). Aliasing and unordered access
+/// barriers are on all resources on the host.
+fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<crate::rec::Bar<'static>> {
     // A title texture's host texture is named by enhanced barriers alone
     // (`crate::barriers`): a legacy barrier that names one names no
     // resource on the host, which is every resource. A texture of the
     // layer's own (an object at a loaded handle) is named as it is.
-    let host = |r: This| -> Option<This> {
-        let (copy, _) = crate::resource::host_side(r)?;
-        Some(if copy.rest().is_some() { copy.texture.as_raw().cast_const().cast() } else { std::ptr::null() })
-    };
+    let known = |r: This| r.is_null() || crate::resource::host_side(r).is_some();
     match b.kind {
         0 => {
             // A split barrier's first half: its second half transitions.
@@ -1453,46 +1450,12 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             }
             None
         }
-        1 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                host(b.first)?
-            },
-            second: if b.second == 0 {
-                0
-            } else {
-                host(b.second as This)? as u64
-            },
-            ..*b
-        }),
-        2 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                // A depth texture's unordered access is its colour twin's
-                // (the host gives the depth texture none): the barrier is
-                // on the texture shaders write, one of the layer's own.
-                match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
-                    None => host(b.first)?,
-                }
-            },
-            ..*b
-        }),
+        1 => (known(b.first) && known(b.second as This)).then_some(crate::rec::Bar::Aliasing),
+        // (a depth texture's unordered access is its colour twin's)
+        2 => (known(b.first) || crate::resource::twin_resource(b.first).is_some()).then_some(crate::rec::Bar::Uav),
         _ => None,
     }
 }
-
-/// An unordered access barrier on every resource: earlier shader writes
-/// finish before later work reads or writes.
-const UAV_BARRIER: Barrier = Barrier {
-    kind: 2,
-    flags: 0,
-    first: std::ptr::null(),
-    second: 0,
-    last: 0,
-};
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
@@ -1504,34 +1467,20 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        let mut host: Vec<_> = barriers.iter().filter_map(|b| host_barrier(list, b)).collect();
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
-            host.push(UAV_BARRIER);
+            host.push(crate::rec::Bar::Uav);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
         if !host.is_empty() {
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);
-            use larp_d3d::D3D12_RESOURCE_BARRIER;
-            const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
-            // SAFETY: the same layout; borrowed resource pointers, never
-            // released through this slice.
-            let host = unsafe {
-                std::slice::from_raw_parts(
-                    host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                    host.len(),
-                )
-            };
-            // SAFETY: an open list and live resources.
-            unsafe { list.list.ResourceBarrier(host) };
+            crate::rec::barrier(&list.list, &host);
         }
     }
     0
@@ -1629,28 +1578,24 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
     crate::barriers::wait(list, crate::barriers::Wait::BufferCopyBefore);
-    // SAFETY: an open list; the ranges lie in the live buffers (checked
-    // above), which the list keeps.
-    unsafe {
-        if std::sync::Arc::ptr_eq(&from, &to) {
-            // One buffer: through one of the list's own.
-            use larp_d3d::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
-            let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, len) else {
-                crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
-                return true;
-            };
-            crate::rec::copy_buffer(&list.list, &through, 0, &from.buffer, at, len);
-            list.list.ResourceBarrier(&[crate::host::transition(
-                &through,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-            crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
-            crate::rec::copy_buffer(&list.list, &to.buffer, into, &through, 0, len);
-            list.keep(&through);
-        } else {
-            crate::rec::copy_buffer(&list.list, &to.buffer, into, &from.buffer, at, len);
-        }
+    if std::sync::Arc::ptr_eq(&from, &to) {
+        // One buffer: through one of the list's own.
+        use larp_d3d::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, len) else {
+            crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
+            return true;
+        };
+        crate::rec::copy_buffer(&list.list, &through, 0, &from.buffer, at, len);
+        crate::rec::barrier(&list.list, &[crate::host::transition(
+            &through,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )]);
+        crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
+        crate::rec::copy_buffer(&list.list, &to.buffer, into, &through, 0, len);
+        list.keep(&through);
+    } else {
+        crate::rec::copy_buffer(&list.list, &to.buffer, into, &from.buffer, at, len);
     }
     crate::barriers::wait(list, crate::barriers::Wait::BufferCopyAfter);
     true
@@ -1928,16 +1873,12 @@ fn owned_footprint_source(
         crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
         return None;
     };
-    // SAFETY: an open list; the range lies in the live copy (checked
-    // above); `through` is fresh, so in the common state until this copy.
-    unsafe {
-        crate::rec::copy_buffer(&list.list, &through, 0, &shadow.buffer, at, bytes);
-        list.list.ResourceBarrier(&[crate::host::transition(
-            &through,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_COPY_SOURCE,
-        )]);
-    }
+    crate::rec::copy_buffer(&list.list, &through, 0, &shadow.buffer, at, bytes);
+    crate::rec::barrier(&list.list, &[crate::host::transition(
+        &through,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+    )]);
     list.keep(&through);
     Some((through, 0))
 }

@@ -111,8 +111,7 @@ pub(crate) fn record(
         return;
     }
     let to = |from, next| {
-        // SAFETY: the present's list, open; the back buffer it draws into.
-        unsafe { list.ResourceBarrier(&[crate::host::transition(back, from, next)]) };
+        crate::rec::barrier(&list, &[crate::host::transition(back, from, next)]);
     };
     // (said once each: where a crash at the menu's first showing stopped, in the log)
     static OPENED: AtomicBool = AtomicBool::new(false);

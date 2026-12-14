@@ -2818,21 +2818,17 @@ fn record_twin_copy(
         D3D12_RESOURCE_STATE_COPY_SOURCE,
         D3D12_RESOURCE_STATE_COPY_DEST,
     );
-    // SAFETY: an open list and live resources; the buffer was made as big
-    // as these footprints, and rests in the common state between copies.
-    unsafe {
-        list.ResourceBarrier(&[transition(through, common, dest)]);
-        for (i, row) in rows.iter().enumerate() {
-            let index = first_from + i as u32;
-            crate::rec::copy_texture_region(&list, placed(row), [0; 3], subresource(from, index), None);
-        }
-        list.ResourceBarrier(&[transition(through, dest, source)]);
-        for (i, row) in rows.iter().enumerate() {
-            let index = first_to + i as u32;
-            crate::rec::copy_texture_region(&list, subresource(to, index), [0; 3], placed(row), None);
-        }
-        list.ResourceBarrier(&[transition(through, source, common)]);
+    crate::rec::barrier(&list, &[transition(through, common, dest)]);
+    for (i, row) in rows.iter().enumerate() {
+        let index = first_from + i as u32;
+        crate::rec::copy_texture_region(&list, placed(row), [0; 3], subresource(from, index), None);
     }
+    crate::rec::barrier(&list, &[transition(through, dest, source)]);
+    for (i, row) in rows.iter().enumerate() {
+        let index = first_to + i as u32;
+        crate::rec::copy_texture_region(&list, subresource(to, index), [0; 3], placed(row), None);
+    }
+    crate::rec::barrier(&list, &[transition(through, source, common)]);
 }
 
 /// Whether device-removed data is on (`LARP_D3D12_DRED`, in every
@@ -6803,7 +6799,7 @@ impl Host {
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 // What shaders of submissions before wrote, first.
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+                crate::rec::barrier(&list, &[crate::rec::Bar::Uav]);
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     crate::rec::copy_buffer(&list, &send.copy.buffer, 0, &send.upload, send.offset, send.len);
@@ -7284,12 +7280,12 @@ impl Host {
                 .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
                 .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
                 .collect();
-            let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
+            let to_copy: Vec<crate::rec::Bar<'_>> = textures
                 .iter()
                 .filter(|(h, _)| h.ready())
                 .map(|(_, texture)| transition(texture, read, D3D12_RESOURCE_STATE_COPY_DEST))
                 .collect();
-            let to_read: Vec<D3D12_RESOURCE_BARRIER> =
+            let to_read: Vec<crate::rec::Bar<'_>> =
                 textures.iter().map(|(_, texture)| transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, read)).collect();
             // SAFETY: the list's last submission finished; live textures and
             // upload buffers (retired below, held by the drain until then),
@@ -7297,7 +7293,7 @@ impl Host {
             let sent = unsafe {
                 (|| -> windows::core::Result<()> {
                     if !to_copy.is_empty() {
-                        list.ResourceBarrier(&to_copy);
+                        crate::rec::barrier(&list, &to_copy);
                     }
                     for upload in &drained.uploads {
                         let Some((buffer, copies)) = upload.copies() else { continue };
@@ -7309,7 +7305,7 @@ impl Host {
                         }
                     }
                     if !to_read.is_empty() {
-                        list.ResourceBarrier(&to_read);
+                        crate::rec::barrier(&list, &to_read);
                     }
                     crate::cardzones::layer_close(&list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -7383,9 +7379,10 @@ impl Host {
             seen.push(Seen { hosted: hosted.clone(), texture, state });
             Some(seen.len() - 1)
         }
-        fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
+        // (barriers with no command between them are recorded as one)
+        fn move_to(list: &ID3D12GraphicsCommandList, seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES) {
             if seen[i].state != state {
-                barriers.push(transition(&seen[i].texture, seen[i].state, state));
+                crate::rec::barrier(list, &[transition(&seen[i].texture, seen[i].state, state)]);
                 seen[i].state = state;
             }
         }
@@ -7403,16 +7400,12 @@ impl Host {
         // subresources inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                let mut barriers = Vec::new();
                 for op in &ops {
                     match op {
                         Op::Upload { into, buffer, copies } => {
                             buffers.push(buffer.clone());
                             let Some(i) = find(&mut seen, into) else { continue };
-                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                            if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
-                            }
+                            move_to(&list, &mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST);
                             for &(subresource, footprint) in copies {
                                 let to = crate::rec::Loc::Sub(&seen[i].texture, subresource);
                                 let from = crate::rec::Loc::Placed(buffer, crate::rec::placed(&footprint));
@@ -7423,11 +7416,8 @@ impl Host {
                             let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
                                 continue;
                             };
-                            move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
-                            move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
-                            if !barriers.is_empty() {
-                                list.ResourceBarrier(&std::mem::take(&mut barriers));
-                            }
+                            move_to(&list, &mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                            move_to(&list, &mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST);
                             for &(source, destination) in subresources {
                                 let to = crate::rec::Loc::Sub(&seen[i].texture, destination);
                                 let from = crate::rec::Loc::Sub(&seen[f].texture, source);
@@ -7442,10 +7432,7 @@ impl Host {
                 }
                 for i in 0..seen.len() {
                     let rest = seen[i].hosted.rest();
-                    move_to(&mut seen, i, rest, &mut barriers);
-                }
-                if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
+                    move_to(&list, &mut seen, i, rest);
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -7848,7 +7835,7 @@ impl Host {
                         }
                     }
                     if !barriers.is_empty() {
-                        list.ResourceBarrier(&barriers);
+                        crate::rec::barrier(&list, &barriers);
                     }
                     for (shadow, ranges) in &dirty {
                         let Some((_, before, size)) = shadow.card_sides() else {
@@ -7992,15 +7979,7 @@ impl Host {
                     list.Reset(allocator, None)?;
                     crate::cardzones::layer(list, false, "layer: compare of card copies");
                     // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    crate::rec::barrier(&list, &[crate::rec::Bar::Uav]);
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
@@ -8020,15 +7999,7 @@ impl Host {
                     // every compare of the list, the pieces they flagged go
                     // to slots in the PC's memory.
                     if flown && let Some(inflight) = &work.inflight {
-                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                    pResource: std::mem::ManuallyDrop::new(None),
-                                }),
-                            },
-                        }]);
+                        crate::rec::barrier(&list, &[crate::rec::Bar::Uav]);
                         list.SetComputeRootSignature(&inflight.root);
                         list.SetPipelineState(&inflight.pso);
                         list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
@@ -10639,8 +10610,7 @@ impl HostList {
             from
         };
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
-        // SAFETY: an open list and a live texture.
-        unsafe { self.list.ResourceBarrier(&[barrier]) };
+        crate::rec::barrier(&self.list, &[barrier]);
     }
 
     /// Before the close: every texture of the layer's own the list has out
@@ -10651,7 +10621,7 @@ impl HostList {
             return;
         }
         let away = std::mem::take(&mut *self.away.lock().unwrap_or_else(|e| e.into_inner()));
-        let barriers: Vec<D3D12_RESOURCE_BARRIER> = away
+        let barriers: Vec<crate::rec::Bar<'_>> = away
             .iter()
             .filter_map(|(copy, state)| {
                 let rest = copy.rest()?;
@@ -10659,8 +10629,7 @@ impl HostList {
             })
             .collect();
         if !barriers.is_empty() {
-            // SAFETY: an open list and live textures (`away`).
-            unsafe { self.list.ResourceBarrier(&barriers) };
+            crate::rec::barrier(&self.list, &barriers);
         }
     }
 
@@ -10791,10 +10760,7 @@ impl HostList {
                 // common state, taken to the copy state by the copy),
                 // which the list's draws then read.
                 FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                crate::rec::barrier(&list, &[crate::rec::Bar::Uav]);
                 let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                 for (chunk, at, shadow, from, len) in &fills {
                     crate::rec::copy_buffer(&list, chunk, *at, &shadow.buffer, *from, *len);
@@ -10802,11 +10768,11 @@ impl HostList {
                         chunks.push(chunk);
                     }
                 }
-                let read: Vec<D3D12_RESOURCE_BARRIER> = chunks
+                let read: Vec<crate::rec::Bar<'_>> = chunks
                     .iter()
                     .map(|c| transition(c, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ))
                     .collect();
-                list.ResourceBarrier(&read);
+                crate::rec::barrier(&list, &read);
                 crate::cardzones::layer_close(list);
                 list.Close()
             })
@@ -11029,27 +10995,20 @@ impl HostList {
         let constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
             | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
             | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        // SAFETY: an open list; both buffers are live and the ranges inside
-        // them (checked above).
-        unsafe {
-            if *readable {
-                self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            }
-            // What shaders of this list wrote to the copy before, first.
-            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            }]);
-            crate::rec::copy_buffer(&self.list, buffer, at, &shadow.buffer, offset, len);
-            self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
-            *readable = true;
-            self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
-                std::ptr::from_ref(shadow) as usize,
-                address as usize,
-                (address + len) as usize,
-            ));
-            Some((buffer.clone(), at))
+        if *readable {
+            crate::rec::barrier(&self.list, &[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
         }
+        // What shaders of this list wrote to the copy before, first.
+        crate::rec::barrier(&self.list, &[crate::rec::Bar::Uav]);
+        crate::rec::copy_buffer(&self.list, buffer, at, &shadow.buffer, offset, len);
+        crate::rec::barrier(&self.list, &[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+        *readable = true;
+        self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
+            std::ptr::from_ref(shadow) as usize,
+            address as usize,
+            (address + len) as usize,
+        ));
+        Some((buffer.clone(), at))
     }
 
     /// [`copy_late`], at a title buffer copy the submission's plan takes to
@@ -11432,21 +11391,17 @@ impl HostList {
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
         let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| (at + offset, 0));
-        // SAFETY: an open list; the buffer is the list's own and in the
-        // common state at the start of every recording.
-        unsafe {
-            self.list.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )]);
-            crate::rec::write_immediate(&self.list, &zeros);
-            self.list.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            )]);
-        }
+        crate::rec::barrier(&self.list, &[transition(
+            card,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )]);
+        crate::rec::write_immediate(&self.list, &zeros);
+        crate::rec::barrier(&self.list, &[transition(
+            card,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )]);
     }
 
     /// Before the list closes, if this recording charged the card's copy
@@ -11461,22 +11416,18 @@ impl HostList {
         else {
             return;
         };
-        // SAFETY: an open list; both buffers are the list's own. The
-        // mapped one is promoted from common to the copy destination.
-        unsafe {
-            self.list.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-            // The budget spent too, for the frame line (`BUDGET_SPENT`).
-            crate::rec::copy_buffer(&self.list, mapped, 0, card, 0, 40);
-            self.list.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_COMMON,
-            )]);
-        }
+        crate::rec::barrier(&self.list, &[transition(
+            card,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )]);
+        // The budget spent too, for the frame line (`BUDGET_SPENT`).
+        crate::rec::copy_buffer(&self.list, mapped, 0, card, 0, 40);
+        crate::rec::barrier(&self.list, &[transition(
+            card,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_COMMON,
+        )]);
     }
 
     /// A device-local unordered-access buffer of at least `size` bytes for
@@ -13473,7 +13424,7 @@ impl Host {
             let drawn = !whole || !over.is_empty();
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
-                list.ResourceBarrier(&[transition(&back, *state, next)]);
+                crate::rec::barrier(&list, &[transition(&back, *state, next)]);
                 *state = next;
             };
             if whole {
@@ -13525,7 +13476,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
             crate::barriers::record_textures(list, &unread);
-            list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
+            crate::rec::barrier(&list, &[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
             crate::cardzones::layer_close(list);
             copy.close();
             let flown = match slot {
@@ -14252,24 +14203,13 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
     text
 }
 
+/// A barrier moving all of `resource` from one state to another.
 pub(crate) fn transition(
     resource: &ID3D12Resource,
     before: D3D12_RESOURCE_STATES,
     after: D3D12_RESOURCE_STATES,
-) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                // SAFETY: a borrowed pointer; the barrier never releases it.
-                pResource: unsafe { std::mem::transmute_copy(resource) },
-                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                StateBefore: before,
-                StateAfter: after,
-            }),
-        },
-    }
+) -> crate::rec::Bar<'_> {
+    crate::rec::Bar::Move(resource, before, after)
 }
 
 /// What the input side (`larp-hle` gameinput's mouse and keyboard) does

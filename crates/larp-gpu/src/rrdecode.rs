@@ -277,14 +277,14 @@ pub(crate) fn record(
             );
         }
         let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        l.ResourceBarrier(&outs.map(|o| crate::host::transition(o, READ, uav)));
+        crate::rec::barrier(&l, &outs.map(|o| crate::host::transition(o, READ, uav)));
         l.SetDescriptorHeaps(&[Some(heap.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(&pass.pso);
         l.SetComputeRoot32BitConstants(0, 2, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
         l.Dispatch(size[0].div_ceil(GROUP), size[1].div_ceil(GROUP), 1);
-        l.ResourceBarrier(&outs.map(|o| crate::host::transition(o, uav, READ)));
+        crate::rec::barrier(&l, &outs.map(|o| crate::host::transition(o, uav, READ)));
     }
     list.hold(Box::new(outputs.clone()));
     Ok(outputs)
