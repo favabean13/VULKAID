@@ -24,7 +24,6 @@ use crate::pso::Root;
 use std::sync::{Mutex, OnceLock};
 
 use larp_shader::emit::StaticSampler;
-use larp_d3d::ID3DBlob;
 use larp_d3d::*;
 
 /// Filter, the three address modes, LOD bias (bits), anisotropy, comparison,
@@ -171,15 +170,8 @@ fn root_with(device: &crate::gpu::Device, w: &Words) -> windows::core::Result<Ro
         ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
     };
     let desc = D3D12_ROOT_SIGNATURE_DESC { NumStaticSamplers: 1, pStaticSamplers: &sampler, ..Default::default() };
-    // SAFETY: the description points at `sampler`, which lives through the
-    // call; the blob is read before it is released.
-    unsafe {
-        let mut blob: Option<ID3DBlob> = None;
-        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
-        let blob = blob.ok_or_else(windows::core::Error::empty)?;
-        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        crate::pso::root(device, bytes)
-    }
+    // SAFETY: the description points at `sampler`, which lives through the call.
+    unsafe { crate::pso::root_from(device, &desc) }
 }
 
 #[cfg(test)]

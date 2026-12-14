@@ -340,7 +340,9 @@ pub(crate) const ROOT_SIGNATURE: usize = 12;
 pub(crate) const QUERY_HEAP: usize = 13;
 pub(crate) const COMMAND_SIGNATURE: usize = 14;
 pub(crate) const PIPELINE: usize = 15;
-const KINDS: [&str; 16] = [
+pub(crate) const BLOB: usize = 16;
+pub(crate) const DESERIALIZER: usize = 17;
+const KINDS: [&str; 18] = [
     "device",
     "DXGI device",
     "adapter",
@@ -357,6 +359,8 @@ const KINDS: [&str; 16] = [
     "query heap",
     "command signature",
     "pipeline state",
+    "blob",
+    "root signature deserializer",
 ];
 
 const MAX_SLOTS: usize = 160;

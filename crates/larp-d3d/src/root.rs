@@ -94,7 +94,7 @@ fn sampler_desc(s: &StaticSampler) -> D3D12_STATIC_SAMPLER_DESC {
 ///
 /// # Safety
 /// The description's arrays as long as it says.
-pub(crate) unsafe fn desc_1_0(d: &D3D12_ROOT_SIGNATURE_DESC) -> RootDesc {
+pub unsafe fn desc_1_0(d: &D3D12_ROOT_SIGNATURE_DESC) -> RootDesc {
     // SAFETY: the caller's.
     let params = unsafe { slice(d.pParameters, d.NumParameters) };
     let samplers = unsafe { slice(d.pStaticSamplers, d.NumStaticSamplers) };

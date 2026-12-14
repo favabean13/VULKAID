@@ -268,14 +268,9 @@ impl Pass {
             Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
         };
         // SAFETY: the description points at the live parameters and range;
-        // the blob's bytes are used before it is dropped; plain heap
-        // creation and queries.
+        // plain heap creation and queries.
         unsafe {
-            let mut blob: Option<larp_d3d::ID3DBlob> = None;
-            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
-            let blob = blob.ok_or_else(windows::core::Error::empty)?;
-            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-            let root: Root = crate::pso::root(device, bytes)?;
+            let root: Root = crate::pso::root_from(device, &desc)?;
             let views: crate::slots::Heap = crate::slots::heap(device, &D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
                 NumDescriptors: VIEWS,

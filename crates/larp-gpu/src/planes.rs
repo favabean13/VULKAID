@@ -178,15 +178,8 @@ impl Pass {
             pStaticSamplers: &sampler,
             Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
         };
-        // SAFETY: the description points at the live parameter, range and
-        // sampler; the blob's bytes are used before it is dropped.
-        unsafe {
-            let mut blob: Option<larp_d3d::ID3DBlob> = None;
-            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
-            let blob = blob.ok_or_else(windows::core::Error::empty)?;
-            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-            crate::pso::root(device.par_made(9), bytes)
-        }
+        // SAFETY: the description points at the live parameter, range and sampler.
+        unsafe { crate::pso::root_from(device.par_made(9), &desc) }
     }
 
     /// The root signature `paint` draws with; `None` if the composite's could not be made (the two

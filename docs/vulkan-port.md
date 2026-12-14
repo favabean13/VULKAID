@@ -602,6 +602,11 @@ first moved onto unchanged, goes away in steps, each built, tested and played:
           adapter, output, info queue or debug interface is left in `larp-gpu`. Textures are
           always castable (a Vulkan image takes views of any format of its size), so the
           `ID3D12Device10` path is gone.
+        - *Done:* root signatures without the system's `d3d12.dll`. The title's
+          `D3D12SerializeRootSignature` (and its versioned form) serialize with `larp-vk`'s
+          `RTS0` writer into a blob object of `larp-gpu`'s, and its deserializer reads with
+          `RootDesc::parse`; the layer's own root signatures go from their description to
+          `larp_vk::RootSignature` with no blob between (`pso::root_from`).
      10. `larp-d3d` deleted, its tests moved to `larp-vk` and `larp-gpu`; the D3D12
          descriptions' conversion (`pipeline.rs`, `root.rs`'s `from_versioned`) and type
          definitions moved to `larp-gpu`; the launcher's window (`apps/bandaid-launcher`

@@ -3064,16 +3064,8 @@ pub(crate) fn root_signature_from_params(
         pStaticSamplers: std::ptr::null(),
         Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
     };
-    // SAFETY: `desc` points at the live `params` slice and the serialized
-    // blob bytes are consumed completely before `blob` is dropped.
-    unsafe {
-        let mut blob: Option<larp_d3d::ID3DBlob> = None;
-        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
-        let blob = blob.ok_or_else(windows::core::Error::empty)?;
-        let bytes =
-            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        crate::pso::root(device.par_made(9), bytes)
-    }
+    // SAFETY: `desc` points at the live `params` slice.
+    unsafe { crate::pso::root_from(device.par_made(9), &desc) }
 }
 
 pub(crate) fn card_compare_root_signature(

@@ -33,6 +33,18 @@ pub(crate) unsafe fn root_of(
     Ok((made_root(device, desc)?, bytes))
 }
 
+/// A root signature from a description of version 1.0.
+///
+/// # Safety
+/// `desc` points at live parameters, ranges and samplers, as D3D12 asks.
+pub(crate) unsafe fn root_from(
+    device: &crate::gpu::Device,
+    desc: &larp_d3d::D3D12_ROOT_SIGNATURE_DESC,
+) -> Result<Root> {
+    // SAFETY: the caller's.
+    made_root(device, unsafe { larp_d3d::root::desc_1_0(desc) })
+}
+
 fn made_root(device: &crate::gpu::Device, desc: larp_vk::RootDesc) -> Result<Root> {
     let lanes = device.lanes();
     lanes.alive().map_err(vk)?;
