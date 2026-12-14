@@ -544,7 +544,16 @@ first moved onto unchanged, goes away in steps, each built, tested and played:
         allocators are made where they are needed, with no error paths. A lost device's report
         names what lies at each faulting address (`larp_vk::Device::fault_ranges`: the copy of
         title memory and the host heaps around it); the breadcrumbs are in larp-vk's log.
-     7. Queues, fences and submission (with the first-layout batches).
+     7. *Done:* queues, fences and submission in `larp-vk` (`lanes.rs`): a `Lane` is a D3D12
+        queue (batches in order, `Wait`s carried by the next batch, textures' first layouts
+        in batches of their own, a Vulkan queue of its own where the family has one), and
+        `Lanes` holds what they share: the init fence, retired views, whether the device is
+        lost (told once, with the fault report and breadcrumbs) and the fence events' thread
+        (`on_reached`, which sets an event by a function and an argument, no allocation).
+        `larp-gpu` holds `Arc<Lane>`s and its own fences (`sync.rs`); `larp-d3d`'s queue and
+        fence wrap them, and the swap chain gets the host's graphics lane (`queue_of`). The
+        card's clock is the device's (`gpu_clock`); `LARP_GPU_PRIORITY`, which Vulkan's equal
+        queue priorities made a no-op, is gone.
      8. Root signatures, pipelines and descriptor heaps.
      9. The swap chain, the menu and the SDKs.
      10. `larp-d3d` deleted, its tests moved to `larp-vk` and `larp-gpu`.

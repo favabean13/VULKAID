@@ -942,7 +942,7 @@ pub(crate) fn present() {
     }
     FIRST_RESET.store(0, Relaxed);
     EXECUTE_NUMBER.store(0, Relaxed);
-    if let Some((clock, hz)) = crate::host::host().and_then(|h| h.queue_clock(crate::queues::GRAPHICS)) {
+    if let Some((clock, hz)) = crate::host::host().and_then(|h| h.gpu_clock()) {
         let mut p = PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
         p.0.push_back(clock);
         if p.0.len() > 512 {

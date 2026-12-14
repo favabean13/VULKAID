@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use larp_d3d::*;
 
 /// The kinds of allocator: for direct lists (both host queues run them,
-/// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
+/// `crate::queues::COMPUTE_KIND`) and for the copy queue's.
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
 const KINDS: [larp_vk::QueueKind; 2] = [larp_vk::QueueKind::Graphics, larp_vk::QueueKind::Transfer];

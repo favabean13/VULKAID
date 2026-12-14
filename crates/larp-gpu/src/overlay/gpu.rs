@@ -235,7 +235,7 @@ impl Model {
         if self.hz.is_none()
             && host
             && let Some(h) = crate::host::host()
-            && let (Some(g), Some(c)) = (h.queue_clock(0), h.queue_clock(1))
+            && let (Some(g), Some(c)) = (h.gpu_clock(), h.gpu_clock())
         {
             self.hz = Some([g.1.max(1), c.1.max(1)]);
         }

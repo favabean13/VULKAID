@@ -34,6 +34,7 @@ pub mod format;
 mod heapapi;
 pub mod host;
 mod indirect;
+mod lanes;
 mod latency;
 mod link;
 mod list;
@@ -66,6 +67,7 @@ pub use device::{
 pub use error::{Error, Result};
 pub use fence::Fence;
 pub use indirect::Indirect;
+pub use lanes::{Lane, Lanes};
 pub use latency::{LatencyMarker, LowLatency};
 pub use list::{Barrier, Footprint, List, State, Viewport};
 pub use memory::{Buffer, Heap, HeapKind, Image, ImageDesc, Texture};

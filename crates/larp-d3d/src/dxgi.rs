@@ -718,7 +718,7 @@ impl SwapChain {
             return Ok(true);
         }
         // What the application submitted before the present (and the `Wait`s it put after).
-        let drawn = queue.flushed()?;
+        let drawn = queue.lane.flushed().map_err(vk)?;
         let mut c = self.chain();
         let c = &mut *c;
         // Interval 0 does not wait for the screen (tearing where allowed); 1 and up do.
@@ -791,7 +791,7 @@ impl SwapChain {
         c.lists[slot].1 = value;
         let fits = c.vk.present_after(
             &[raw],
-            &[(&queue.timeline, drawn)],
+            &[(&queue.lane.timeline, drawn)],
             &[(&c.done, value)],
             latency::presenting(),
         );

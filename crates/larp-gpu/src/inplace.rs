@@ -453,9 +453,8 @@ mod tests {
             let card = buffer(larp_vk::HeapKind::Default, 2 * N);
             let back = buffer(larp_vk::HeapKind::Readback, 2 * N);
 
-            let queue: ID3D12CommandQueue =
-                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() }).unwrap();
-            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let queue = crate::sync::queue(&device, larp_vk::QueueKind::Transfer).unwrap();
+            let fence = crate::sync::Fence::new(&device).unwrap();
             let list_of = |record: &dyn Fn(&crate::cmd::List)| {
                 let alloc = crate::cmd::Allocator::new();
                 let list = crate::cmd::List::open(&device, larp_vk::QueueKind::Transfer, &alloc).unwrap();
@@ -466,8 +465,8 @@ mod tests {
             let run = |list: &crate::cmd::List, value: u64| {
                 let since = std::time::Instant::now();
                 crate::cmd::execute(&queue, [list]);
-                queue.Signal(&fence, value).unwrap();
-                fence.SetEventOnCompletion(value, HANDLE::default()).unwrap();
+                crate::sync::signal(&queue, &fence, value).unwrap();
+                fence.set_event(value, HANDLE::default()).unwrap();
                 since.elapsed()
             };
 

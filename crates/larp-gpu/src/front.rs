@@ -20,8 +20,6 @@
 //!   that interface at all; the certain way is the system's present events, which need a trace).
 //!
 //! The switches (all off by default; none names a processor, a core or a mask):
-//! - `LARP_GPU_PRIORITY=high`: the layer's three host queues are made with `D3D12_COMMAND_QUEUE_PRIORITY_HIGH`
-//!   ([`queue_priority`]; a queue the device refuses at that priority is made as today's);
 //! - `LARP_GPU_CLASS=above|high`: the process asks the card's scheduler for that priority class of its own
 //!   (`D3DKMTSetProcessSchedulingPriorityClass`, [`start`]); the answer and the class read back are logged, and a
 //!   refusal changes nothing.
@@ -1198,18 +1196,6 @@ fn class_name(class: Result<i32, i32>) -> String {
     }
 }
 
-/// `LARP_GPU_PRIORITY=high`: the priority the layer's host queues are made with (0: normal, today's).
-pub(crate) fn queue_priority() -> i32 {
-    match std::env::var("LARP_GPU_PRIORITY").as_deref().map(str::trim) {
-        Ok("high") => 100, // D3D12_COMMAND_QUEUE_PRIORITY_HIGH
-        Ok("" | "0" | "normal") | Err(_) => 0,
-        Ok(other) => {
-            tracing::warn!("LARP_GPU_PRIORITY={other}: not known (high); the queues are made as without it");
-            0
-        }
-    }
-}
-
 /// At the host device's making: the card scheduler's class of the process is logged, and asked for first with
 /// `LARP_GPU_CLASS=above|high` (the process's own scheduling attribute, gone with the process).
 pub(crate) fn start() {
@@ -1234,10 +1220,9 @@ pub(crate) fn start() {
         None => String::new(),
     };
     tracing::info!(
-        "bandaid window (front): the card scheduler's class of the process at the start: {}{said}; host queues' priority {} \
-         (LARP_GPU_PRIORITY); the host's processors have {kinds} efficiency class(es)",
+        "bandaid window (front): the card scheduler's class of the process at the start: {}{said}; the host's processors have \
+         {kinds} efficiency class(es)",
         class_name(before),
-        queue_priority(),
     );
 }
 

@@ -18,31 +18,16 @@ use crate::types::*;
 pub struct Device {
     common: Common,
     pub vk: Arc<larp_vk::Device>,
-    /// What every submission waits for: the layouts of the textures made before it.
-    pub(crate) init_fence: larp_vk::Fence,
-    pub(crate) init_value: Mutex<u64>,
+    /// Its queues' order, fences' events and whether it is lost ([`larp_vk::Lanes`]).
+    pub lanes: Arc<larp_vk::Lanes>,
     /// The descriptor heaps' set layouts (every heap's are alike).
     pub(crate) layouts: larp_vk::DescriptorHeaps,
     /// Static samplers, by their description's bits.
     pub(crate) samplers: Mutex<HashMap<Vec<u32>, vk::Sampler>>,
-    removed: Mutex<Option<String>>,
     pub(crate) luid: LUID,
-    /// Fence events waiting (`SetEventOnCompletion`).
-    pub(crate) waiter: crate::queue::Waiter,
     /// The pooled heaps of textures placed by the thousand ([`ID3D12Device::CreatePooledTexture`]),
     /// made at the first.
     textures: std::sync::OnceLock<larp_vk::TextureHeaps>,
-    /// The queues made, for what is retired ([`Device::retire`]).
-    pub(crate) queues: Mutex<Vec<std::sync::Weak<crate::queue::Queue>>>,
-    /// Views no slot holds any more, each batch with the value of every queue then: kept until
-    /// the queues are past them.
-    #[allow(clippy::type_complexity)]
-    retired: Mutex<
-        std::collections::VecDeque<(
-            Vec<(std::sync::Weak<crate::queue::Queue>, u64)>,
-            Vec<Arc<larp_vk::BufferView>>,
-        )>,
-    >,
 }
 
 impl HasCommon for Device {
@@ -53,7 +38,6 @@ impl HasCommon for Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
-        self.waiter.close();
         let samplers = self.samplers.get_mut().unwrap_or_else(|e| e.into_inner());
         for (_, s) in samplers.drain() {
             // SAFETY: made on this device, and nothing uses it once the device goes.
@@ -66,35 +50,6 @@ impl Drop for Device {
 pub const POOL_BLOCK: u64 = 64 << 20;
 
 impl Device {
-    /// Destroys the views resources retired ([`larp_vk::Device::take_unheld_views`]) once every
-    /// queue has run what was sent to it so far: the programs that may read them through the
-    /// heaps (`larp-gpu` writes slots while programs read them, as the console's heaps are).
-    /// Lists hold the views they push until they are reset.
-    pub(crate) fn retire(&self) {
-        let views = self.vk.take_unheld_views();
-        let at: Vec<_> = {
-            let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
-            queues.retain(|q| q.strong_count() > 0);
-            queues
-                .iter()
-                .filter_map(|w| Some((w.clone(), w.upgrade()?.sent())))
-                .collect()
-        };
-        let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
-        if !views.is_empty() {
-            retired.push_back((at, views));
-        }
-        // (each batch's values are at least the one's before it)
-        while retired.front().is_some_and(|(at, _)| {
-            at.iter().all(|(q, v)| {
-                q.upgrade()
-                    .is_none_or(|q| q.timeline.completed().is_ok_and(|c| c >= *v))
-            })
-        }) {
-            retired.pop_front();
-        }
-    }
-
     pub(crate) fn textures(&self) -> &larp_vk::TextureHeaps {
         self.textures
             .get_or_init(|| larp_vk::TextureHeaps::new(&self.vk, POOL_BLOCK))
@@ -102,52 +57,12 @@ impl Device {
 
     /// `Ok` unless the device was removed.
     pub(crate) fn alive(&self) -> Result<()> {
-        match &*self.removed.lock().unwrap_or_else(|e| e.into_inner()) {
-            None => Ok(()),
-            Some(why) => Err(removed(why)),
-        }
+        self.lanes.alive().map_err(vk)
     }
 
     /// Takes a Vulkan error: a lost device removes this one.
     pub(crate) fn check<T>(&self, r: larp_vk::Result<T>) -> Result<T> {
-        r.map_err(|e| {
-            let e = vk(e);
-            if e.code() == HRESULT(0x887A_0005_u32 as i32) {
-                self.remove(&e.message());
-            }
-            e
-        })
-    }
-
-    pub(crate) fn remove(&self, why: &str) {
-        let mut r = self.removed.lock().unwrap_or_else(|e| e.into_inner());
-        if r.is_none() {
-            // (what the driver tells of the fault: its description, the faulting addresses)
-            let fault = self.vk.fault_report();
-            tracing::error!(
-                why,
-                fault = fault.as_deref().unwrap_or("none (no VK_EXT_device_fault report)"),
-                "the Vulkan device is lost: D3D12's device is removed"
-            );
-            // (with breadcrumbs on: the lists the loss caught, and how far each ran)
-            for (i, b) in self.vk.lost_lists().iter().enumerate() {
-                tracing::error!("device lost: list {i} in flight: {b}");
-            }
-            // (with breadcrumbs as NVIDIA's checkpoints: how far each queue's work ran)
-            for q in self.vk.lost_checkpoints() {
-                tracing::error!("device lost: {q}");
-            }
-            if !self.vk.caps.breadcrumbs {
-                tracing::error!(
-                    "device lost: breadcrumbs were off, so what ran is not known \
-                     (series-s-debug.cmd, or LARP_VK_BREADCRUMBS=1, turns them on)"
-                );
-            }
-            *r = Some(match fault {
-                Some(f) => format!("{why}; fault: {f}"),
-                None => why.to_owned(),
-            });
-        }
+        self.lanes.check(r).map_err(vk)
     }
 
     /// The buffer that holds GPU virtual address `address`, and the address's offset in it.
@@ -369,21 +284,16 @@ pub fn make_device(vk: Arc<larp_vk::Device>) -> Result<ID3D12Device> {
         HighPart: i32::from_le_bytes([l[4], l[5], l[6], l[7]]),
     });
     let layouts = larp_vk::DescriptorHeaps::new(&vk, 1, 1).map_err(crate::own::vk)?;
-    let init_fence = larp_vk::Fence::new(&vk, 0).map_err(crate::own::vk)?;
+    let lanes = larp_vk::Lanes::new(&vk).map_err(crate::own::vk)?;
     crate::dxgi::register(&vk);
     tracing::info!(device = %vk.name(), "D3D12 device on Vulkan");
     Ok(ID3D12Device(Arc::new(Device {
         common: Common::default(),
-        init_fence,
-        init_value: Mutex::new(0),
+        lanes,
         layouts,
         samplers: Mutex::new(HashMap::new()),
-        removed: Mutex::new(None),
         luid,
-        waiter: Default::default(),
         textures: std::sync::OnceLock::new(),
-        queues: Mutex::default(),
-        retired: Mutex::default(),
         vk,
     }).into()))
 }
@@ -429,6 +339,11 @@ impl ID3D12Device {
     /// Not D3D12's: `r`, a failure of a lost device marking it removed (as D3D12 reports it).
     pub fn check<T>(&self, r: larp_vk::Result<T>) -> Result<T> {
         self.0.check(r)
+    }
+
+    /// Not D3D12's: its queues' order, its fences' events and whether it is lost.
+    pub fn lanes(&self) -> &Arc<larp_vk::Lanes> {
+        &self.0.lanes
     }
 
     /// Not D3D12's: the descriptor heaps' layouts, which a list binds before any heap is set.

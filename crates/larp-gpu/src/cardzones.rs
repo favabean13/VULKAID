@@ -588,7 +588,7 @@ impl Sending {
         static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
         Sending {
             submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
-            clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
+            clock: host.gpu_clock().map_or(0, |(now, _)| now),
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
         }
     }
@@ -693,7 +693,7 @@ fn row(queue: usize) -> Option<&'static larp_tracy::CardRow> {
     let host = crate::host::host()?;
     let row = ROWS[queue]
         .get_or_init(|| {
-            let made = host.queue_clock(queue).and_then(|(now, hz)| {
+            let made = host.gpu_clock().and_then(|(now, hz)| {
                 let name = ["card: graphics queue", "card: compute queue"][queue];
                 larp_tracy::CardRow::new(name, now as i64, (1e9 / hz.max(1) as f64) as f32)
             });
@@ -705,7 +705,7 @@ fn row(queue: usize) -> Option<&'static larp_tracy::CardRow> {
         .as_ref()?;
     let mut synced = row.synced.lock().unwrap_or_else(|e| e.into_inner());
     if synced.elapsed().as_secs() >= 1
-        && let Some((now, _)) = host.queue_clock(queue)
+        && let Some((now, _)) = host.gpu_clock()
     {
         row.row.sync(now as i64);
         *synced = std::time::Instant::now();
@@ -963,7 +963,7 @@ pub(crate) fn report() {
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
     for queue in 0..2 {
-        let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
+        let hz = crate::host::host().and_then(|h| h.gpu_clock()).map(|(_, hz)| hz).filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
         let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;

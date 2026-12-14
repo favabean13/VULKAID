@@ -537,7 +537,7 @@ fn tile_merge() -> bool {
     })
 }
 
-fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
+fn update(queue: &crate::sync::Queue, ops: &mut [Op]) {
     let key = |o: &Op| (std::sync::Arc::as_ptr(&o.resource) as usize, o.heap.as_ref().map_or(0, |h| std::sync::Arc::as_ptr(&h.0) as usize));
     let merge = tile_merge();
     if merge {

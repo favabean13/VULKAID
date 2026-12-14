@@ -233,11 +233,10 @@ pub fn vk(e: larp_vk::Error) -> Error {
     // (by the result: its text is the driver's description, which names no code)
     match result {
         Some(R::ERROR_OUT_OF_DEVICE_MEMORY | R::ERROR_OUT_OF_HOST_MEMORY) => out_of_memory(text),
-        Some(R::ERROR_DEVICE_LOST) => removed(text),
+        _ if e.is_lost() => removed(text),
         _ if text.contains("OUT_OF_DEVICE_MEMORY") || text.contains("OUT_OF_HOST_MEMORY") => {
             out_of_memory(text)
         }
-        _ if text.contains("DEVICE_LOST") => removed(text),
         _ => fail(text),
     }
 }

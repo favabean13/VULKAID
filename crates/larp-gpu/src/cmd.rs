@@ -751,10 +751,7 @@ impl Direct<'_> {
 
 /// `ExecuteCommandLists`: closed lists, in order, on `queue` (one not closed is left out).
 /// Gathered on the stack, 32 to a submission.
-pub(crate) fn execute<'a>(
-    queue: &larp_d3d::ID3D12CommandQueue,
-    lists: impl IntoIterator<Item = &'a List>,
-) {
+pub(crate) fn execute<'a>(queue: &crate::sync::Queue, lists: impl IntoIterator<Item = &'a List>) {
     let mut buffers = [vk::CommandBuffer::null(); 32];
     let mut n = 0;
     for l in lists {

@@ -15,6 +15,21 @@ pub enum Error {
     },
     #[error("{0}")]
     Other(String),
+    /// The device was lost earlier: why.
+    #[error("the device is lost: {0}")]
+    Lost(String),
+}
+
+impl Error {
+    /// Whether it says the device is lost.
+    pub fn is_lost(&self) -> bool {
+        match self {
+            Error::Vk { result, .. } => *result == vk::Result::ERROR_DEVICE_LOST,
+            Error::Lost(_) => true,
+            Error::Other(text) => text.contains("DEVICE_LOST"),
+            _ => false,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

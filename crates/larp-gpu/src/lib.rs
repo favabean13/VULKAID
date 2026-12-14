@@ -38,6 +38,7 @@ mod barriers;
 mod byteviews;
 mod made;
 mod cmd;
+mod sync;
 mod res;
 mod heaps;
 mod sparse;

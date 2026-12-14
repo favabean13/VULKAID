@@ -235,7 +235,7 @@ impl Model {
             }
         }
         if host && let Some(h) = crate::host::host() {
-            self.calibration = h.queue_calibration(0);
+            self.calibration = h.gpu_calibration();
         }
         for &tid in self.events.keys() {
             self.names.entry(tid).or_insert_with(|| thread_name(tid));
