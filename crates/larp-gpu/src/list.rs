@@ -1639,17 +1639,17 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
                 crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
                 return true;
             };
-            list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
+            crate::rec::copy_buffer(&list.list, &through, 0, &from.buffer, at, len);
             list.list.ResourceBarrier(&[crate::host::transition(
                 &through,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
-            list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
+            crate::rec::copy_buffer(&list.list, &to.buffer, into, &through, 0, len);
             list.keep(&through);
         } else {
-            list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
+            crate::rec::copy_buffer(&list.list, &to.buffer, into, &from.buffer, at, len);
         }
     }
     crate::barriers::wait(list, crate::barriers::Wait::BufferCopyAfter);
@@ -1725,7 +1725,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
         // SAFETY: an open list and live textures.
-        unsafe { list.list.CopyResource(to, from) };
+        crate::rec::copy_resource(&list.list, to, from);
     } else if let (Some((to, a)), Some((from, b))) = (
         crate::resource::buffer_bytes(dst),
         crate::resource::buffer_bytes(src),
@@ -1749,6 +1749,25 @@ pub(crate) struct CopyLocation {
     footprint: crate::resource::PlacedFootprint,
 }
 
+impl CopyLocation {
+    /// This location's place in host resource `r`: a placed footprint, or
+    /// a subresource by number (in the footprint's first word).
+    fn on(self, r: &larp_d3d::ID3D12Resource) -> crate::rec::Loc<'_> {
+        if self.kind == 1 {
+            crate::rec::Loc::Placed(r, self.footprint.vk())
+        } else {
+            crate::rec::Loc::Sub(r, self.footprint.offset as u32)
+        }
+    }
+}
+
+/// The title's source box (`D3D12_BOX`, null for all of it) as `larp-vk`'s.
+fn title_box(b: *const [u32; 6]) -> Option<larp_vk::Box3> {
+    // SAFETY: the title's box, or null.
+    let [left, top, front, right, bottom, back] = *unsafe { b.as_ref() }?;
+    Some(larp_vk::Box3 { left, top, front, right, bottom, back })
+}
+
 /// Texture to texture on the GPU; buffer to texture through an upload
 /// buffer filled at submission. Texture to buffer (read back) is not done
 /// yet.
@@ -1764,8 +1783,6 @@ extern "system" fn copy_texture_region(
     settle(this, "copy_texture_region");
     let _probe = crate::noteprobe::timed(this as usize, 112, false);
     let _zone = larp_tracy::zone_fine!("list: copy texture region");
-    use larp_d3d::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
-    use larp_d3d::Interface;
     const FOOTPRINT: u32 = 1;
     // SAFETY: the title passes both locations (null is tolerated).
     let (Some(list), Some(&dst), Some(&src)) = (host_list(this), unsafe { dst.as_ref() }, unsafe {
@@ -1810,7 +1827,8 @@ extern "system" fn copy_texture_region(
         return;
     }
     let mut from = src;
-    let _upload; // keeps the source alive while this call records it
+    let upload;
+    let source: &larp_d3d::ID3D12Resource;
     #[cfg(feature = "diagnostics")]
     let mut read = None;
     if src.kind == FOOTPRINT {
@@ -1835,14 +1853,14 @@ extern "system" fn copy_texture_region(
             list.defer_fill(staging, data, bytes as usize, crate::host::StepFrom::FillFootprint);
             (buffer, 0)
         };
-        from.resource = buffer.as_raw().cast_const().cast();
         from.footprint.offset = offset;
         #[cfg(feature = "diagnostics")]
         {
             // SAFETY: a live buffer.
             read = Some((unsafe { buffer.GetGPUVirtualAddress() } + offset, bytes));
         }
-        _upload = buffer;
+        upload = buffer;
+        source = &upload;
     } else {
         let Some(texture) = crate::resource::host_resource(src.resource) else {
             return;
@@ -1852,18 +1870,16 @@ extern "system" fn copy_texture_region(
             crate::texture::used(src.resource);
         }
         uses(list, src.resource, COPY_SOURCE);
-        from.resource = texture.as_raw().cast_const().cast();
+        source = texture;
     }
     uses(list, dst.resource, COPY_DEST);
     crate::texture::host_written(dst.resource);
-    let mut to_location = dst;
-    to_location.resource = to.as_raw().cast_const().cast();
-    let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
+    let region = title_box(source_box);
     #[cfg(feature = "diagnostics")]
     {
         let text = || {
             // SAFETY: a live texture; the box is the title's or null.
-            let (d, b) = unsafe { (to.GetDesc(), host_box.map(|b| *b)) };
+            let (d, b) = (unsafe { to.GetDesc() }, region);
             format!(
                 "copy to {:?} {}x{} f{} sub/kind {} at {x},{y},{z} from {:?} kind {} footprint {:?} box {b:?}",
                 dst.resource,
@@ -1881,19 +1897,7 @@ extern "system" fn copy_texture_region(
             None => list.note_op(text),
         }
     }
-    const _: () = assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
-    // SAFETY: an open list; both locations in the host's layout, naming
-    // live resources; the box is the title's (same layout).
-    unsafe {
-        list.list.CopyTextureRegion(
-            (&raw const to_location).cast(),
-            x,
-            y,
-            z,
-            (&raw const from).cast(),
-            host_box,
-        )
-    };
+    crate::rec::copy_texture_region(&list.list, dst.on(to), [x, y, z], from.on(source), region);
 }
 
 /// The buffer and offset a buffer-to-texture copy reads `bytes` of title
@@ -1927,7 +1931,7 @@ fn owned_footprint_source(
     // SAFETY: an open list; the range lies in the live copy (checked
     // above); `through` is fresh, so in the common state until this copy.
     unsafe {
-        list.list.CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
+        crate::rec::copy_buffer(&list.list, &through, 0, &shadow.buffer, at, bytes);
         list.list.ResourceBarrier(&[crate::host::transition(
             &through,
             D3D12_RESOURCE_STATE_COPY_DEST,
@@ -1950,8 +1954,6 @@ fn read_back(
     src: CopyLocation,
     source_box: *const [u32; 6],
 ) -> Result<(), &'static str> {
-    use larp_d3d::D3D12_BOX;
-    use larp_d3d::Interface;
     const FOOTPRINT: u32 = 1;
     if dst.kind != FOOTPRINT || src.kind == FOOTPRINT {
         return Err("not a texture subresource into a placed footprint");
@@ -1997,21 +1999,11 @@ fn read_back(
             crate::texture::used(src.resource);
         }
         uses(list, src.resource, COPY_SOURCE);
-        let mut from = src;
-        from.resource = texture.as_raw().cast_const().cast();
-        let mut to = dst;
-        to.resource = buffer.as_raw().cast_const().cast();
-        to.footprint = placed;
-        let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         crate::barriers::wait(list, crate::barriers::Wait::TextureCopyBefore);
-        // SAFETY: an open list; both locations in the host's layout, naming
-        // a live texture and the live host copy, which the list keeps; the
-        // footprint lies in the copy (checked above); the box is the
-        // title's.
-        unsafe {
-            list.list
-                .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
-        };
+        // The footprint lies in the host copy (checked above), which the
+        // list keeps.
+        let to = crate::rec::Loc::Placed(&buffer, placed.vk());
+        crate::rec::copy_texture_region(&list.list, to, [0; 3], src.on(texture), title_box(source_box));
         crate::barriers::wait(list, crate::barriers::Wait::TextureCopyAfter);
         return Ok(());
     }
@@ -2021,12 +2013,6 @@ fn read_back(
         crate::texture::used(src.resource);
     }
     uses(list, src.resource, COPY_SOURCE);
-    let mut from = src;
-    from.resource = texture.as_raw().cast_const().cast();
-    let mut to = dst;
-    to.resource = buffer.as_raw().cast_const().cast();
-    to.footprint = footprint;
-    let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
     #[cfg(feature = "diagnostics")]
     list.note_op(|| {
         format!(
@@ -2034,13 +2020,9 @@ fn read_back(
             src.resource, src.footprint.offset as u32, dst.resource, dst.footprint.offset
         )
     });
-    // SAFETY: an open list; both locations in the host's layout (asserted
-    // in `copy_texture_region`), naming a live texture and our buffer, which
-    // the list keeps until it is reset; the box is the title's.
-    unsafe {
-        list.list
-            .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
-    };
+    // Into our buffer, which the list keeps until it is reset.
+    let to = crate::rec::Loc::Placed(&buffer, footprint.vk());
+    crate::rec::copy_texture_region(&list.list, to, [0; 3], src.on(texture), title_box(source_box));
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
     Ok(())
 }
@@ -2058,7 +2040,6 @@ pub(crate) fn copy_into_block(
     buffer: &larp_d3d::ID3D12Resource,
     footprint: larp_d3d::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
-    use larp_d3d::*;
     let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
         return false;
     };
@@ -2069,21 +2050,10 @@ pub(crate) fn copy_into_block(
     uses(list, resource, COPY_SOURCE);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
-    // SAFETY: an open list; a live texture and our buffer, which the list
-    // keeps until it is reset; the footprint lies in the buffer.
-    unsafe {
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(buffer),
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-        };
-        let from = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(texture),
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-        };
-        list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-    }
+    // Our buffer, which the list keeps until it is reset; the footprint
+    // lies in it.
+    let to = crate::rec::Loc::Placed(buffer, crate::rec::placed(&footprint));
+    crate::rec::copy_texture_region(&list.list, to, [0; 3], crate::rec::Loc::Sub(texture, subresource), None);
     list.keep(buffer);
     true
 }
@@ -2119,10 +2089,6 @@ extern "system" fn resolve(
             crate::resource::host_resource(src),
         )
     {
-        use larp_d3d::RECT;
-        use larp_d3d::{D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1};
-        use larp_d3d::DXGI_FORMAT;
-        use larp_d3d::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
         if unlike(dst, src) {
@@ -2133,34 +2099,12 @@ extern "system" fn resolve(
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
-        // SAFETY: an open list and live textures; the region is inside both.
-        unsafe {
-            let (a, b) = (to.GetDesc(), from.GetDesc());
-            let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
-            if (a.Width, a.Height) == (b.Width, b.Height) {
-                list.list
-                    .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
-                // The console clips a larger source to the destination.
-                let rect = RECT {
-                    left: 0,
-                    top: 0,
-                    right: a.Width.min(b.Width) as i32,
-                    bottom: a.Height.min(b.Height) as i32,
-                };
-                list1.ResolveSubresourceRegion(
-                    to,
-                    dst_sub,
-                    0,
-                    0,
-                    from,
-                    src_sub,
-                    Some(&rect),
-                    format,
-                    D3D12_RESOLVE_MODE_AVERAGE,
-                );
-            }
-        }
+        // SAFETY: live textures.
+        let (a, b) = unsafe { (to.GetDesc(), from.GetDesc()) };
+        let format = if crate::resource::stands_in(dst) { a.Format.0 as u32 } else { format };
+        // The console clips a larger source to the destination.
+        let region = ((a.Width, a.Height) != (b.Width, b.Height)).then(|| [a.Width.min(b.Width) as u32, a.Height.min(b.Height)]);
+        crate::rec::resolve(&list.list, to, dst_sub, from, src_sub, format, region);
     }
 }
 

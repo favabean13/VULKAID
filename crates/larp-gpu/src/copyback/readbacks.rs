@@ -406,7 +406,7 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Span]) {
     unsafe {
         list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
         for c in copies {
-            list.CopyBufferRegion(&c.buffer, c.from as u64, &c.shadow.buffer, c.from as u64, (c.to - c.from) as u64);
+            crate::rec::copy_buffer(&list, &c.buffer, c.from as u64, &c.shadow.buffer, c.from as u64, (c.to - c.from) as u64);
         }
     }
 }

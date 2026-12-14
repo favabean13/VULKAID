@@ -474,22 +474,9 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
 /// source state (`super::behind`'s barriers).
 pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<HostTexture>)]) {
     for (k, copy) in work {
-        // SAFETY: an open list; the buffer and the texture are live (the
-        // map and the work hold them; a released buffer is retired past
-        // this submission).
-        unsafe {
-            let dst = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&k.buffer),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: k.footprint },
-            };
-            let src = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&copy.texture),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-            };
-            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
-        }
+        let dst = crate::rec::Loc::Placed(&k.buffer, crate::rec::placed(&k.footprint));
+        let src = crate::rec::Loc::Sub(&copy.texture, 0);
+        crate::rec::copy_texture_region(&list, dst, [0; 3], src, None);
     }
 }
 

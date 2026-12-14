@@ -284,11 +284,7 @@ impl Queries {
     fn end_segment(&mut self, list: &crate::host::HostList) {
         let Some(slot) = self.segment.take() else { return };
         let chunk = &self.chunks[(slot / CHUNK) as usize];
-        // SAFETY: an open list; our heap, the slot begun on it.
-        unsafe {
-            list.list
-                .EndQuery(&chunk.heap, larp_d3d::D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK)
-        };
+        crate::rec::query(&list.list, &chunk.heap, slot % CHUNK, false);
         for q in &mut self.open {
             q.segments += 1;
             q.slots.push(slot);
@@ -319,12 +315,8 @@ impl Queries {
             SLOTS_MOST.fetch_max(u64::from(self.used), Ordering::Relaxed);
         }
         let chunk = &self.chunks[(slot / CHUNK) as usize];
-        // SAFETY: an open list and our heap; no other host occlusion query
-        // is active on it.
-        unsafe {
-            list.list
-                .BeginQuery(&chunk.heap, larp_d3d::D3D12_QUERY_TYPE_OCCLUSION, slot % CHUNK)
-        };
+        // No other host occlusion query is active on the heap.
+        crate::rec::query(&list.list, &chunk.heap, slot % CHUNK, true);
         self.segment = Some(slot);
     }
 }
@@ -549,7 +541,6 @@ pub(crate) fn take_over(list: &crate::host::HostList, open: Vec<Open>) {
 /// Before `list` closes: its open segment ends, queries still open get the
 /// old answer, and the counts are resolved into the chunks' buffers.
 pub(crate) fn close(list: &crate::host::HostList) {
-    use larp_d3d::D3D12_QUERY_TYPE_OCCLUSION;
     let mut q = list.queries().state();
     if q.used == 0 && q.open.is_empty() {
         return;
@@ -566,12 +557,8 @@ pub(crate) fn close(list: &crate::host::HostList) {
         if from >= used {
             break;
         }
-        // SAFETY: an open list; our heap and read-back buffer, the slots
-        // begun and ended on this list.
-        unsafe {
-            list.list
-                .ResolveQueryData(&chunk.heap, D3D12_QUERY_TYPE_OCCLUSION, 0, (used - from).min(CHUNK), &chunk.back, 0)
-        };
+        // The slots were begun and ended on this list.
+        crate::rec::resolve_queries(&list.list, &chunk.heap, 0, (used - from).min(CHUNK), &chunk.back, 0);
     }
 }
 

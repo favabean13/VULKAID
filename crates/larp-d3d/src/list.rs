@@ -772,54 +772,28 @@ fn res<P: Param<ID3D12Resource>>(p: &P) -> Result<&Shared<Resource>> {
 
 /// A subresource index's mip, layer and aspect.
 fn subresource(r: &Resource, index: u32) -> (u32, u32, vk::ImageAspectFlags) {
-    let (mips, layers) = match r.texture() {
-        Some(t) => {
-            let d = t.desc();
+    match r.texture() {
+        Some(t) => larp_vk::subresource(t, index),
+        None => {
+            let (mips, layers) = r.mips_layers();
             (
-                d.mips.max(1),
-                if d.dim == vk::ImageType::TYPE_3D {
-                    1
-                } else {
-                    d.depth_or_layers.max(1)
-                },
+                index % mips,
+                (index / mips) % layers,
+                vk::ImageAspectFlags::COLOR,
             )
         }
-        None => r.mips_layers(),
-    };
-    let plane = index / (mips * layers);
-    let aspects = r
-        .texture()
-        .map_or(vk::ImageAspectFlags::COLOR, |t| t.aspects());
-    let aspect = if aspects.contains(vk::ImageAspectFlags::DEPTH) {
-        if plane == 1 {
-            vk::ImageAspectFlags::STENCIL
-        } else {
-            vk::ImageAspectFlags::DEPTH
-        }
-    } else if aspects == vk::ImageAspectFlags::STENCIL {
-        vk::ImageAspectFlags::STENCIL
-    } else {
-        vk::ImageAspectFlags::COLOR
-    };
-    (index % mips, (index / mips) % layers, aspect)
+    }
 }
 
-/// The offset of texel (`x`, `y`, `z`) in a footprint of `format` (blocks of a compressed one).
-fn footprint_at(
-    f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    format: vk::Format,
-    aspect: vk::ImageAspectFlags,
-    x: u32,
-    y: u32,
-    z: u32,
-) -> u64 {
-    let (bytes, block) = larp_vk::format::texel(format, aspect).unwrap_or((4, 1));
-    let rows = f.Footprint.Height.div_ceil(block);
-    let pitch = u64::from(f.Footprint.RowPitch);
-    f.Offset
-        + u64::from(z) * pitch * u64::from(rows)
-        + u64::from(y / block) * pitch
-        + u64::from(x / block * bytes)
+/// A placed footprint as `larp-vk`'s.
+fn placed(f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> larp_vk::Placed {
+    larp_vk::Placed {
+        offset: f.Offset,
+        width: f.Footprint.Width,
+        height: f.Footprint.Height,
+        depth: f.Footprint.Depth,
+        row_pitch: f.Footprint.RowPitch,
+    }
 }
 
 impl ID3D12GraphicsCommandList {
@@ -1541,103 +1515,55 @@ impl ID3D12GraphicsCommandList {
                 return Err(invalid("no location"));
             };
             // SAFETY: as above.
-            let region = region.and_then(|r| unsafe { r.as_ref() }).copied();
+            let region = region
+                .and_then(|r| unsafe { r.as_ref() })
+                .map(|b| larp_vk::Box3 {
+                    left: b.left,
+                    top: b.top,
+                    front: b.front,
+                    right: b.right,
+                    bottom: b.bottom,
+                    back: b.back,
+                });
             let (Some(tr), Some(fr)) = (to.pResource.as_ref(), from.pResource.as_ref()) else {
                 return Err(invalid("no resource"));
             };
             let (tr, fr) = (&tr.0, &fr.0);
             let l = rec.vk()?;
+            let at = [x, y, z];
+            fn texture(r: &Resource) -> Result<&dyn larp_vk::Texture> {
+                r.texture().ok_or_else(|| invalid("not a texture"))
+            }
+            fn buffer(r: &Resource) -> Result<&larp_vk::Buffer> {
+                r.buffer().ok_or_else(|| invalid("not a buffer"))
+            }
             // SAFETY: the union's member the type names.
             unsafe {
                 match (to.Type.0, from.Type.0) {
-                    (0, 0) => {
-                        let (tt, ft) = (tr.texture(), fr.texture());
-                        let (Some(tt), Some(ft)) = (tt, ft) else {
-                            return Err(invalid("not textures"));
-                        };
-                        let b = region.map(|b| larp_vk::Box3 {
-                            left: b.left,
-                            top: b.top,
-                            front: b.front,
-                            right: b.right,
-                            bottom: b.bottom,
-                            back: b.back,
-                        });
-                        device.check(l.copy_image(
-                            tt,
-                            subresource(tr, to.Anonymous.SubresourceIndex),
-                            vk::Offset3D {
-                                x: x as i32,
-                                y: y as i32,
-                                z: z as i32,
-                            },
-                            ft,
-                            subresource(fr, from.Anonymous.SubresourceIndex),
-                            b,
-                        ))
-                    }
-                    (0, _) => {
-                        let tt = tr.texture().ok_or_else(|| invalid("not a texture"))?;
-                        let fb = fr.buffer().ok_or_else(|| invalid("not a buffer"))?;
-                        let sub = subresource(tr, to.Anonymous.SubresourceIndex);
-                        let f = from.Anonymous.PlacedFootprint;
-                        let format = tt.desc().format;
-                        let (ox, oy, oz) = region.map_or((0, 0, 0), |b| (b.left, b.top, b.front));
-                        let (w, h, d) = region.map_or(
-                            (f.Footprint.Width, f.Footprint.Height, f.Footprint.Depth),
-                            |b| (b.right - b.left, b.bottom - b.top, b.back - b.front),
-                        );
-                        let footprint = larp_vk::Footprint {
-                            offset: footprint_at(&f, format, sub.2, ox, oy, oz),
-                            row_pitch: f.Footprint.RowPitch,
-                            width: w,
-                            height: h,
-                            depth: d.max(1),
-                            slice_height: f.Footprint.Height,
-                        };
-                        device.check(l.copy_buffer_to_image(
-                            tt,
-                            sub,
-                            vk::Offset3D {
-                                x: x as i32,
-                                y: y as i32,
-                                z: z as i32,
-                            },
-                            fb,
-                            footprint,
-                        ))
-                    }
-                    (_, 0) => {
-                        let tb = tr.buffer().ok_or_else(|| invalid("not a buffer"))?;
-                        let ft = fr.texture().ok_or_else(|| invalid("not a texture"))?;
-                        let sub = subresource(fr, from.Anonymous.SubresourceIndex);
-                        let f = to.Anonymous.PlacedFootprint;
-                        let format = ft.desc().format;
-                        let (ox, oy, oz) = region.map_or((0, 0, 0), |b| (b.left, b.top, b.front));
-                        let (w, h, d) = region.map_or(
-                            (f.Footprint.Width, f.Footprint.Height, f.Footprint.Depth),
-                            |b| (b.right - b.left, b.bottom - b.top, b.back - b.front),
-                        );
-                        let footprint = larp_vk::Footprint {
-                            offset: footprint_at(&f, format, sub.2, x, y, z),
-                            row_pitch: f.Footprint.RowPitch,
-                            width: w,
-                            height: h,
-                            depth: d.max(1),
-                            slice_height: f.Footprint.Height,
-                        };
-                        device.check(l.copy_image_to_buffer(
-                            tb,
-                            footprint,
-                            ft,
-                            sub,
-                            vk::Offset3D {
-                                x: ox as i32,
-                                y: oy as i32,
-                                z: oz as i32,
-                            },
-                        ))
-                    }
+                    (0, 0) => device.check(l.copy_texture_region(
+                        texture(tr)?,
+                        to.Anonymous.SubresourceIndex,
+                        at,
+                        texture(fr)?,
+                        from.Anonymous.SubresourceIndex,
+                        region,
+                    )),
+                    (0, _) => device.check(l.copy_placed_to_texture(
+                        texture(tr)?,
+                        to.Anonymous.SubresourceIndex,
+                        at,
+                        buffer(fr)?,
+                        placed(&from.Anonymous.PlacedFootprint),
+                        region,
+                    )),
+                    (_, 0) => device.check(l.copy_texture_to_placed(
+                        buffer(tr)?,
+                        placed(&to.Anonymous.PlacedFootprint),
+                        at,
+                        texture(fr)?,
+                        from.Anonymous.SubresourceIndex,
+                        region,
+                    )),
                     _ => Err(invalid("a copy between two footprints")),
                 }
             }

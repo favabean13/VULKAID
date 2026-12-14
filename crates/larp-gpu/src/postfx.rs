@@ -441,12 +441,7 @@ pub(crate) fn record(list: &HostList, target: &ID3D12Resource, view: Option<D3D1
             Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
         },
     };
-    let location = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: a borrowed pointer the location never releases.
-        pResource: unsafe { std::mem::transmute_copy(texture) },
-        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-    };
+    let location = |texture| crate::rec::Loc::Sub(texture, 0);
     let [target_there, target_back] = crate::barriers::around(target, FIRST, LAYOUT_RENDER_TARGET, ACCESS_COPY_SOURCE);
     let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
     let rtv = host.rtv(0, Some(target), view.as_ref());
@@ -461,7 +456,7 @@ pub(crate) fn record(list: &HostList, target: &ID3D12Resource, view: Option<D3D1
         host.device.CreateShaderResourceView(&copy, Some(&read), cpu);
         crate::shows::wrote(cpu, Some(&copy), "as the picture pass's view of its copy of the composite");
         crate::barriers::record_textures(l, &[target_there, copy_there]);
-        l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(target), None);
+        crate::rec::copy_texture_region(l, location(&copy), [0; 3], location(target), None);
         crate::barriers::record_textures(l, &[target_back, copy_back]);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetGraphicsRootSignature(&pass.root);

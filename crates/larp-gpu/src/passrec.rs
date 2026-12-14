@@ -940,27 +940,15 @@ fn texture(
     // Where the title's use that is recorded has it in a layout a copy
     // does not read, there and back around the copy.
     let moved = crate::barriers::read_first(&tex.texture, state, depth_stencil);
-    // SAFETY: an open list; live resources; the destination range is the
-    // copy's own (`alloc`), the box inside the subresource.
-    unsafe {
-        if let Some([read, _]) = &moved {
-            crate::barriers::record_textures(l, std::slice::from_ref(read));
-        }
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(&into),
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
-        };
-        let from = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(&tex.texture),
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-        };
-        let source_box = if whole { None } else { Some(&boxed as *const D3D12_BOX) };
-        l.CopyTextureRegion(&to, 0, 0, 0, &from, source_box);
-        if let Some([_, back]) = &moved {
-            crate::barriers::record_textures(l, std::slice::from_ref(back));
-        }
+    if let Some([read, _]) = &moved {
+        crate::barriers::record_textures(l, std::slice::from_ref(read));
+    }
+    let to = crate::rec::Loc::Placed(&into, crate::rec::placed(&fp));
+    let from = crate::rec::Loc::Sub(&tex.texture, 0);
+    let source_box = if whole { None } else { Some(&boxed) };
+    crate::rec::copy_texture_region(&l, to, [0; 3], from, source_box.map(crate::rec::box3));
+    if let Some([_, back]) = &moved {
+        crate::barriers::record_textures(l, std::slice::from_ref(back));
     }
     add(at::COPIES, 1);
     add(at::COPY_BYTES, len);
@@ -1018,7 +1006,7 @@ fn card_constants(list: &HostList, exec: &Exec, k: usize, address: u64, len: u32
     }
     // SAFETY: an open list; both buffers are live and the ranges inside
     // them (checked above; the destination is the copy's own).
-    unsafe { list.list.CopyBufferRegion(&into, at, &shadow.buffer, offset, u64::from(len)) };
+    crate::rec::copy_buffer(&list.list, &into, at, &shadow.buffer, offset, u64::from(len));
     Ok(dest)
 }
 
@@ -1519,7 +1507,7 @@ fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]
         for r in &reads[i..end] {
             offset = offset.next_multiple_of(ALIGN);
             // SAFETY: an open list; live buffers; ranges inside both.
-            unsafe { s.list.list.CopyBufferRegion(into, offset, ring, r.0, r.1) };
+            crate::rec::copy_buffer(&s.list.list, into, offset, ring, r.0, r.1);
             at.push(offset);
             offset += r.1;
         }
@@ -1875,33 +1863,15 @@ pub(crate) fn rows(list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource, f
     (s.frame, s.ordinal, s.pending, s.width, s.format, s.stride) = (frame, 0, true, width, format, stride);
     for i in 0..FLASH_ROWS {
         let y = (2 * i + 1) * height / (2 * FLASH_ROWS);
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: a borrowed pointer the location does not release.
-            pResource: unsafe { std::mem::transmute_copy(&s.buffer) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                    Offset: stride * u64::from(i),
-                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                        Format: d.Format,
-                        Width: width,
-                        Height: 1,
-                        Depth: 1,
-                        RowPitch: stride as u32,
-                    },
-                },
-            },
-        };
-        let from = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: as above.
-            pResource: unsafe { std::mem::transmute_copy(texture) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-        };
+        let to = crate::rec::Loc::Placed(
+            &s.buffer,
+            larp_vk::Placed { offset: stride * u64::from(i), width, height: 1, depth: 1, row_pitch: stride as u32 },
+        );
+        let from = crate::rec::Loc::Sub(texture, 0);
         let row = D3D12_BOX { left: 0, top: y, front: 0, right: width, bottom: y + 1, back: 1 };
         // SAFETY: an open list; the texture in the copy source state; the
         // row inside it and the slot's range.
-        unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&row)) };
+        crate::rec::copy_texture_region(&list, to, [0; 3], from, Some(crate::rec::box3(&row)));
     }
     r.last = Some(at);
     add(at::ROWS, 1);

@@ -29,6 +29,88 @@ pub struct Box3 {
     pub back: u32,
 }
 
+/// A texture's subresource laid out in a buffer (`D3D12_PLACED_SUBRESOURCE_FOOTPRINT`): from
+/// byte `offset`, `width` x `height` x `depth` texels in rows `row_pitch` bytes apart (rows of
+/// blocks for a compressed format).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Placed {
+    pub offset: u64,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub row_pitch: u32,
+}
+
+impl Placed {
+    /// The byte of texel (`x`, `y`, `z`) in the footprint, for a texture of `format` (its
+    /// `aspect`).
+    fn at(&self, format: vk::Format, aspect: vk::ImageAspectFlags, [x, y, z]: [u32; 3]) -> u64 {
+        let (bytes, block) = crate::format::texel(format, aspect).unwrap_or((4, 1));
+        let rows = self.height.div_ceil(block);
+        let pitch = u64::from(self.row_pitch);
+        self.offset
+            + u64::from(z) * pitch * u64::from(rows)
+            + u64::from(y / block) * pitch
+            + u64::from(x / block * bytes)
+    }
+
+    /// The footprint of `region` of it (all of it with `None`), starting at texel `at`, for
+    /// a texture of `format` (its `aspect`).
+    fn footprint(
+        &self,
+        format: vk::Format,
+        aspect: vk::ImageAspectFlags,
+        at: [u32; 3],
+        region: Option<Box3>,
+    ) -> Footprint {
+        let (w, h, d) = region.map_or((self.width, self.height, self.depth), |b| {
+            (b.right - b.left, b.bottom - b.top, b.back - b.front)
+        });
+        Footprint {
+            offset: self.at(format, aspect, at),
+            row_pitch: self.row_pitch,
+            width: w,
+            height: h,
+            depth: d.max(1),
+            slice_height: self.height,
+        }
+    }
+}
+
+/// Subresource number `index` of `t`, as D3D12 numbers them (mips, then array layers, then
+/// planes: a depth format's second plane is its stencil).
+pub fn subresource(t: &dyn Texture, index: u32) -> Subresource {
+    let d = t.desc();
+    let mips = d.mips.max(1);
+    let layers = if d.dim == vk::ImageType::TYPE_3D {
+        1
+    } else {
+        d.depth_or_layers.max(1)
+    };
+    let plane = index / (mips * layers);
+    let aspects = t.aspects();
+    let aspect = if aspects.contains(vk::ImageAspectFlags::DEPTH) {
+        if plane == 1 {
+            vk::ImageAspectFlags::STENCIL
+        } else {
+            vk::ImageAspectFlags::DEPTH
+        }
+    } else if aspects == vk::ImageAspectFlags::STENCIL {
+        vk::ImageAspectFlags::STENCIL
+    } else {
+        vk::ImageAspectFlags::COLOR
+    };
+    (index % mips, (index / mips) % layers, aspect)
+}
+
+fn offset([x, y, z]: [u32; 3]) -> vk::Offset3D {
+    vk::Offset3D {
+        x: x as i32,
+        y: y as i32,
+        z: z as i32,
+    }
+}
+
 /// The size of mip `mip` of `t`: (width, height, depth; 1 for a 2D texture's depth).
 fn mip_size(t: &dyn Texture, mip: u32) -> (u32, u32, u32) {
     let d = t.desc();
@@ -85,6 +167,62 @@ impl List {
                 vk::Filter::LINEAR
             });
         unsafe { self.device.raw.cmd_blit_image2(self.raw, &info) };
+    }
+
+    /// `CopyTextureRegion` between subresources named by number ([`subresource`]): `region` of
+    /// `from`'s subresource `from_index` (all of it with `None`) to `to`'s `to_index` at `at`.
+    pub fn copy_texture_region(
+        &mut self,
+        to: &dyn Texture,
+        to_index: u32,
+        at: [u32; 3],
+        from: &dyn Texture,
+        from_index: u32,
+        region: Option<Box3>,
+    ) -> Result<()> {
+        self.copy_image(
+            to,
+            subresource(to, to_index),
+            offset(at),
+            from,
+            subresource(from, from_index),
+            region,
+        )
+    }
+
+    /// `CopyTextureRegion` from bytes placed in `from` to subresource `to_index` of `to` at
+    /// `at`: `region` of the footprint (all of it with `None`).
+    pub fn copy_placed_to_texture(
+        &mut self,
+        to: &dyn Texture,
+        to_index: u32,
+        at: [u32; 3],
+        from: &Buffer,
+        placed: Placed,
+        region: Option<Box3>,
+    ) -> Result<()> {
+        let sub = subresource(to, to_index);
+        let start = region.map_or([0; 3], |b| [b.left, b.top, b.front]);
+        let footprint = placed.footprint(to.desc().format, sub.2, start, region);
+        self.copy_buffer_to_image(to, sub, offset(at), from, footprint)
+    }
+
+    /// `CopyTextureRegion` from subresource `from_index` of `from` to bytes placed in `to`, at
+    /// texel `at` of the footprint: `region` of the subresource (the footprint's size of it
+    /// from its corner with `None`).
+    pub fn copy_texture_to_placed(
+        &mut self,
+        to: &Buffer,
+        placed: Placed,
+        at: [u32; 3],
+        from: &dyn Texture,
+        from_index: u32,
+        region: Option<Box3>,
+    ) -> Result<()> {
+        let sub = subresource(from, from_index);
+        let footprint = placed.footprint(from.desc().format, sub.2, at, region);
+        let start = region.map_or([0; 3], |b| [b.left, b.top, b.front]);
+        self.copy_image_to_buffer(to, footprint, from, sub, offset(start))
     }
 
     /// `CopyTextureRegion` from a texture to a texture: `region` of `from`'s subresource (all of

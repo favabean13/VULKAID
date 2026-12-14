@@ -522,25 +522,14 @@ pub(crate) fn record(
         if r.output != (width, height, format.0) || r.at.0 + f.Width > width || r.at.1 + f.Height > height {
             continue;
         }
-        let buffer = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(&r.buffer) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: r.footprint },
-        };
+        let buffer = crate::rec::Loc::Placed(&r.buffer, crate::rec::placed(&r.footprint));
         let from = match &r.texture {
             Some(texture) => {
-                let texture_at = D3D12_TEXTURE_COPY_LOCATION {
-                    // SAFETY: as above.
-                    pResource: unsafe { std::mem::transmute_copy(texture) },
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-                };
+                let texture_at = crate::rec::Loc::Sub(texture, 0);
                 if !r.in_card {
-                    // SAFETY: an open list; the texture, new, is a copy
-                    // destination of the buffer's footprint.
+                    crate::rec::copy_texture_region(list, texture_at, [0; 3], buffer, None);
+                    // SAFETY: an open list; the texture, new, was the copy's destination.
                     unsafe {
-                        list.CopyTextureRegion(&texture_at, 0, 0, 0, &buffer, None);
                         list.ResourceBarrier(&[crate::host::transition(
                             texture,
                             D3D12_RESOURCE_STATE_COPY_DEST,
@@ -558,16 +547,9 @@ pub(crate) fn record(
                 buffer
             }
         };
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            // SAFETY: as above.
-            pResource: unsafe { std::mem::transmute_copy(back) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-        };
-        // SAFETY: an open list; the back buffer is a copy destination and
-        // holds the footprint at the place; the caller keeps the buffer
-        // until the list has run.
-        unsafe { list.CopyTextureRegion(&to, r.at.0, r.at.1, 0, &from, None) };
+        // The back buffer is a copy destination and holds the footprint at the place; the
+        // caller keeps the buffer until the list has run.
+        crate::rec::copy_texture_region(list, crate::rec::Loc::Sub(back, 0), [r.at.0, r.at.1, 0], from, None);
     }
     buffers
 }

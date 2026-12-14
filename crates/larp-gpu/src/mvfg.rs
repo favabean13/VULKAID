@@ -593,7 +593,7 @@ impl Context {
                     transition(from, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
                     transition(to, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
                 ]);
-                list.CopyResource(to, from);
+                crate::rec::copy_resource(&list, to, from);
                 list.ResourceBarrier(&[
                     transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
                     transition(to, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),

@@ -2772,27 +2772,17 @@ fn record_twin_copy(
     if colour && twin.plane.is_some() {
         crate::resource::PLANES[1].fetch_add(1, Ordering::Relaxed);
     }
-    let subresource = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: a borrowed pointer the location never releases.
-        pResource: unsafe { std::mem::transmute_copy(texture) },
-        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            SubresourceIndex: index,
-        },
-    };
+    let subresource = crate::rec::Loc::Sub;
     let Some(through) = &twin.through else {
-        // SAFETY: an open list and two live textures of one shape.
-        unsafe {
-            if whole {
-                list.CopyResource(to, from);
-            } else if sub[1] == 0 {
-                list.CopyTextureRegion(&subresource(to, sub[0]), 0, 0, 0, &subresource(from, sub[0]), None);
-            } else {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
-                        let index = mip + slice * mips;
-                        list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &subresource(from, index), None);
-                    }
+        if whole {
+            crate::rec::copy_resource(&list, to, from);
+        } else if sub[1] == 0 {
+            crate::rec::copy_texture_region(&list, subresource(to, sub[0]), [0; 3], subresource(from, sub[0]), None);
+        } else {
+            for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
+                for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
+                    let index = mip + slice * mips;
+                    crate::rec::copy_texture_region(&list, subresource(to, index), [0; 3], subresource(from, index), None);
                 }
             }
         }
@@ -2822,14 +2812,7 @@ fn record_twin_copy(
         );
     }
     let (first_from, first_to) = if colour { (planes, 0) } else { (0, planes) };
-    let placed = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: as above.
-        pResource: unsafe { std::mem::transmute_copy(through) },
-        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            PlacedFootprint: *row,
-        },
-    };
+    let placed = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| crate::rec::Loc::Placed(through, crate::rec::placed(row));
     let (common, source, dest) = (
         D3D12_RESOURCE_STATE_COMMON,
         D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -2841,12 +2824,12 @@ fn record_twin_copy(
         list.ResourceBarrier(&[transition(through, common, dest)]);
         for (i, row) in rows.iter().enumerate() {
             let index = first_from + i as u32;
-            list.CopyTextureRegion(&placed(row), 0, 0, 0, &subresource(from, index), None);
+            crate::rec::copy_texture_region(&list, placed(row), [0; 3], subresource(from, index), None);
         }
         list.ResourceBarrier(&[transition(through, dest, source)]);
         for (i, row) in rows.iter().enumerate() {
             let index = first_to + i as u32;
-            list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None);
+            crate::rec::copy_texture_region(&list, subresource(to, index), [0; 3], placed(row), None);
         }
         list.ResourceBarrier(&[transition(through, source, common)]);
     }
@@ -6823,7 +6806,7 @@ impl Host {
                 list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    crate::rec::copy_buffer(&list, &send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -6918,11 +6901,11 @@ impl Host {
                         };
                         for (i, len) in coalesced(&run, place) {
                             let copy = &copies[i];
-                            list.CopyBufferRegion(&copy.to, copy.at, &copy.from, copy.offset, len);
+                            crate::rec::copy_buffer(&list, &copy.to, copy.at, &copy.from, copy.offset, len);
                         }
                     } else {
                         for copy in run.iter().map(|&i| &copies[i]) {
-                            list.CopyBufferRegion(&copy.to, copy.at, &copy.from, copy.offset, copy.len);
+                            crate::rec::copy_buffer(&list, &copy.to, copy.at, &copy.from, copy.offset, copy.len);
                         }
                     }
                     crate::parwaits::part(crate::parwaits::P_COPY_RECORD, part, run.len() as u64);
@@ -6993,11 +6976,11 @@ impl Host {
                         };
                         for (i, len) in coalesced(run, place) {
                             let copy = &copies[i];
-                            list.CopyBufferRegion(to, copy.at, copy.from, copy.offset, len);
+                            crate::rec::copy_buffer(&list, to, copy.at, copy.from, copy.offset, len);
                         }
                     } else {
                         for copy in run.iter().map(|&i| &copies[i]) {
-                            list.CopyBufferRegion(to, copy.at, copy.from, copy.offset, copy.len);
+                            crate::rec::copy_buffer(&list, to, copy.at, copy.from, copy.offset, copy.len);
                         }
                     }
                     list.Close()?;
@@ -7062,11 +7045,11 @@ impl Host {
                         };
                         for (i, len) in coalesced(run, place) {
                             let copy = &copies[i];
-                            list.CopyBufferRegion(to, copy.at, copy.from, copy.offset, len);
+                            crate::rec::copy_buffer(&list, to, copy.at, copy.from, copy.offset, len);
                         }
                     } else {
                         for copy in run.iter().map(|&i| &copies[i]) {
-                            list.CopyBufferRegion(to, copy.at, copy.from, copy.offset, copy.len);
+                            crate::rec::copy_buffer(&list, to, copy.at, copy.from, copy.offset, copy.len);
                         }
                     }
                     list.Close()
@@ -7320,17 +7303,9 @@ impl Host {
                         let Some((buffer, copies)) = upload.copies() else { continue };
                         let Some(texture) = upload.hosted.made() else { continue };
                         for (subresource, footprint) in copies {
-                            let to = D3D12_TEXTURE_COPY_LOCATION {
-                                pResource: std::mem::transmute_copy(texture),
-                                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-                            };
-                            let from = D3D12_TEXTURE_COPY_LOCATION {
-                                pResource: std::mem::transmute_copy(buffer),
-                                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-                            };
-                            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                            let to = crate::rec::Loc::Sub(texture, subresource);
+                            let from = crate::rec::Loc::Placed(buffer, crate::rec::placed(&footprint));
+                            crate::rec::copy_texture_region(&list, to, [0; 3], from, None);
                         }
                     }
                     if !to_read.is_empty() {
@@ -7439,17 +7414,9 @@ impl Host {
                                 list.ResourceBarrier(&std::mem::take(&mut barriers));
                             }
                             for &(subresource, footprint) in copies {
-                                let to = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[i].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-                                };
-                                let from = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(buffer),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-                                };
-                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                let to = crate::rec::Loc::Sub(&seen[i].texture, subresource);
+                                let from = crate::rec::Loc::Placed(buffer, crate::rec::placed(&footprint));
+                                crate::rec::copy_texture_region(&list, to, [0; 3], from, None);
                             }
                         }
                         Op::Copy { from, into, subresources } => {
@@ -7462,17 +7429,9 @@ impl Host {
                                 list.ResourceBarrier(&std::mem::take(&mut barriers));
                             }
                             for &(source, destination) in subresources {
-                                let to = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[i].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: destination },
-                                };
-                                let from = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[f].texture),
-                                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
-                                };
-                                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                                let to = crate::rec::Loc::Sub(&seen[i].texture, destination);
+                                let from = crate::rec::Loc::Sub(&seen[f].texture, source);
+                                crate::rec::copy_texture_region(&list, to, [0; 3], from, None);
                             }
                         }
                         Op::Shows { handle, hosted } => {
@@ -7568,17 +7527,9 @@ impl Host {
                 crate::barriers::record_textures(&list, &to_copy);
                 for u in &uploads {
                     for &(subresource, footprint) in &u.copies {
-                        let to = D3D12_TEXTURE_COPY_LOCATION {
-                            pResource: std::mem::transmute_copy(&u.host.texture),
-                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
-                        };
-                        let from = D3D12_TEXTURE_COPY_LOCATION {
-                            pResource: std::mem::transmute_copy(&u.buffer),
-                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
-                        };
-                        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                        let to = crate::rec::Loc::Sub(&u.host.texture, subresource);
+                        let from = crate::rec::Loc::Placed(&u.buffer, crate::rec::placed(&footprint));
+                        crate::rec::copy_texture_region(&list, to, [0; 3], from, None);
                     }
                 }
                 crate::barriers::record_textures(&list, &back);
@@ -7876,7 +7827,7 @@ impl Host {
                     crate::cardzones::layer(list, true, "layer: card copies brought up to date");
                     let copies = |shadow: &crate::shadow::Shadow, staging: &ID3D12Resource, ranges: &[(usize, usize)]| {
                         for &(a, b) in ranges {
-                            list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                            crate::rec::copy_buffer(&list, &shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
                         }
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
@@ -7966,7 +7917,7 @@ impl Host {
                     })?;
                     crate::cardzones::layer(list, true, "layer: copies between card copies");
                     for c in &copies {
-                        list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
+                        crate::rec::copy_buffer(&list, &c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
                     }
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -8208,17 +8159,9 @@ impl Host {
                 allocator.Reset()?;
                 list.Reset(allocator, None)?;
                 for (sub, footprint) in parts {
-                    let to = D3D12_TEXTURE_COPY_LOCATION {
-                        pResource: std::mem::transmute_copy(&buffer),
-                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
-                    };
-                    let from = D3D12_TEXTURE_COPY_LOCATION {
-                        pResource: std::mem::transmute_copy(texture),
-                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *sub },
-                    };
-                    list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                    let to = crate::rec::Loc::Placed(&buffer, crate::rec::placed(footprint));
+                    let from = crate::rec::Loc::Sub(texture, *sub);
+                    crate::rec::copy_texture_region(&list, to, [0; 3], from, None);
                 }
                 list.Close()?;
                 let graphics = &self.queues[crate::queues::GRAPHICS];
@@ -8353,7 +8296,7 @@ impl Host {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
                 for (shadow, lo, hi, at) in &pieces {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                    crate::rec::copy_buffer(&list, &buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
@@ -8806,7 +8749,7 @@ impl Host {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     for &(i, lo, hi, at) in &pieces {
-                        list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
+                        crate::rec::copy_buffer(&list, fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -10439,11 +10382,8 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
-            // SAFETY: an open list, our heap and read-back buffer.
-            unsafe {
-                self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
-                self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
-            }
+            crate::rec::query(&self.list, heap, count, false);
+            crate::rec::resolve_queries(&self.list, heap, 0, count + 1, back, 0);
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
@@ -10857,7 +10797,7 @@ impl HostList {
                 }]);
                 let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                 for (chunk, at, shadow, from, len) in &fills {
-                    list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
+                    crate::rec::copy_buffer(&list, chunk, *at, &shadow.buffer, *from, *len);
                     if !chunks.iter().any(|c| c.as_raw() == chunk.as_raw()) {
                         chunks.push(chunk);
                     }
@@ -10906,8 +10846,7 @@ impl HostList {
             let started = std::time::Instant::now();
             let at = self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
             if let Some((heap, _)) = self.stamps() && at < STAMPS - 1 {
-                // SAFETY: an open list and our query heap.
-                unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+                crate::rec::query(&self.list, heap, at, false);
             }
             let what = what();
             crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
@@ -10933,12 +10872,7 @@ impl HostList {
     /// order recorded: the runtime's history of a list has the marker
     /// commands and not their texts, so the k-th marker is the k-th note.
     fn marker(&self, what: String, range: Option<(u64, u64)>) {
-        let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
-        const UNICODE: u32 = 0;
-        // SAFETY: an open list; the marker is copied when recorded.
-        unsafe {
-            self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
-        };
+        crate::rec::marker(&self.list, &what);
         self.notes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -11106,7 +11040,7 @@ impl HostList {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                 ..Default::default()
             }]);
-            self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
+            crate::rec::copy_buffer(&self.list, buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
@@ -11495,15 +11429,9 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
-            return;
-        };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
-        let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
-            Dest: at + offset,
-            Value: 0,
-        });
+        let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| (at + offset, 0));
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
         unsafe {
@@ -11512,7 +11440,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            crate::rec::write_immediate(&self.list, &zeros);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -11542,7 +11470,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             // The budget spent too, for the frame line (`BUDGET_SPENT`).
-            self.list.CopyBufferRegion(mapped, 0, card, 0, 40);
+            crate::rec::copy_buffer(&self.list, mapped, 0, card, 0, 40);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -13550,7 +13478,7 @@ impl Host {
             };
             if whole {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                list.CopyResource(&back, texture);
+                crate::rec::copy_resource(&list, &back, texture);
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);

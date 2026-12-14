@@ -57,7 +57,7 @@ pub use alloc::{HeapBytes, How, PlacedImage, Placement, SMALL_MOST, TextureHeaps
 pub use ash::vk;
 pub use bind::{Resolve, RootArg, RootMap, Target, UserFrom};
 pub use breadcrumbs::Breadcrumbs;
-pub use copy::{Box3, Subresource};
+pub use copy::{Box3, Placed, Subresource, subresource};
 pub use descriptor::{DescriptorHeaps, HeapBind, View};
 pub use device::{
     Caps, Device, DeviceOptions, Handles, MemoryBudget, Queue, QueueKind, SpareQueues,

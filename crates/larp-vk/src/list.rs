@@ -653,6 +653,11 @@ impl Written {
 const MOST_WRITTEN: usize = 64;
 
 impl List {
+    /// The device the list records for.
+    pub fn device(&self) -> &Arc<Device> {
+        &self.device
+    }
+
     pub fn new(device: &Arc<Device>, queue: QueueKind) -> Result<Self> {
         let info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(device.queue(queue).family)

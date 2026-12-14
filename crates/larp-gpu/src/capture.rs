@@ -390,21 +390,9 @@ fn read_back_of(
             .ok()?;
         let buffer = buffer?;
         crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, &buffer);
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(&buffer),
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                PlacedFootprint: footprint,
-            },
-        };
-        let from = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: std::mem::transmute_copy(texture),
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: sub,
-            },
-        };
-        list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        let to = crate::rec::Loc::Placed(&buffer, crate::rec::placed(&footprint));
+        let from = crate::rec::Loc::Sub(texture, sub);
+        crate::rec::copy_texture_region(&list, to, [0; 3], from, None);
         Some((buffer, footprint))
     }
 }
@@ -804,7 +792,7 @@ pub(crate) fn draw_bytes(
             }
             // SAFETY: an open list; both buffers live, the ranges inside
             // them (cut above).
-            unsafe { list.list.CopyBufferRegion(&bytes.buffer, slot * BYTES_SLOT, &buffer, offset, n) };
+            crate::rec::copy_buffer(&list.list, &bytes.buffer, slot * BYTES_SLOT, &buffer, offset, n);
             Ok((slot, n, format!("{what}+{offset:#x}")))
         });
         reads.push(ByteRead { label: v.label, address: v.address, len, note: v.note, title, host });
@@ -1033,40 +1021,21 @@ pub(crate) fn probe_cells(list: &ID3D12GraphicsCommandList, texture: &ID3D12Reso
     const RENDER_TARGET: u32 = 0x4;
     // The target is bound, so in the render target layout.
     let [read, back] = crate::barriers::read_first(texture, RENDER_TARGET, false)?;
-    // SAFETY: an open list; locations naming live resources.
-    unsafe {
-        crate::barriers::record_textures(list, &[read]);
-        for i in 0..CELLS.0 * CELLS.1 {
-            let (x, y) = (
-                (2 * (i % CELLS.0) + 1) * d.Width as u32 / (2 * CELLS.0),
-                (2 * (i / CELLS.0) + 1) * d.Height / (2 * CELLS.1),
-            );
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&buffer),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: SLOT * (base + u64::from(i)),
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                            Format: d.Format,
-                            Width: 1,
-                            Height: 1,
-                            Depth: 1,
-                            RowPitch: 256,
-                        },
-                    },
-                },
-            };
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(texture),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-            };
-            let pixel = D3D12_BOX { left: x, top: y, front: 0, right: x + 1, bottom: y + 1, back: 1 };
-            list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&pixel));
-        }
-        crate::barriers::record_textures(list, &[back]);
+    crate::barriers::record_textures(list, &[read]);
+    for i in 0..CELLS.0 * CELLS.1 {
+        let (x, y) = (
+            (2 * (i % CELLS.0) + 1) * d.Width as u32 / (2 * CELLS.0),
+            (2 * (i / CELLS.0) + 1) * d.Height / (2 * CELLS.1),
+        );
+        let to = crate::rec::Loc::Placed(
+            &buffer,
+            larp_vk::Placed { offset: SLOT * (base + u64::from(i)), width: 1, height: 1, depth: 1, row_pitch: 256 },
+        );
+        let from = crate::rec::Loc::Sub(texture, 0);
+        let pixel = D3D12_BOX { left: x, top: y, front: 0, right: x + 1, bottom: y + 1, back: 1 };
+        crate::rec::copy_texture_region(&list, to, [0; 3], from, Some(crate::rec::box3(&pixel)));
     }
+    crate::barriers::record_textures(list, &[back]);
     Some(base)
 }
 
@@ -1538,29 +1507,11 @@ pub(crate) fn probe(
                 (2 * (i % GRID) + 1) * d.Width as u32 / (2 * GRID),
                 (2 * (i / GRID) + 1) * d.Height / (2 * GRID),
             );
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&buffer),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                        Offset: SLOT * u64::from(i),
-                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                            Format: d.Format,
-                            Width: 1,
-                            Height: 1,
-                            Depth: 1,
-                            RowPitch: 256,
-                        },
-                    },
-                },
-            };
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(texture),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    SubresourceIndex: 0,
-                },
-            };
+            let to = crate::rec::Loc::Placed(
+                &buffer,
+                larp_vk::Placed { offset: SLOT * u64::from(i), width: 1, height: 1, depth: 1, row_pitch: 256 },
+            );
+            let from = crate::rec::Loc::Sub(texture, 0);
             let pixel = D3D12_BOX {
                 left: x,
                 top: y,
@@ -1569,7 +1520,7 @@ pub(crate) fn probe(
                 bottom: y + 1,
                 back: 1,
             };
-            list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&pixel));
+            crate::rec::copy_texture_region(&list, to, [0; 3], from, Some(crate::rec::box3(&pixel)));
         }
         Some(buffer)
     }

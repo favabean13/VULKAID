@@ -698,6 +698,19 @@ impl PlacedFootprint {
 }
 const _: () = assert!(size_of::<PlacedFootprint>() == 32);
 
+impl PlacedFootprint {
+    /// As `larp-vk`'s (its format is the texture's).
+    pub(crate) fn vk(&self) -> larp_vk::Placed {
+        larp_vk::Placed {
+            offset: self.offset,
+            width: self.width,
+            height: self.height,
+            depth: self.depth,
+            row_pitch: self.row_pitch,
+        }
+    }
+}
+
 const NO_FOOTPRINT: PlacedFootprint = PlacedFootprint {
     offset: u64::MAX,
     format: 0,

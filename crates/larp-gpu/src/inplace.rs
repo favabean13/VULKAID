@@ -524,8 +524,8 @@ mod tests {
             let a = WINDOW - N - 4096;
             let b = 4096u64;
             let (_k1, first) = list_of(&|l| {
-                l.CopyBufferRegion(&card, 0, &w0, a, N);
-                l.CopyBufferRegion(&card, N, &w1, b, N);
+                crate::rec::copy_buffer(&l, &card, 0, &w0, a, N);
+                crate::rec::copy_buffer(&l, &card, N, &w1, b, N);
             });
             // Written after the recording, before the execution: these must arrive.
             for i in a as usize..(a + N) as usize {
@@ -536,7 +536,7 @@ mod tests {
             }
             let took = run(&first, 1);
             println!("{} MiB copied from the section in place into the card's memory in {took:?} (submit to fence)", (2 * N) >> 20);
-            let (_k2, second) = list_of(&|l| l.CopyBufferRegion(&back, 0, &card, 0, 2 * N));
+            let (_k2, second) = list_of(&|l| crate::rec::copy_buffer(&l, &back, 0, &card, 0, 2 * N));
             run(&second, 2);
 
             let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
@@ -552,7 +552,7 @@ mod tests {
             let (_k3, many) = list_of(&|l| {
                 for k in 0..64u64 {
                     let (src, off) = if k % 2 == 0 { (&w0, (k * 3_000_017) % (WINDOW - 65536)) } else { (&w1, (k * 300_007) % (size - WINDOW - 65536)) };
-                    l.CopyBufferRegion(&card, k * 65536, src, off, 65536);
+                    crate::rec::copy_buffer(&l, &card, k * 65536, src, off, 65536);
                 }
             });
             let took = run(&many, 3);

@@ -748,8 +748,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
             transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
             transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
         ]);
-        list.list.CopyResource(&copies.depth, depth);
-        list.list.CopyResource(&copies.vectors, vectors);
+        crate::rec::copy_resource(&list.list, &copies.depth, depth);
+        crate::rec::copy_resource(&list.list, &copies.vectors, vectors);
         list.list.ResourceBarrier(&[
             transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
             transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
@@ -1255,43 +1255,39 @@ impl Presenting {
                     *state = next;
                 }
             };
-            // SAFETY: an open list of ours, the swap chain's current buffer
-            // and textures of ours in their states of rest.
-            unsafe {
-                if whole {
-                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                    list.CopyResource(&back, source);
-                }
-                if !whole || !pictures.over.is_empty() {
-                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                    let made_for = DXGI_FORMAT(pictures.made_for.2);
-                    // `LARP_PLANE_COMPOSITE=1`: the scene and one interface plane in one draw.
-                    let composed = !whole
-                        && match &pictures.over[..] {
-                            [(ui, viewed)] => crate::planes::record_composite(
-                                host, list, &back, size, format, (source, made_for), (ui, *viewed),
-                            ),
-                            _ => false,
-                        };
-                    if !composed {
-                        if !whole {
-                            crate::planes::record(host, list, &back, size, format, source, made_for, false);
-                        }
-                        for (plane, viewed) in &pictures.over {
-                            crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
-                        }
+            if whole {
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                crate::rec::copy_resource(&list, &back, source);
+            }
+            if !whole || !pictures.over.is_empty() {
+                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                let made_for = DXGI_FORMAT(pictures.made_for.2);
+                // `LARP_PLANE_COMPOSITE=1`: the scene and one interface plane in one draw.
+                let composed = !whole
+                    && match &pictures.over[..] {
+                        [(ui, viewed)] => crate::planes::record_composite(
+                            host, list, &back, size, format, (source, made_for), (ui, *viewed),
+                        ),
+                        _ => false,
+                    };
+                if !composed {
+                    if !whole {
+                        crate::planes::record(host, list, &back, size, format, source, made_for, false);
+                    }
+                    for (plane, viewed) in &pictures.over {
+                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
                     }
                 }
-                if crate::overlay::shown() {
-                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                    panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
-                }
-                if crate::overlay::menu::drawing(format) {
-                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                    crate::overlay::menu::record(&host.device, list, &back, format, size[0], size[1]);
-                }
-                to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
+            if crate::overlay::shown() {
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
+            }
+            if crate::overlay::menu::drawing(format) {
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                crate::overlay::menu::record(&host.device, list, &back, format, size[0], size[1]);
+            }
+            to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
         });
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
@@ -1844,10 +1840,10 @@ pub(crate) fn present(
             }
             crate::barriers::record_textures(list, &read);
             list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            list.CopyResource(&pictures.kept, &shown.texture);
+            crate::rec::copy_resource(&list, &pictures.kept, &shown.texture);
             for ((ours, _), plane) in pictures.over.iter().zip(over) {
                 list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                list.CopyResource(ours, &plane.0.texture);
+                crate::rec::copy_resource(&list, ours, &plane.0.texture);
                 list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
             }
             crate::barriers::record_textures(list, &unread);

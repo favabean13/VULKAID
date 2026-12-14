@@ -53,6 +53,11 @@ impl ID3D12Device {
 }
 
 impl ID3D12QueryHeap {
+    /// The Vulkan query pool.
+    pub fn native(&self) -> &larp_vk::QueryHeap {
+        &self.0.vk
+    }
+
     pub unsafe fn GetDevice<T: Interface>(&self, out: *mut Option<T>) -> Result<()> {
         // SAFETY: the caller's place.
         unsafe { crate::device::give_device(&self.0.device, out) }

@@ -552,17 +552,16 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
         buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
     let list = host.new_list().ok()?;
-    let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
-    // SAFETY: an open list of ours and live buffers.
-    unsafe {
-        let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+    // SAFETY: live buffers.
+    let desc = unsafe {
+        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
             DestAccelerationStructureData: structure.GetGPUVirtualAddress(),
             Inputs: inputs,
             SourceAccelerationStructureData: 0,
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
-        };
-        l4.BuildRaytracingAccelerationStructure(&desc, None);
-    }
+        }
+    };
+    crate::rec::build_structure(&list.list, &desc, 0);
     list.keep(&scratch);
     list.close();
     host.execute(&[&list]);
@@ -2320,16 +2319,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             gone(m, dest);
             return;
         }
-        let how = if compact.is_some() {
-            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT
-        } else {
-            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
-        };
         // SAFETY: an open list; both structures live while the list holds them.
-        unsafe {
-            l4.ResourceBarrier(&[uav_barrier_for(&from_resource)]);
-            l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
-        }
+        unsafe { l4.ResourceBarrier(&[uav_barrier_for(&from_resource)]) };
+        crate::rec::copy_structure(&l.list, gpu, from_gpu, compact.is_some());
         if let (Some(f), Some(r)) = (&from_range, &range) {
             let copies = &ready.copies;
             copies.copy.bind(l);
@@ -3442,11 +3434,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 Ok(title) => title,
                 Err(offset) => base + offset,
             };
-            let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                DestBuffer: post_gpu + 8 * u64::from(s),
-                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
-            });
-            l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            crate::rec::build_structure(&l.list, desc, slot.map_or(0, |s| post_gpu + 8 * u64::from(s)));
         }
         l4.ResourceBarrier(&[uav_barrier()]);
     }
@@ -3539,7 +3527,7 @@ fn give_sizes(
             copy.gpu_writes(l, dest, 8);
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
-            unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
+            crate::rec::copy_buffer(&l.list, &copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8);
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
