@@ -142,11 +142,12 @@ static float TEXCOORD_1;
 static float4 SV_Target;
 
 // The translation's signature: SV_Position (register 0), TEXCOORD0 float4 (1), TEXCOORD1 float (2); SV_Target0.
+// Vulkan links the stages by Location, the translation's register (README "Stage inputs and outputs").
 struct SPIRV_Cross_Input
 {
     float4 gl_FragCoord : SV_Position;
-    float4 TEXCOORD : TEXCOORD0;
-    float TEXCOORD_1 : TEXCOORD1;
+    [[vk::location(1)]] float4 TEXCOORD : TEXCOORD0;
+    [[vk::location(2)]] float TEXCOORD_1 : TEXCOORD1;
 };
 
 struct SPIRV_Cross_Output

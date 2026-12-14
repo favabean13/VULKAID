@@ -107,10 +107,11 @@ static uint TEXCOORD_3;
 
 // The translation's signature: SV_Position (register 0, xyzw, x and y read, noperspective), TEXCOORD3 (register
 // 1, x, uint, nointerpolation); no outputs.
+// Vulkan links the stages by Location, the translation's register (README "Stage inputs and outputs").
 struct SPIRV_Cross_Input
 {
     noperspective float4 gl_FragCoord : SV_Position;
-    nointerpolation uint TEXCOORD_3 : TEXCOORD3;
+    [[vk::location(1)]] nointerpolation uint TEXCOORD_3 : TEXCOORD3;
 };
 
 uint spvPackHalf2x16(float2 value)

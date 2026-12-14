@@ -88,6 +88,51 @@ pub fn execution_model(words: &[u32]) -> Option<u32> {
     None
 }
 
+/// A module's stage inputs and outputs that are no built-ins: each variable's `Location` and
+/// `Component`, sorted, the inputs first; none where it is no SPIR-V. Vulkan links two stages by
+/// these alone.
+pub fn stage_io(words: &[u32]) -> Option<(Vec<(u32, u32)>, Vec<(u32, u32)>)> {
+    const DEC_LOCATION: u32 = 30;
+    const DEC_COMPONENT: u32 = 31;
+    const SC_INPUT: u32 = 1;
+    const SC_OUTPUT: u32 = 3;
+    if words.len() < 5 || words[0] != MAGIC {
+        return None;
+    }
+    let mut places: HashMap<u32, (u32, u32)> = HashMap::new();
+    let mut vars: Vec<(u32, u32)> = Vec::new();
+    let mut at = 5;
+    while at < words.len() {
+        let (op, count) = (words[at] & 0xffff, (words[at] >> 16) as usize);
+        if count == 0 || at + count > words.len() {
+            return None;
+        }
+        let w = &words[at + 1..at + count];
+        match (op, w) {
+            (OP_DECORATE, &[id, DEC_LOCATION, location, ..]) => {
+                places.entry(id).or_default().0 = location;
+            }
+            (OP_DECORATE, &[id, DEC_COMPONENT, component, ..]) => {
+                places.entry(id).or_default().1 = component;
+            }
+            (OP_VARIABLE, &[_, id, class @ (SC_INPUT | SC_OUTPUT), ..]) => vars.push((id, class)),
+            _ => {}
+        }
+        at += count;
+    }
+    // (a variable with a component but no location is a built-in's, which has neither)
+    let of = |class| {
+        let mut v: Vec<(u32, u32)> = vars
+            .iter()
+            .filter(|&&(id, c)| c == class && places.contains_key(&id))
+            .map(|(id, _)| places[id])
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    Some((of(SC_INPUT), of(SC_OUTPUT)))
+}
+
 /// The resources `words` binds, or none where it is no SPIR-V.
 pub fn bound(words: &[u32]) -> Option<Vec<Bound>> {
     if words.len() < 5 || words[0] != MAGIC {

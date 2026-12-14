@@ -148,6 +148,15 @@ samplers from the console's sampler words. One the translation uses for comparis
   its vertex and primitive maxima, triangles; the host draws `DispatchMesh(x, 1, 1)`. A mismatch shows as
   "host pipeline refused" after the "shader replaced" line.
 
+### Stage inputs and outputs
+
+Vulkan links a program's inputs to the stage before by `Location` alone, where D3D12 linked them by
+semantic. The translation puts each element that is no system value at `Location` = its register (a pixel
+target at its index), and dxc numbers elements from 0 in declaration order unless told: give every
+element of a vertex, pixel or mesh replacement its register, `[[vk::location(1)]] float4 uv : TEXCOORD0;`
+(register 1). The layer refuses a replacement whose locations are not the translation's ("shader
+replacement refused: its stage inputs or outputs are at other locations"), and the translation runs.
+
 ## Ray tracing
 
 A host ray query traces `t<248+k> space1` (`k` 0 to 3), a root SRV the host binds at each dispatch to the host

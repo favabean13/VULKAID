@@ -487,7 +487,9 @@ pub(crate) fn dump_targets(frame: u64) {
         let texture = &copy.texture;
         // SAFETY: a live resource.
         let d = unsafe { texture.GetDesc() };
-        if d.SampleDesc.Count > 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        // (1D textures as one row, 3D ones as their slices one below the other: the tone
+        // curves and colour cubes a title's last passes read)
+        if d.SampleDesc.Count > 1 || d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
             continue;
         }
         dump_one(host, copy, frame, i, *resource as crate::object::This, &d);
@@ -1175,7 +1177,9 @@ fn dump_one(
             return;
         }
         let pitch = f.RowPitch as usize;
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
+        // A 3D texture's slices follow each other, each of `Height` rows.
+        let height = f.Height as usize * f.Depth.max(1) as usize;
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * height);
         // A 24-bit depth plane comes back as 32-bit words: which depth values
         // (low 24 bits) and which top bytes it holds, the most common first.
         if matches!(d.Format.0, 44..=47) {
@@ -1196,12 +1200,15 @@ fn dump_one(
             };
             tracing::debug!(?resource, depths = ?most(depths), top_bytes = ?most(tops), "capture: a 24-bit depth plane's values (value, texels)");
         }
-        if let Some(rgba) = to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
+        // (which target the values logged next are of)
+        tracing::debug!(frame, i, ?resource, width = d.Width, height = d.Height, depth = f.Depth, format = f.Format.0, "capture: a target's values follow");
+        if let Some(rgba) = to_rgba(f.Format.0 as u32, f.Width as usize, height, pitch, rows) {
+            let slices = if f.Depth > 1 { format!("x{}", f.Depth) } else { String::new() };
             let name = format!(
-                "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
+                "frame-{frame}-{i:02}-{resource:?}-{}x{}{slices}-f{}",
                 d.Width, d.Height, d.Format.0
             );
-            save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
+            save_as(&name, f.Width, height as u32, f.Width as usize * 4, false, &rgba);
         } else {
             tracing::debug!(format = f.Format.0, ?resource, "capture: a target not dumped, for its format");
         }

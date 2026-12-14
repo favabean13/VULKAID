@@ -973,3 +973,292 @@ fn as_pixel(mut native: NativeProgram) -> NativeProgram {
     }
     native
 }
+
+/// An `image_*` of channel R on the image at s[16:23] (the sampler at s[24:27] for samples): data
+/// in `vdata`, the address from `vaddr` on, `dim` GFX10's (0 1D, 1 2D, 2 3D).
+const fn image_op(op: u32, dim: u32, vdata: u8, vaddr: u8) -> [u32; 2] {
+    [
+        0x3C << 26 | op << 18 | 1 << 8 | dim << 3,
+        6 << 21 | 4 << 16 | (vdata as u32) << 8 | vaddr as u32,
+    ]
+}
+
+/// An `image_store` of v[`vdata`:`vdata`+3] (all channels) to the image at s[16:23], the address
+/// from `vaddr` on.
+const fn image_store(dim: u32, vdata: u8, vaddr: u8) -> [u32; 2] {
+    let [w0, w1] = image_op(0x08, dim, vdata, vaddr);
+    [w0 | 0xF << 8, w1]
+}
+
+const IMAGE_LOAD: u32 = 0x00;
+const IMAGE_SAMPLE_LZ: u32 = 0x27;
+
+/// A one-level texture of `width` x `height` x `depth` texels of 32 bits (`depth` slices of a 3D
+/// one, else 1D or 2D by `height`) and the texels of `texel(x, y, z)`, laid out for
+/// [`fill_volume`].
+fn volume(
+    d: &Arc<larp_vk::Device>,
+    format: vk::Format,
+    (width, height, depth): (u32, u32, u32),
+    unordered: bool,
+    texel: impl Fn(u32, u32, u32) -> u32,
+) -> (Image, Buffer, Footprint) {
+    let dim = match (height, depth) {
+        (1, 1) => vk::ImageType::TYPE_1D,
+        (_, 1) => vk::ImageType::TYPE_2D,
+        _ => vk::ImageType::TYPE_3D,
+    };
+    let image = Image::committed(
+        d,
+        ImageDesc {
+            dim,
+            format,
+            width,
+            height,
+            depth_or_layers: depth,
+            mips: 1,
+            samples: vk::SampleCountFlags::TYPE_1,
+            render_target: false,
+            depth_stencil: false,
+            unordered_access: unordered,
+            shader_resource: !unordered,
+        },
+    )
+    .unwrap();
+    // rows of 256 bytes, `height` rows a slice
+    let footprint = Footprint {
+        offset: 0,
+        row_pitch: 256,
+        width,
+        height,
+        depth,
+        slice_height: height,
+    };
+    let mut words = vec![0u32; (64 * height * depth) as usize];
+    for z in 0..depth {
+        for y in 0..height {
+            for x in 0..width {
+                words[(64 * (z * height + y) + x) as usize] = texel(x, y, z);
+            }
+        }
+    }
+    let bytes = 4 * words.len() as u64;
+    (image, upload(d, &words, bytes), footprint)
+}
+
+/// Records the copy of `texels` into `image`, which then waits in `after`.
+fn fill_volume(
+    list: &mut List,
+    image: &Image,
+    texels: &Buffer,
+    footprint: Footprint,
+    after: State,
+) {
+    list.barrier(&[Barrier::Image {
+        image,
+        before: State::Undefined,
+        after: State::CopyDest,
+        mips: None,
+        layers: None,
+    }]);
+    list.copy_buffer_to_image(
+        image,
+        (0, 0, vk::ImageAspectFlags::COLOR),
+        vk::Offset3D::default(),
+        texels,
+        footprint,
+    )
+    .unwrap();
+    list.barrier(&[Barrier::Image {
+        image,
+        before: State::CopyDest,
+        after,
+        mips: None,
+        layers: None,
+    }]);
+}
+
+/// `image`'s texels (left in [`State::UnorderedAccess`]) as `footprint` lays them out.
+fn read_volume(d: &Arc<larp_vk::Device>, image: &Image, footprint: Footprint) -> Vec<u32> {
+    let bytes = 256 * u64::from(footprint.height * footprint.depth);
+    let out = Buffer::committed(d, HeapKind::Readback, bytes).unwrap();
+    let mut list = List::new(d, QueueKind::Graphics).unwrap();
+    list.begin().unwrap();
+    list.barrier(&[Barrier::Image {
+        image,
+        before: State::UnorderedAccess,
+        after: State::CopySource,
+        mips: None,
+        layers: None,
+    }]);
+    list.copy_image_to_buffer(
+        &out,
+        footprint,
+        image,
+        (0, 0, vk::ImageAspectFlags::COLOR),
+        vk::Offset3D::default(),
+    )
+    .unwrap();
+    list.barrier(&[Barrier::Buffer {
+        buffer: &out,
+        before: State::CopyDest,
+        after: State::Common,
+    }]);
+    list.end().unwrap();
+    let done = Fence::new(d, 0).unwrap();
+    d.queue(QueueKind::Graphics)
+        .submit(d, &[list.raw], &[], &[(&done, 1)])
+        .unwrap();
+    assert!(done.wait(1, Some(Duration::from_secs(30))).unwrap());
+    words(&out)
+}
+
+/// Samples of 1D and 3D textures (a title's tone curves and colour cubes) read the texel at their
+/// coordinates, each on its own axis.
+#[test]
+fn translated_samples_of_1d_and_3d_textures_read_their_texels() {
+    // v1: u (s0); 1D: the sample into v5
+    let mut body = vec![vop1(V_MOV_B32, 1, 0)];
+    body.extend_from_slice(&image_op(IMAGE_SAMPLE_LZ, 0, 5, 1));
+    body.extend_from_slice(&buffer_store_dword(5, 8, 0));
+    let one = larp_shader::emit::translate_native_spirv(&image_program(ResourceType::Srv, &body))
+        .expect("translates");
+    // v1, v2, v3: u (s0), v (s1), w = 0.5; 3D: the sample into v5
+    let mut body = vec![
+        vop1(V_MOV_B32, 1, 0),
+        vop1(V_MOV_B32, 2, 1),
+        vop1(V_MOV_B32, 3, 240),
+    ];
+    body.extend_from_slice(&image_op(IMAGE_SAMPLE_LZ, 2, 5, 1));
+    body.extend_from_slice(&buffer_store_dword(5, 8, 0));
+    let three = larp_shader::emit::translate_native_spirv(&image_program(ResourceType::Srv, &body))
+        .expect("translates");
+    let Some(d) = common::device() else { return };
+    let sampler = SamplerDesc {
+        filter: 0,
+        ..Default::default()
+    };
+    let float = |v: u32| (v as f32).to_bits();
+
+    // 8 texels, 10 .. 80; u at the third texel's center
+    let (texture, texels, footprint) =
+        volume(&d, vk::Format::R32_SFLOAT, (8, 1, 1), false, |x, _, _| {
+            float(10 * (x + 1))
+        });
+    let srv = Arc::new(ImageView::whole(&texture, 0, ViewUse::Sampled).unwrap());
+    let out = run_image_program(
+        &d,
+        &one,
+        View::Sampled(srv.clone()),
+        Some(&sampler),
+        [0.3125f32.to_bits(), 0],
+        |list| fill_volume(list, &texture, &texels, footprint, State::ShaderResource),
+    );
+    assert_eq!(f32::from_bits(out[0]), 30.0, "the 1D texture's third texel");
+
+    // 4x4x4 texels, x + 10y + 100z; (u, v, w) in texel (1, 3, 2)
+    let (texture, texels, footprint) =
+        volume(&d, vk::Format::R32_SFLOAT, (4, 4, 4), false, |x, y, z| {
+            float(x + 10 * y + 100 * z)
+        });
+    let srv = Arc::new(ImageView::whole(&texture, 0, ViewUse::Sampled).unwrap());
+    let out = run_image_program(
+        &d,
+        &three,
+        View::Sampled(srv.clone()),
+        Some(&sampler),
+        [0.375f32.to_bits(), 0.875f32.to_bits()],
+        |list| fill_volume(list, &texture, &texels, footprint, State::ShaderResource),
+    );
+    assert_eq!(
+        f32::from_bits(out[0]),
+        231.0,
+        "the 3D texture's texel (1, 3, 2)"
+    );
+    common::no_validation_errors(&d);
+}
+
+/// Loads and stores of 1D and 3D storage images (how a title makes its tone curves and colour
+/// cubes) reach the texel at their coordinates.
+#[test]
+fn translated_loads_and_stores_of_1d_and_3d_images_reach_their_texels() {
+    // 1D: the load of texel 3 into v5, s0 (v6) stored at texel 5 (v12)
+    let mut body = vec![
+        vop1(V_MOV_B32, 1, 128 + 3),
+        vop1(V_MOV_B32, 12, 128 + 5),
+        vop1(V_MOV_B32, 6, 0),
+    ];
+    body.extend_from_slice(&image_op(IMAGE_LOAD, 0, 5, 1));
+    body.extend_from_slice(&image_store(0, 6, 12));
+    body.extend_from_slice(&buffer_store_dword(5, 8, 0));
+    let one = larp_shader::emit::translate_native_spirv(&image_program(ResourceType::Uav, &body))
+        .expect("translates");
+    // 3D: the load of texel (1, 3, 2) into v5, s0 (v6) stored at texel (2, 1, 3) (v[12:14])
+    let mut body = vec![
+        vop1(V_MOV_B32, 1, 128 + 1),
+        vop1(V_MOV_B32, 2, 128 + 3),
+        vop1(V_MOV_B32, 3, 128 + 2),
+        vop1(V_MOV_B32, 12, 128 + 2),
+        vop1(V_MOV_B32, 13, 128 + 1),
+        vop1(V_MOV_B32, 14, 128 + 3),
+        vop1(V_MOV_B32, 6, 0),
+    ];
+    body.extend_from_slice(&image_op(IMAGE_LOAD, 2, 5, 1));
+    body.extend_from_slice(&image_store(2, 6, 12));
+    body.extend_from_slice(&buffer_store_dword(5, 8, 0));
+    let three = larp_shader::emit::translate_native_spirv(&image_program(ResourceType::Uav, &body))
+        .expect("translates");
+    let Some(d) = common::device() else { return };
+
+    let (image, texels, footprint) =
+        volume(&d, vk::Format::R32_UINT, (8, 1, 1), true, |x, _, _| {
+            100 * (x + 1)
+        });
+    let uav = Arc::new(ImageView::whole(&image, 0, ViewUse::Storage).unwrap());
+    let out = run_image_program(
+        &d,
+        &one,
+        View::Storage(uav.clone()),
+        None,
+        [4242, 0],
+        |list| fill_volume(list, &image, &texels, footprint, State::UnorderedAccess),
+    );
+    assert_eq!(out[0], 400, "the 1D image's texel 3");
+    let texels = read_volume(&d, &image, footprint);
+    assert_eq!(
+        texels[..8],
+        [100, 200, 300, 400, 500, 4242, 700, 800],
+        "the store at texel 5 alone"
+    );
+
+    let texel = |x: u32, y: u32, z: u32| x + 10 * y + 100 * z;
+    let (image, upload, footprint) = volume(&d, vk::Format::R32_UINT, (4, 4, 4), true, texel);
+    let uav = Arc::new(ImageView::whole(&image, 0, ViewUse::Storage).unwrap());
+    let out = run_image_program(
+        &d,
+        &three,
+        View::Storage(uav.clone()),
+        None,
+        [4242, 0],
+        |list| fill_volume(list, &image, &upload, footprint, State::UnorderedAccess),
+    );
+    assert_eq!(out[0], 231, "the 3D image's texel (1, 3, 2)");
+    let texels = read_volume(&d, &image, footprint);
+    for z in 0..4 {
+        for y in 0..4 {
+            for x in 0..4 {
+                let want = if (x, y, z) == (2, 1, 3) {
+                    4242
+                } else {
+                    texel(x, y, z)
+                };
+                assert_eq!(
+                    texels[(64 * (4 * z + y) + x) as usize],
+                    want,
+                    "texel ({x}, {y}, {z})"
+                );
+            }
+        }
+    }
+    common::no_validation_errors(&d);
+}

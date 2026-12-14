@@ -723,6 +723,29 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         );
         return None;
     }
+    // Vulkan links stages by location alone (D3D12 by semantic): a vertex, pixel or mesh
+    // replacement reads inputs where the translation has them and writes the translation's
+    // outputs. dxc numbers them from 0 unless the source places them (`README.md`, "Stage
+    // inputs and outputs"); the tone mapping pass read nothing at 0 and drew black.
+    if stage != "compute"
+        && let (Some((ins, outs)), Some((had_ins, had_outs))) =
+            (larp_d3d::reflect::stage_io(&file.words), larp_d3d::reflect::stage_io(&host.spirv))
+        && (ins.iter().any(|i| !had_ins.contains(i)) || outs != had_outs)
+    {
+        REFUSED.fetch_add(1, Relaxed);
+        tracing::warn!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            inputs = ?ins,
+            outputs = ?outs,
+            translation_inputs = ?had_ins,
+            translation_outputs = ?had_outs,
+            "shader replacement refused: its stage inputs or outputs are at other locations (location, component) \
+             than the translation's; the translation is used"
+        );
+        return None;
+    }
     *host = with;
     host.spirv = file.words.clone();
     // The replacement's own code says how it reads its views: no place is
