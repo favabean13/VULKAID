@@ -2672,20 +2672,13 @@ fn record_plane_pass(
     for slice in 0..u32::from(of.DepthOrArraySize) {
         for mip in 0..u32::from(of.MipLevels) {
             let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
-            let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
-                        MostDetailedMip: mip,
-                        MipLevels: 1,
-                        FirstArraySlice: slice,
-                        ArraySize: 1,
-                        ..Default::default()
-                    },
-                },
-            };
+            let view = crate::views::tex(
+                if steps { 57 } else { 41 },
+                larp_vk::vk::ImageViewType::TYPE_2D_ARRAY,
+                (mip, 1),
+                (slice, 1),
+                larp_vk::ViewUse::Sampled,
+            );
             let target = D3D12_DEPTH_STENCIL_VIEW_DESC {
                 Format: format,
                 ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
@@ -2709,8 +2702,7 @@ fn record_plane_pass(
             // SAFETY: an open list; a slot of our heap; live resources and
             // objects (the pass's own live as long as the process).
             unsafe {
-                host.device
-                    .CreateShaderResourceView(plane, Some(&view), cpu);
+                crate::views::texture(cpu, plane, &view);
                 crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
                 list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
                 list.SetGraphicsRootSignature(&root);
@@ -10223,15 +10215,19 @@ impl Host {
             }
             _ => resource,
         };
-        // SAFETY: a slot of this thread's heap and a live resource, or none
-        // with a description (a typed null view).
-        unsafe {
-            let mut handle = self.target_views().0;
-            handle.ptr += (slot * self.rtv_size) as usize;
-            self.device
-                .CreateRenderTargetView(resource, desc.map(|d| d as *const _), handle);
-            handle
-        }
+        let mut handle = self.target_views().0;
+        handle.ptr += (slot * self.rtv_size) as usize;
+        // (no texture, or a dimension the host does not draw into: a typed null view, which
+        // draws nowhere)
+        match (resource, desc.map(crate::views::rtv_view)) {
+            (Some(r), Some(Some(v))) => crate::views::target(handle, r, Some(v), larp_vk::ViewUse::Target, false),
+            (Some(r), None) => crate::views::target(handle, r, None, larp_vk::ViewUse::Target, false),
+            _ => {
+                crate::views::empty(handle);
+                false
+            }
+        };
+        handle
     }
 
     /// A host depth view of `resource` in this thread's depth slot, valid
@@ -10242,13 +10238,17 @@ impl Host {
         resource: &ID3D12Resource,
         desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
     ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        // SAFETY: this thread's depth slot and a live resource.
-        unsafe {
-            let handle = self.target_views().1;
-            self.device
-                .CreateDepthStencilView(resource, desc.map(|d| d as *const _), handle);
-            handle
+        let handle = self.target_views().1;
+        match desc.map(crate::views::dsv_view) {
+            Some(None) => crate::views::empty(handle),
+            Some(Some((v, read_only))) => {
+                crate::views::target(handle, resource, Some(v), larp_vk::ViewUse::Depth, read_only);
+            }
+            None => {
+                crate::views::target(handle, resource, None, larp_vk::ViewUse::Depth, false);
+            }
         }
+        handle
     }
 }
 

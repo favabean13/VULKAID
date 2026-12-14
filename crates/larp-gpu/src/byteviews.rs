@@ -10,9 +10,8 @@ use larp_d3d::*;
 
 /// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`, of `element`
 /// bytes an element: written straight into the host's view heap as larp-vk takes it (bytes
-/// and, typed, a format; no Vulkan view made), or as the description says if it cannot be.
+/// and, typed, a format; no Vulkan view made), or a null view if it cannot be.
 pub(crate) fn srv(
-    device: &ID3D12Device,
     buffer: &ID3D12Resource,
     desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
     element: u64,
@@ -26,17 +25,13 @@ pub(crate) fn srv(
         b.NumElements,
         raw || b.StructureByteStride > 0,
     );
-    if !write(buffer, desc.Format, view, element, false, at) {
-        // SAFETY: a live buffer and a slot of a heap of ours.
-        unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
-    }
+    write(buffer, desc.Format, view, element, false, at);
     crate::shows::wrote(at, Some(buffer), "as a buffer view");
 }
 
 /// The unordered access view `desc` (dimension BUFFER) of `buffer` into the slot `at`, as
 /// [`srv`].
 pub(crate) fn uav(
-    device: &ID3D12Device,
     buffer: &ID3D12Resource,
     desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC,
     element: u64,
@@ -50,16 +45,11 @@ pub(crate) fn uav(
         b.NumElements,
         raw || b.StructureByteStride > 0,
     );
-    if !write(buffer, desc.Format, view, element, true, at) {
-        // SAFETY: a live buffer and a slot of a heap of ours.
-        unsafe {
-            device.CreateUnorderedAccessView(buffer, None::<&ID3D12Resource>, Some(desc), at)
-        };
-    }
+    write(buffer, desc.Format, view, element, true, at);
 }
 
 /// Elements `first..first + count` of `element` bytes of `buffer` (`untyped`: raw or
-/// structured, else typed as `format`) into the slot `at`; false if not written.
+/// structured, else typed as `format`) into the slot `at`; a null view if it cannot be made.
 fn write(
     buffer: &ID3D12Resource,
     format: DXGI_FORMAT,
@@ -67,28 +57,21 @@ fn write(
     element: u64,
     storage: bool,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) -> bool {
+) {
     let typed = if untyped {
         None
     } else {
         match larp_vk::format::resource(format.0 as u32) {
             Some(f) => Some(f),
-            None => return false,
+            None => {
+                tracing::warn!(
+                    format = format.0,
+                    "a buffer view of an unknown format: a null view made"
+                );
+                return crate::views::null(at, storage);
+            }
         }
     };
-    if element == 0 {
-        return false;
-    }
-    // SAFETY: a slot of a heap of ours.
-    unsafe {
-        larp_d3d::descriptor::write_buffer(
-            at,
-            buffer,
-            typed,
-            first * element,
-            u64::from(count) * element,
-            storage,
-        )
-    }
-    .is_ok()
+    let (offset, range) = (first * element, u64::from(count) * element);
+    crate::views::buffer(at, buffer, typed, offset, range, storage);
 }

@@ -244,37 +244,16 @@ pub(crate) fn record(
         let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: cpu.ptr + i * step,
         };
+        use larp_vk::{ViewUse, vk::ImageViewType};
         for (i, input) in inputs.iter().enumerate() {
-            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: view_format(input.GetDesc().Format, i == 0 && albedo_srgb),
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D12_TEX2D_SRV {
-                        MipLevels: 1,
-                        ..Default::default()
-                    },
-                },
-            };
-            device.CreateShaderResourceView(Some(*input), Some(&desc), at(i));
+            let format = view_format(input.GetDesc().Format, i == 0 && albedo_srgb).0 as u32;
+            let view = crate::views::tex(format, ImageViewType::TYPE_2D, (0, 1), (0, 1), ViewUse::Sampled);
+            crate::views::texture(at(i), input, &view);
         }
+        let format = DXGI_FORMAT_R16G16B16A16_FLOAT.0 as u32;
+        let view = crate::views::tex(format, ImageViewType::TYPE_2D, (0, 1), (0, 1), ViewUse::Storage);
         for (i, out) in outs.iter().enumerate() {
-            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
-                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                    Texture2D: D3D12_TEX2D_UAV {
-                        MipSlice: 0,
-                        PlaneSlice: 0,
-                    },
-                },
-            };
-            device.CreateUnorderedAccessView(
-                Some(*out),
-                None::<&ID3D12Resource>,
-                Some(&desc),
-                at(3 + i),
-            );
+            crate::views::texture(at(3 + i), out, &view);
         }
         let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         crate::rec::barrier(&l, &outs.map(|o| crate::host::transition(o, READ, uav)));

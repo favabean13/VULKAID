@@ -81,6 +81,7 @@ impl Queue {
     ) -> Result<u64> {
         let device = &self.device;
         device.alive()?;
+        device.retire();
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         // Textures made since a batch last did: changed to their first layout by a batch of
         // their own, before the lists. It waits for nothing but the init batch before it (on

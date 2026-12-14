@@ -438,3 +438,75 @@ pub(crate) fn barrier(list: &ID3D12GraphicsCommandList, bars: &[Bar<'_>]) {
         Ok(())
     });
 }
+
+/// The render-target or depth-stencil view in the slot `at`.
+fn target_view(
+    at: larp_d3d::D3D12_CPU_DESCRIPTOR_HANDLE,
+    what: &str,
+) -> larp_vk::Result<std::sync::Arc<larp_vk::ImageView>> {
+    // SAFETY: the layer's handles are slots of its live heaps.
+    match unsafe { larp_d3d::descriptor::read(at.ptr) } {
+        larp_vk::Desc::Target { view, .. } => Ok(view),
+        _ => Err(larp_vk::Error::Other(format!("not a {what} view"))),
+    }
+}
+
+/// D3D12's rectangles as Vulkan's.
+fn rects(rects: Option<&[larp_d3d::RECT]>) -> Vec<larp_vk::vk::Rect2D> {
+    rects
+        .unwrap_or(&[])
+        .iter()
+        .map(|r| {
+            let (x, y) = (r.left.max(0), r.top.max(0));
+            larp_vk::vk::Rect2D {
+                offset: larp_vk::vk::Offset2D { x, y },
+                extent: larp_vk::vk::Extent2D {
+                    width: (r.right - x).max(0) as u32,
+                    height: (r.bottom - y).max(0) as u32,
+                },
+            }
+        })
+        .collect()
+}
+
+/// `ClearRenderTargetView`: the target in the slot `at` (an integer format's as integers).
+pub(crate) fn clear_target(
+    list: &ID3D12GraphicsCommandList,
+    at: larp_d3d::D3D12_CPU_DESCRIPTOR_HANDLE,
+    color: &[f32; 4],
+    within: Option<&[larp_d3d::RECT]>,
+) {
+    on(list, "a target clear", |l| {
+        let view = target_view(at, "render-target")?;
+        let value = if larp_vk::format::is_integer(view.format) {
+            larp_vk::vk::ClearColorValue {
+                uint32: color.map(|c| c as i64 as u32),
+            }
+        } else {
+            larp_vk::vk::ClearColorValue { float32: *color }
+        };
+        l.clear_target(&view, value, &rects(within));
+        Ok(())
+    });
+}
+
+/// `ClearDepthStencilView`: depth (`flags` 1) and stencil (2) of the view in the slot `at`.
+pub(crate) fn clear_depth(
+    list: &ID3D12GraphicsCommandList,
+    at: larp_d3d::D3D12_CPU_DESCRIPTOR_HANDLE,
+    flags: u32,
+    depth: f32,
+    stencil: u8,
+    within: Option<&[larp_d3d::RECT]>,
+) {
+    on(list, "a depth clear", |l| {
+        let view = target_view(at, "depth-stencil")?;
+        l.clear_depth(
+            &view,
+            (flags & 1 != 0).then_some(depth),
+            (flags & 2 != 0).then_some(stencil),
+            &rects(within),
+        );
+        Ok(())
+    });
+}

@@ -487,26 +487,14 @@ impl Context {
 
         // The tables: one per generated frame, alike but for the output.
         let first = shared.next.fetch_add(count as u32, Relaxed);
+        let view = |format: DXGI_FORMAT, used| {
+            crate::views::tex(format.0 as u32, larp_vk::vk::ImageViewType::TYPE_2D, (0, 1), (0, 1), used)
+        };
         let srv = |resource: &ID3D12Resource, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE| {
-            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: read_format(format),
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
-                },
-            };
-            // SAFETY: a live resource and a slot of our heap.
-            unsafe { device.CreateShaderResourceView(resource, Some(&desc), at) };
+            crate::views::texture(at, resource, &view(read_format(format), larp_vk::ViewUse::Sampled));
         };
         let uav_tex = |resource: &ID3D12Resource, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE| {
-            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: format,
-                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
-            };
-            // SAFETY: a live resource and a slot of our heap.
-            unsafe { device.CreateUnorderedAccessView(resource, None::<&ID3D12Resource>, Some(&desc), at) };
+            crate::views::texture(at, resource, &view(format, larp_vk::ViewUse::Storage));
         };
         let format_of = |r: &ID3D12Resource| {
             // SAFETY: a live resource.
@@ -523,19 +511,8 @@ impl Context {
             srv(&depth_a, format_of(&depth_a), cpu(4));
             srv(&vectors_a, format_of(&vectors_a), cpu(5));
             uav_tex(&self.dilated, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(6));
-            let keys = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: DXGI_FORMAT_R32_UINT,
-                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                    Buffer: D3D12_BUFFER_UAV {
-                        FirstElement: 0,
-                        NumElements: self.render[0].max(1) * self.render[1].max(1),
-                        ..Default::default()
-                    },
-                },
-            };
-            // SAFETY: a live buffer and a slot of our heap.
-            unsafe { device.CreateUnorderedAccessView(&self.keys, None::<&ID3D12Resource>, Some(&keys), cpu(7)) };
+            let keys = u64::from(self.render[0].max(1) * self.render[1].max(1));
+            crate::views::buffer(cpu(7), &self.keys, Some(larp_vk::vk::Format::R32_UINT), 0, 4 * keys, true);
             for (l, level) in self.levels.iter().enumerate() {
                 uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(8 + l as u32));
             }
@@ -645,29 +622,17 @@ pub(crate) fn interface(
     let constants = Constants { osz: size, flags, ..Default::default() };
     // One table a frame: t0 the picture, t1 the one without the interface, u9 the frame; the pass reads no other.
     let first = shared.next.fetch_add(outputs.len() as u32, Relaxed);
-    let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: read_format(format),
-        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
-        },
+    let view = |format: DXGI_FORMAT, used| {
+        crate::views::tex(format.0 as u32, larp_vk::vk::ImageViewType::TYPE_2D, (0, 1), (0, 1), used)
     };
-    let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: write_format(format),
-        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
-    };
+    let (srv, uav) = (view(read_format(format), larp_vk::ViewUse::Sampled), view(write_format(format), larp_vk::ViewUse::Storage));
     let mut tables = Vec::with_capacity(outputs.len());
     for (k, output) in outputs.iter().enumerate() {
         let slot = (first + k as u32) % TABLES * TABLE;
         let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
-        // SAFETY: live resources and slots of our heap.
-        unsafe {
-            device.CreateShaderResourceView(picture, Some(&srv), cpu(0));
-            device.CreateShaderResourceView(hudless, Some(&srv), cpu(1));
-            device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&uav), cpu(15));
-        }
+        crate::views::texture(cpu(0), picture, &srv);
+        crate::views::texture(cpu(1), hudless, &srv);
+        crate::views::texture(cpu(15), output, &uav);
         tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
     }
     let all_uav = crate::rec::Bar::Uav;

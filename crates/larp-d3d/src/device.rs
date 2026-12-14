@@ -66,10 +66,12 @@ impl Drop for Device {
 pub const POOL_BLOCK: u64 = 64 << 20;
 
 impl Device {
-    /// Destroys `views` once every queue has run what was sent to it so far: the programs that
-    /// may read them through the heaps (`larp-gpu` writes slots while programs read them, as the
-    /// console's heaps are). Lists hold the views they push until they are reset.
-    pub(crate) fn retire(&self, views: Vec<Arc<larp_vk::BufferView>>) {
+    /// Destroys the views resources retired ([`larp_vk::Device::take_unheld_views`]) once every
+    /// queue has run what was sent to it so far: the programs that may read them through the
+    /// heaps (`larp-gpu` writes slots while programs read them, as the console's heaps are).
+    /// Lists hold the views they push until they are reset.
+    pub(crate) fn retire(&self) {
+        let views = self.vk.take_unheld_views();
         let at: Vec<_> = {
             let mut queues = self.queues.lock().unwrap_or_else(|e| e.into_inner());
             queues.retain(|q| q.strong_count() > 0);

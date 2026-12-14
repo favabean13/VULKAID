@@ -520,7 +520,11 @@ first moved onto unchanged, goes away in steps, each built, tested and played:
      2. *Done:* the layer's copies, barriers, resolves, queries, markers, immediate writes and
         ray-tracing builds and copies, and the title's texture copies, recorded straight on
         the Vulkan list of a host list from native resources (`larp-gpu` `rec.rs`).
-     3. Descriptors written from native resources, and the clears that name targets by them.
+     3. *Done:* the layer's descriptors written from native resources and `larp-vk`'s views
+        (`larp-gpu` `views.rs`; render-target and depth views parsed from the title's
+        descriptions there), and its clears read the target from the slot. A resource keeps
+        its Vulkan views (`larp_vk::Resource::image_view`, `buffer_view`), and a slot holds a
+        `larp_vk::Desc`. Null views of any dimension are one Vulkan null descriptor.
      4. A resource's description, address and mapping read from the native resource and
         `larp-gpu`'s own records of the title's descriptions.
      5. Resources and heaps made natively: `larp-gpu` holds `Arc<larp_vk::Resource>`, no

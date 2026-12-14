@@ -134,6 +134,7 @@ mod texture;
 mod titleviews;
 pub mod planes;
 mod rec;
+mod views;
 mod rrdecode;
 mod postfx;
 // Frame generation from larp-dilih 1.2.3 (GPL-3.0-or-later): MVFG, the layer's own from the title's motion

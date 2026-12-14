@@ -7,7 +7,7 @@
 //! lists that may use it run ([`Device::take_new_textures`]).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use crate::{Buffer, Device, Image, Level, PlacedImage, Result, Structure, Texture};
@@ -29,9 +29,13 @@ pub struct Resource {
     pub address: u64,
     /// Its key among the device's addresses.
     serial: u64,
-    device: Arc<Device>,
+    pub(crate) device: Arc<Device>,
     /// The ray-tracing structures made in a buffer, by offset and level (top).
     structures: Mutex<HashMap<(u64, bool), Arc<Structure>>>,
+    /// The Vulkan views made of it, by description ([`crate::slot`]).
+    pub(crate) views: Mutex<HashMap<crate::slot::ViewKey, crate::Kept>>,
+    /// The buffer views `views` may hold before those no slot holds are retired.
+    pub(crate) retire_at: AtomicUsize,
 }
 
 impl Resource {
@@ -48,6 +52,8 @@ impl Resource {
             serial: device.resources.serial(),
             device: device.clone(),
             structures: Mutex::default(),
+            views: Mutex::default(),
+            retire_at: AtomicUsize::new(0),
         });
         if address != 0 {
             device.resources.insert(&resource);
@@ -128,6 +134,8 @@ pub(crate) struct Registry {
     map: RwLock<(BTreeMap<(u64, u64), (u64, Weak<Resource>)>, u64)>,
     serial: AtomicU64,
     new_textures: Mutex<Vec<Weak<Resource>>>,
+    /// Buffer views retired, to be destroyed once what was sent has run.
+    pub(crate) unheld: Mutex<Vec<Arc<crate::BufferView>>>,
 }
 
 impl Registry {

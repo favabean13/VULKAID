@@ -396,14 +396,6 @@ fn record_draw(
     let Some(pipeline) = pass.pipeline(&host.device, format, paint, root) else { return false };
     let blend = paint == Paint::Overlay;
     let slot = 2 * (pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS);
-    let mut view = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: video.1,
-        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
-        },
-    };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
     let target = host.rtv(0, Some(back), None);
     // SAFETY: an open list; a slot of our heap; live resources and objects
@@ -411,8 +403,8 @@ fn record_draw(
     unsafe {
         for (i, (plane, viewed)) in std::iter::once(video).chain(ui).enumerate() {
             let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + i as u32) * pass.step) as usize };
-            view.Format = viewed;
-            host.device.CreateShaderResourceView(plane, Some(&view), cpu);
+            let view = crate::views::tex(viewed.0 as u32, larp_vk::vk::ImageViewType::TYPE_2D, (0, 1), (0, 1), larp_vk::ViewUse::Sampled);
+            crate::views::texture(cpu, plane, &view);
             crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
         }
         list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
@@ -446,7 +438,7 @@ fn record_draw(
             vp.Width = width;
         }
         if !blend && window_viewport.is_some() {
-            list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
+            crate::rec::clear_target(&list, target, &[0.0, 0.0, 0.0, 1.0], None);
         }
         list.OMSetRenderTargets(1, Some(&target), false, None);
         list.RSSetViewports(&[vp]);

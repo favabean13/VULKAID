@@ -46,6 +46,7 @@ mod resource;
 mod root;
 mod sampler;
 pub mod sdk;
+mod slot;
 mod sparse;
 mod structure;
 mod swapchain;
@@ -78,6 +79,7 @@ pub use root::{
     PIXEL_SHIFT, Pushed, RootLayout, RootShape, SHIFT_CBV, SHIFT_SAMPLER, SHIFT_SRV, SHIFT_UAV,
 };
 pub use sampler::SamplerDesc;
+pub use slot::{Desc, Kept};
 pub use sparse::{TILE, TileRange};
 pub use structure::{
     Aabbs, BuildInputs, CopyMode, Geometry, Level, PrebuildInfo, Structure, Triangles,

@@ -5,9 +5,8 @@
 
 #![allow(non_snake_case)]
 
-use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use larp_vk::vk;
 
@@ -75,11 +74,6 @@ pub struct Resource {
     pub native: Arc<larp_vk::Resource>,
     /// The heap a placed resource is in, held as long as it.
     pub(crate) _heap: Option<ID3D12Heap>,
-    /// The Vulkan views made of it, by description (`crate::descriptor`).
-    pub(crate) views: Mutex<HashMap<crate::descriptor::ViewKey, crate::descriptor::Kept>>,
-    /// The buffer views `views` may hold before those no slot holds are retired
-    /// (`crate::descriptor`).
-    pub(crate) retire_at: std::sync::atomic::AtomicUsize,
 }
 
 impl HasCommon for Resource {
@@ -207,7 +201,7 @@ impl ID3D12Resource {
     /// The Vulkan views kept for this resource's views (tests).
     #[doc(hidden)]
     pub fn views_kept(&self) -> usize {
-        self.0.views.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.0.native.views_kept()
     }
 }
 
@@ -378,7 +372,5 @@ pub(crate) fn make(
         heap_flags,
         native: larp_vk::Resource::new(vkd, memory),
         _heap: heap,
-        views: Mutex::new(HashMap::new()),
-        retire_at: std::sync::atomic::AtomicUsize::new(0),
     }))
 }

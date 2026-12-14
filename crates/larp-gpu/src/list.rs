@@ -2110,11 +2110,8 @@ fn clear_rtv_now(this: This, record: Option<crate::descriptor::RtvRecord>, color
     crate::passrec::clear(list, record.resource as usize, || format!("colour to {color:?}, {count} rectangles"));
     const RENDER_TARGET: u32 = 0x4;
     let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
-    // SAFETY: an open list, a fresh view of a live texture.
-    unsafe {
-        uses(list, record.resource, RENDER_TARGET);
-        list.list.ClearRenderTargetView(rtv, color, rects);
-    }
+    uses(list, record.resource, RENDER_TARGET);
+    crate::rec::clear_target(&list.list, rtv, color, rects);
 }
 
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
@@ -2150,7 +2147,6 @@ fn clear_dsv_now(
     count: u32,
     rects: *const Rect,
 ) {
-    use larp_d3d::D3D12_CLEAR_FLAGS;
     let (Some(list), Some(record)) = (host_list(this), record) else {
         return;
     };
@@ -2183,11 +2179,7 @@ fn clear_dsv_now(
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
-    // SAFETY: an open list, a fresh view of a live texture.
-    unsafe {
-        list.list
-            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
-    };
+    crate::rec::clear_depth(&list.list, dsv, flags & 3, depth, stencil, rects);
 }
 
 /// `CopyMemoryToMemoryX(destination, source, size, flags)`: GPU addresses

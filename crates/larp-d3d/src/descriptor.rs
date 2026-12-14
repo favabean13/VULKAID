@@ -22,41 +22,7 @@ use crate::own::*;
 use crate::resource::Resource;
 use crate::types::*;
 
-/// A Vulkan object a view made, kept by its resource.
-#[derive(Clone)]
-pub enum Kept {
-    Image(Arc<larp_vk::ImageView>),
-    Buffer(Arc<larp_vk::BufferView>),
-    Structure(Arc<larp_vk::Structure>),
-}
-
-/// What a slot holds.
-#[derive(Clone, Default)]
-pub enum Desc {
-    #[default]
-    Empty,
-    /// A shader-resource or unordered-access view, as the heap holds it, and the Vulkan object
-    /// behind it.
-    View {
-        view: larp_vk::View,
-        uav: bool,
-        kept: Option<Kept>,
-    },
-    /// A constant buffer view: bytes `offset..offset + size` of the buffer at card address
-    /// `address`.
-    Cbv {
-        buffer: vk::Buffer,
-        address: u64,
-        offset: u64,
-        size: u64,
-    },
-    Sampler(vk::Sampler),
-    /// A render-target or depth-stencil view (with read-only depth or stencil).
-    Target {
-        view: Arc<larp_vk::ImageView>,
-        read_only: bool,
-    },
-}
+pub use larp_vk::{Desc, Kept};
 
 /// A slot: what a descriptor handle points at.
 #[repr(C)]
@@ -161,7 +127,7 @@ pub unsafe fn read(ptr: usize) -> Desc {
 ///
 /// # Safety
 /// As [`slot`].
-unsafe fn described(handle: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+pub unsafe fn described(handle: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
     // SAFETY: the caller's handle; its heap lives.
     unsafe { (*slot(handle.ptr).heap).vk.as_ref() }.is_some_and(|h| h.writes_described())
 }
@@ -170,7 +136,7 @@ unsafe fn described(handle: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
 ///
 /// # Safety
 /// As [`slot`].
-unsafe fn write(handle: D3D12_CPU_DESCRIPTOR_HANDLE, desc: Desc) {
+pub unsafe fn write(handle: D3D12_CPU_DESCRIPTOR_HANDLE, desc: Desc) {
     // SAFETY: the caller's handle; its heap lives.
     unsafe {
         let s = slot(handle.ptr);
@@ -200,7 +166,7 @@ impl ID3D12DescriptorHeap {
 }
 
 /// A Vulkan sampler's description from D3D12's.
-pub(crate) fn sampler_desc(d: &D3D12_SAMPLER_DESC) -> larp_vk::SamplerDesc {
+pub fn sampler_desc(d: &D3D12_SAMPLER_DESC) -> larp_vk::SamplerDesc {
     larp_vk::SamplerDesc {
         filter: d.Filter.0 as u32,
         address: [
@@ -240,94 +206,18 @@ pub(crate) fn static_sampler_desc(s: &D3D12_STATIC_SAMPLER_DESC) -> larp_vk::Sam
     }
 }
 
-/// Views a buffer keeps before those no slot holds are retired.
-const FEWEST_RETIRED: usize = 256;
-
-/// What a resource keeps its views by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum ViewKey {
-    Texture(TexView),
-    Buffer(vk::Format, u64, u64, bool),
-}
-
 use larp_vk::TexView;
-
-impl Resource {
-    /// The Vulkan view of `v`, made once.
-    fn image_view(&self, v: TexView) -> Result<Arc<larp_vk::ImageView>> {
-        let key = ViewKey::Texture(v);
-        let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(Kept::Image(i)) = views.get(&key) {
-            return Ok(i.clone());
-        }
-        let texture = self
-            .texture()
-            .ok_or_else(|| invalid("a texture view of a buffer"))?;
-        let view = larp_vk::ImageView::new(texture, v.resolve(texture), v.used);
-        let view = Arc::new(self.device.check(view)?);
-        views.insert(key, Kept::Image(view.clone()));
-        Ok(view)
-    }
-
-    /// The typed view of bytes `offset..offset + range` as `format`, made once.
-    fn buffer_view(
-        &self,
-        format: vk::Format,
-        offset: u64,
-        range: u64,
-        storage: bool,
-    ) -> Result<Arc<larp_vk::BufferView>> {
-        let key = ViewKey::Buffer(format, offset, range, storage);
-        let mut views = self.views.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(Kept::Buffer(b)) = views.get(&key) {
-            return Ok(b.clone());
-        }
-        let buffer = self
-            .buffer()
-            .ok_or_else(|| invalid("a buffer view of a texture"))?;
-        let view = Arc::new(self.device.check(larp_vk::BufferView::new(
-            buffer, format, offset, range, storage,
-        ))?);
-        views.insert(key, Kept::Buffer(view.clone()));
-        // A buffer viewed at ever new places (a ring of the title's) would keep every view made:
-        // those no slot (or list) holds are retired whenever the views reach twice those held.
-        use std::sync::atomic::Ordering::Relaxed;
-        if views.len() >= self.retire_at.load(Relaxed).max(FEWEST_RETIRED) {
-            let unheld: Vec<ViewKey> = views
-                .iter()
-                .filter(|(_, k)| matches!(k, Kept::Buffer(b) if Arc::strong_count(b) == 1))
-                .map(|(key, _)| *key)
-                .collect();
-            let retired = unheld
-                .iter()
-                .filter_map(|key| match views.remove(key) {
-                    Some(Kept::Buffer(b)) => Some(b),
-                    _ => None,
-                })
-                .collect();
-            self.retire_at.store(views.len() * 2, Relaxed);
-            drop(views);
-            self.device.retire(retired);
-        }
-        Ok(view)
-    }
-}
 
 /// The resource of a parameter, as a resource.
 fn resource_of<P: Param<ID3D12Resource>>(p: &P) -> Option<&Shared<Resource>> {
     p.param().map(|r| &r.0)
 }
 
-/// The view type of a texture's whole: what a null description gives.
-fn whole_dim(r: &Resource) -> vk::ImageViewType {
-    let (_, layers) = r.mips_layers();
-    match (r.desc.Dimension, layers > 1) {
-        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, false) => vk::ImageViewType::TYPE_1D,
-        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, true) => vk::ImageViewType::TYPE_1D_ARRAY,
-        (D3D12_RESOURCE_DIMENSION_TEXTURE3D, _) => vk::ImageViewType::TYPE_3D,
-        (_, false) => vk::ImageViewType::TYPE_2D,
-        (_, true) => vk::ImageViewType::TYPE_2D_ARRAY,
-    }
+/// The view of all of `r` for `used` (what a null description gives).
+fn whole(r: &Resource, used: larp_vk::ViewUse) -> Result<TexView> {
+    r.native
+        .whole(used)
+        .ok_or_else(|| invalid("a texture view of a buffer"))
 }
 
 /// A buffer's view by element: bytes and the Vulkan format of a typed one.
@@ -478,7 +368,7 @@ impl ID3D12Device {
             Ok(d) => d,
             Err(e) => {
                 tracing::warn!(error = %e, "CreateShaderResourceView: refused, a null view made");
-                null_view(false)
+                Desc::null(false)
             }
         };
         // SAFETY: the caller's handle.
@@ -497,30 +387,17 @@ impl ID3D12Device {
             // SAFETY: the dimension names the member.
             let location = unsafe { d.Anonymous.RaytracingAccelerationStructure.Location };
             let Some((r, offset)) = self.0.buffer_at(location) else {
-                return Ok(null_view(false));
+                return Ok(Desc::null(false));
             };
             let s = self.0.check(r.structure(offset, larp_vk::Level::Top))?;
-            return Ok(Desc::View {
-                view: larp_vk::View::Structure(s.clone()),
-                uav: false,
-                kept: Some(Kept::Structure(s)),
-            });
+            return Ok(Desc::structure(s));
         }
         let Some(r) = r else {
-            return Ok(null_view(false));
+            return Ok(Desc::null(false));
         };
         if let Some(b) = r.buffer() {
             let Some(d) = desc else {
-                return Ok(Desc::View {
-                    view: larp_vk::View::Bytes {
-                        buffer: b.raw,
-                        address: b.address,
-                        offset: 0,
-                        range: b.size,
-                    },
-                    uav: false,
-                    kept: None,
-                });
+                return Ok(Desc::bytes(b, 0, b.size, false));
             };
             // SAFETY: a buffer's view.
             let v = unsafe { d.Anonymous.Buffer };
@@ -532,30 +409,12 @@ impl ID3D12Device {
                 v.StructureByteStride,
                 raw,
             )?;
-            let range = range.min(b.size.saturating_sub(offset));
-            return Ok(match typed {
-                None => Desc::View {
-                    view: larp_vk::View::Bytes {
-                        buffer: b.raw,
-                        address: b.address,
-                        offset,
-                        range,
-                    },
-                    uav: false,
-                    kept: None,
-                },
-                Some(f) => texel(r, b, f, offset, range, false, described)?,
-            });
+            return self
+                .0
+                .check(r.native.buffer_desc(typed, offset, range, false, described));
         }
         let v = match desc {
-            None => TexView {
-                format: 0,
-                dim: whole_dim(r),
-                mips: (0, u32::MAX),
-                layers: (0, u32::MAX),
-                mapping: larp_vk::IDENTITY_MAPPING,
-                used: larp_vk::ViewUse::Sampled,
-            },
+            None => whole(r, larp_vk::ViewUse::Sampled)?,
             Some(d) => {
                 let mapping = d.Shader4ComponentMapping;
                 let f = d.Format.0 as u32;
@@ -631,7 +490,7 @@ impl ID3D12Device {
                 }
             }
         };
-        texture(r, &v, described)
+        self.0.check(r.native.texture_desc(&v, described))
     }
 
     pub unsafe fn CreateUnorderedAccessView<P: Param<ID3D12Resource>, Q: Param<ID3D12Resource>>(
@@ -652,7 +511,7 @@ impl ID3D12Device {
             Ok(d) => d,
             Err(e) => {
                 tracing::warn!(error = %e, "CreateUnorderedAccessView: refused, a null view made");
-                null_view(true)
+                Desc::null(true)
             }
         };
         // SAFETY: the caller's handle.
@@ -666,20 +525,11 @@ impl ID3D12Device {
         described: bool,
     ) -> Result<Desc> {
         let Some(r) = r else {
-            return Ok(null_view(true));
+            return Ok(Desc::null(true));
         };
         if let Some(b) = r.buffer() {
             let Some(d) = desc else {
-                return Ok(Desc::View {
-                    view: larp_vk::View::Bytes {
-                        buffer: b.raw,
-                        address: b.address,
-                        offset: 0,
-                        range: b.size,
-                    },
-                    uav: true,
-                    kept: None,
-                });
+                return Ok(Desc::bytes(b, 0, b.size, true));
             };
             // SAFETY: a buffer's view.
             let v = unsafe { d.Anonymous.Buffer };
@@ -691,30 +541,12 @@ impl ID3D12Device {
                 v.StructureByteStride,
                 raw,
             )?;
-            let range = range.min(b.size.saturating_sub(offset));
-            return Ok(match typed {
-                None => Desc::View {
-                    view: larp_vk::View::Bytes {
-                        buffer: b.raw,
-                        address: b.address,
-                        offset,
-                        range,
-                    },
-                    uav: true,
-                    kept: None,
-                },
-                Some(f) => texel(r, b, f, offset, range, true, described)?,
-            });
+            return self
+                .0
+                .check(r.native.buffer_desc(typed, offset, range, true, described));
         }
         let v = match desc {
-            None => TexView {
-                format: 0,
-                dim: whole_dim(r),
-                mips: (0, 1),
-                layers: (0, u32::MAX),
-                mapping: larp_vk::IDENTITY_MAPPING,
-                used: larp_vk::ViewUse::Storage,
-            },
+            None => whole(r, larp_vk::ViewUse::Storage)?,
             Some(d) => {
                 // SAFETY: each arm reads the member its dimension names.
                 let (dim, mip, layers) = unsafe {
@@ -759,7 +591,7 @@ impl ID3D12Device {
                 }
             }
         };
-        texture(r, &v, described)
+        self.0.check(r.native.texture_desc(&v, described))
     }
 
     pub unsafe fn CreateRenderTargetView<P: Param<ID3D12Resource>>(
@@ -775,14 +607,7 @@ impl ID3D12Device {
         };
         // SAFETY: the caller's description; each arm reads the member its dimension names.
         let v = match desc.map(|d| unsafe { *d }) {
-            None => Ok(TexView {
-                format: 0,
-                dim: whole_dim(r),
-                mips: (0, 1),
-                layers: (0, u32::MAX),
-                mapping: 0,
-                used: larp_vk::ViewUse::Target,
-            }),
+            None => whole(r, larp_vk::ViewUse::Target),
             Some(d) => unsafe {
                 let a = &d.Anonymous;
                 let (dim, mip, layers) = match d.ViewDimension {
@@ -832,7 +657,7 @@ impl ID3D12Device {
                 })
             },
         };
-        let made = v.and_then(|v| r.image_view(v));
+        let made = v.and_then(|v| self.0.check(r.native.image_view(v)));
         match made {
             // SAFETY: the caller's handle.
             Ok(view) => unsafe {
@@ -864,13 +689,12 @@ impl ID3D12Device {
         let read_only = desc.is_some_and(|d| d.Flags.0 & 3 != 0);
         // SAFETY: each arm reads the member its dimension names.
         let v = match desc {
-            None => TexView {
-                format: 0,
-                dim: whole_dim(r),
-                mips: (0, 1),
-                layers: (0, u32::MAX),
-                mapping: 0,
-                used: larp_vk::ViewUse::Depth,
+            None => match whole(r, larp_vk::ViewUse::Depth) {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(error = %e, "CreateDepthStencilView: refused");
+                    return;
+                }
             },
             Some(d) => unsafe {
                 let a = &d.Anonymous;
@@ -910,141 +734,10 @@ impl ID3D12Device {
                 }
             },
         };
-        match r.image_view(v) {
+        match self.0.check(r.native.image_view(v)) {
             // SAFETY: the caller's handle.
             Ok(view) => unsafe { write(at, Desc::Target { view, read_only }) },
             Err(e) => tracing::warn!(error = %e, "CreateDepthStencilView: refused"),
         }
-    }
-}
-
-/// A null view: reads zeros, writes go nowhere.
-/// A texture view of `r` as `v` says: by description where the slot is written so
-/// (`described`), else the view the resource made once.
-fn texture(r: &Resource, v: &TexView, described: bool) -> Result<Desc> {
-    let uav = v.used == larp_vk::ViewUse::Storage;
-    if described {
-        let texture = r
-            .texture()
-            .ok_or_else(|| invalid("a texture view of a buffer"))?;
-        return Ok(Desc::View {
-            view: r
-                .device
-                .check(larp_vk::View::image(texture, v.resolve(texture), uav))?,
-            uav,
-            kept: None,
-        });
-    }
-    let view = r.image_view(*v)?;
-    Ok(Desc::View {
-        view: if uav {
-            larp_vk::View::Storage(view.clone())
-        } else {
-            larp_vk::View::Sampled(view.clone())
-        },
-        uav,
-        kept: Some(Kept::Image(view)),
-    })
-}
-
-/// A typed view of bytes `offset..offset + range` of buffer `b` (of `r`) as `format`: by
-/// description where the slot is written so (`described`), else the view the resource made
-/// once.
-fn texel(
-    r: &Resource,
-    b: &larp_vk::Buffer,
-    format: vk::Format,
-    offset: u64,
-    range: u64,
-    storage: bool,
-    described: bool,
-) -> Result<Desc> {
-    if described {
-        return Ok(Desc::View {
-            view: larp_vk::View::Texel {
-                format,
-                address: b.address + offset,
-                range,
-                storage,
-            },
-            uav: storage,
-            kept: None,
-        });
-    }
-    let view = r.buffer_view(format, offset, range, storage)?;
-    Ok(Desc::View {
-        view: if storage {
-            larp_vk::View::StorageTexel(view.clone())
-        } else {
-            larp_vk::View::UniformTexel(view.clone())
-        },
-        uav: storage,
-        kept: Some(Kept::Buffer(view)),
-    })
-}
-
-/// A texture view of `resource` as `view` says, written straight into the slot of `at`: the
-/// way for a caller that has the view as Vulkan sees it, with no D3D12 view description. In a
-/// shader-visible heap with descriptor heaps it is encoded from its description, and no Vulkan
-/// view is made or kept; otherwise the resource makes the view once. A view the texture cannot
-/// have is refused, and the slot left as it was.
-///
-/// # Safety
-/// `at` is a handle of a live heap of this crate's.
-pub unsafe fn write_texture(
-    at: D3D12_CPU_DESCRIPTOR_HANDLE,
-    resource: &ID3D12Resource,
-    view: &TexView,
-) -> Result<()> {
-    // SAFETY: the caller's handle.
-    let d = texture(&resource.0, view, unsafe { described(at) })?;
-    // SAFETY: as above.
-    unsafe { write(at, d) };
-    Ok(())
-}
-
-/// A view of bytes `offset..offset + range` of buffer `resource`, written straight into the
-/// slot of `at`: typed as `format`, or raw or structured (`None`); read, or written
-/// (`storage`). As [`write_texture`].
-///
-/// # Safety
-/// As [`write_texture`].
-pub unsafe fn write_buffer(
-    at: D3D12_CPU_DESCRIPTOR_HANDLE,
-    resource: &ID3D12Resource,
-    format: Option<vk::Format>,
-    offset: u64,
-    range: u64,
-    storage: bool,
-) -> Result<()> {
-    let r = &resource.0;
-    let b = r
-        .buffer()
-        .ok_or_else(|| invalid("a buffer view of a texture"))?;
-    let range = range.min(b.size.saturating_sub(offset));
-    let d = match format {
-        // SAFETY: the caller's handle.
-        Some(f) => texel(r, b, f, offset, range, storage, unsafe { described(at) })?,
-        None => Desc::View {
-            view: larp_vk::View::Bytes {
-                buffer: b.raw,
-                address: b.address,
-                offset,
-                range,
-            },
-            uav: storage,
-            kept: None,
-        },
-    };
-    // SAFETY: the caller's handle.
-    unsafe { write(at, d) };
-    Ok(())
-}
-
-fn null_view(uav: bool) -> Desc {
-    Desc::View {
-        view: larp_vk::View::Null,
-        uav,
-        kept: None,
     }
 }

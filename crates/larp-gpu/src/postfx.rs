@@ -433,14 +433,7 @@ pub(crate) fn record(list: &HostList, target: &ID3D12Resource, view: Option<D3D1
     let slot = pass.next.fetch_add(1, Relaxed) % VIEWS;
     let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
-    let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: format,
-        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
-        },
-    };
+    let read = crate::views::tex(format.0 as u32, larp_vk::vk::ImageViewType::TYPE_2D, (0, 1), (0, 1), larp_vk::ViewUse::Sampled);
     let location = |texture| crate::rec::Loc::Sub(texture, 0);
     let [target_there, target_back] = crate::barriers::around(target, FIRST, LAYOUT_RENDER_TARGET, ACCESS_COPY_SOURCE);
     let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
@@ -453,7 +446,7 @@ pub(crate) fn record(list: &HostList, target: &ID3D12Resource, view: Option<D3D1
     // texture, which the list keeps; our heap, root signature and pipeline,
     // live as long as the process; constants of the root signature's count.
     unsafe {
-        host.device.CreateShaderResourceView(&copy, Some(&read), cpu);
+        crate::views::texture(cpu, &copy, &read);
         crate::shows::wrote(cpu, Some(&copy), "as the picture pass's view of its copy of the composite");
         crate::barriers::record_textures(l, &[target_there, copy_there]);
         crate::rec::copy_texture_region(l, location(&copy), [0; 3], location(target), None);
