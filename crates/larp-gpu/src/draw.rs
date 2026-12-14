@@ -16,9 +16,7 @@ use larp_shader::{ResourceType, RootType, UsedResource};
 use crate::askwhy::{Ask, Who};
 use crate::descriptor::View;
 use larp_d3d::RECT;
-use larp_d3d::D3D_PRIMITIVE_TOPOLOGY;
 use larp_d3d::*;
-use larp_d3d::DXGI_FORMAT;
 use larp_d3d::Interface;
 
 use crate::host::HostList;
@@ -2341,8 +2339,6 @@ struct HostFixed {
     depth_bounds: Option<[u32; 2]>,
     /// The targets sent: per render target the host texture (0: a null view) and its record; the depth view's.
     targets: Option<(Vec<(usize, crate::descriptor::RtvRecord)>, Option<(usize, crate::descriptor::RtvRecord)>)>,
-    /// The list's `ID3D12GraphicsCommandList1` for depth bounds, once asked (none: the device has none).
-    list1: Option<Option<ID3D12GraphicsCommandList1>>,
 }
 
 impl HostFixed {
@@ -2354,7 +2350,6 @@ impl HostFixed {
         self.stencil = None;
         self.depth_bounds = None;
         self.targets = None;
-        self.list1 = None;
     }
 
     #[inline]
@@ -2378,8 +2373,7 @@ impl HostFixed {
         let f = self.at(list);
         if Self::send(hostcalls::TOPOLOGY, f.topology == Some(host)) {
             f.topology = Some(host);
-            // SAFETY: an open list.
-            unsafe { list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host)) };
+            crate::rec::topology(&list.list, host as u32);
         }
     }
 
@@ -2433,23 +2427,7 @@ impl HostFixed {
             return;
         }
         f.depth_bounds = Some(bits);
-        if !hostcalls::dedupe() {
-            depth_bounds(list, min, max);
-            return;
-        }
-        // (The list's interface asked once per host list, not at every call.)
-        let l1 = f.list1.get_or_insert_with(|| {
-            crate::host::host()
-                .is_some_and(|h| h.depth_bounds())
-                .then(|| list.list.cast::<ID3D12GraphicsCommandList1>().ok())
-                .flatten()
-        });
-        #[cfg(feature = "diagnostics")]
-        crate::capture::op(std::ptr::from_ref(list) as usize, || format!("DEPTH BOUNDS {min}..{max}"));
-        if let Some(l1) = l1 {
-            // SAFETY: an open list on a device that supports depth bounds.
-            unsafe { l1.OMSetDepthBounds(min, max) };
-        }
+        depth_bounds(list, min, max);
     }
 }
 
@@ -3038,15 +3016,13 @@ impl State {
             Some(host.dsv(texture, record.depth_desc().as_ref()))
         });
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
-        // SAFETY: an open list; the views were just made.
-        unsafe {
-            list.list.OMSetRenderTargets(
-                rtvs.len() as u32,
-                (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
-                false,
-                dsv.as_ref().map(std::ptr::from_ref),
-            )
-        };
+        crate::rec::targets_of(
+            &list.list,
+            rtvs.len() as u32,
+            (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
+            false,
+            dsv.as_ref().map(std::ptr::from_ref),
+        );
         self.scratch.rtvs = rtvs;
     }
 
@@ -3268,8 +3244,7 @@ impl State {
         } else {
             // The title set none: none of ours stays set (the depth target
             // of the pass that draws a twin into its depth plane).
-            // SAFETY: an open list.
-            unsafe { list.list.OMSetRenderTargets(0, None, false, None) };
+            crate::rec::targets_of(&list.list, 0, None, false, None);
         }
         if !self.viewports.is_empty() {
             self.fixed.viewports(list, &self.viewports);
@@ -3502,7 +3477,7 @@ impl State {
             // Whether every slot the layout reads got its host copy (one
             // without is asked again by the next draw).
             let mut whole = true;
-            let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+            let mut views: [Option<(crate::res::Res, u64, u64, u64)>; 32] = [const { None }; 32];
             let mut count = 0;
             for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
                 if slots & 1 << slot == 0 {
@@ -3517,18 +3492,13 @@ impl State {
                     continue;
                 };
                 shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Vertex, u64::from(v.size)));
-                *view = D3D12_VERTEX_BUFFER_VIEW {
-                    BufferLocation: shadow.gpu(v.address),
-                    SizeInBytes: v.size,
-                    StrideInBytes: v.stride,
-                };
+                *view = Some((shadow.buffer.clone(), shadow.in_buffer(v.address), u64::from(v.size), u64::from(v.stride)));
                 self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
             }
-            // SAFETY: an open list; the views name live host buffers.
-            unsafe {
-                if count > 0 {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
-                }
+            if count > 0 {
+                let refs: [Option<(&crate::res::Res, u64, u64, u64)>; 32] =
+                    std::array::from_fn(|i| views[i].as_ref().map(|(r, o, s, st)| (r, *o, *s, *st)));
+                crate::rec::vertex_buffers(l, 0, &refs[..count]);
             }
             if whole {
                 self.input_vertex = Some(vertex_key);
@@ -3542,13 +3512,8 @@ impl State {
                 return false;
             };
             shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Index, u64::from(v.size)));
-            let view = D3D12_INDEX_BUFFER_VIEW {
-                BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size,
-                Format: DXGI_FORMAT(v.format as i32),
-            };
-            // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            // (DXGI_FORMAT_R16_UINT: 16-bit indices)
+            crate::rec::index_buffer(l, (&shadow.buffer, shadow.in_buffer(v.address), v.format == 57));
             self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
             self.input_index = Some(index_key);
         }
@@ -7168,7 +7133,7 @@ impl State {
                 crate::regions::refused(crate::regions::Refused::Rects, from as usize, (rects * 3 * stride) as usize);
                 return false;
             }
-            let Some((gpu, to)) = list.scratch(rects * 6 * stride) else {
+            let Some((buffer, offset, _, to)) = list.scratch_view(rects * 6 * stride) else {
                 return false;
             };
             // A piece's address is not memory: its system copy is read
@@ -7214,13 +7179,7 @@ impl State {
                 let src = unsafe { std::slice::from_raw_parts(from as *const u8, n * 3 * stride) };
                 crate::primitive::expand_rects(src, dst, stride, &elements);
             });
-            let view = D3D12_VERTEX_BUFFER_VIEW {
-                BufferLocation: gpu,
-                SizeInBytes: (rects * 6 * stride as u64) as u32,
-                StrideInBytes: v.stride,
-            };
-            // SAFETY: an open list; the view names live scratch memory.
-            unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
+            crate::rec::vertex_buffers(&list.list, slot, &[Some((&buffer, offset, rects * 6 * u64::from(v.stride), u64::from(v.stride)))]);
         }
         true
     }
@@ -8188,25 +8147,21 @@ impl CastUse {
 
 /// Fixed-function state, straight onto the host list.
 pub(crate) fn viewports(list: &HostList, viewports: &[D3D12_VIEWPORT]) {
-    // SAFETY: an open list.
-    unsafe { list.list.RSSetViewports(viewports) };
+    crate::rec::viewports(&list.list, viewports);
 }
 
 pub(crate) fn scissors(list: &HostList, rects: &[RECT]) {
-    // SAFETY: an open list.
-    unsafe { list.list.RSSetScissorRects(rects) };
+    crate::rec::scissors(&list.list, rects);
 }
 
 pub(crate) fn blend_factor(list: &HostList, factor: Option<&[f32; 4]>) {
-    // SAFETY: an open list.
-    unsafe { list.list.OMSetBlendFactor(factor) };
+    crate::rec::blend_factor(&list.list, factor);
 }
 
 pub(crate) fn stencil_ref(list: &HostList, reference: u32) {
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || format!("STENCIL REF {reference:#x}"));
-    // SAFETY: an open list.
-    unsafe { list.list.OMSetStencilRef(reference) };
+    crate::rec::stencil_ref(&list.list, reference);
 }
 
 pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
@@ -8214,11 +8169,8 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         format!("DEPTH BOUNDS {min}..{max}")
     });
-    if crate::host::host().is_some_and(|h| h.depth_bounds())
-        && let Ok(l1) = list.list.cast::<ID3D12GraphicsCommandList1>()
-    {
-        // SAFETY: an open list on a device that supports depth bounds.
-        unsafe { l1.OMSetDepthBounds(min, max) };
+    if crate::host::host().is_some_and(|h| h.depth_bounds()) {
+        crate::rec::depth_bounds(&list.list, min, max);
     }
 }
 

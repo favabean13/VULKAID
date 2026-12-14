@@ -34,6 +34,7 @@
 //! one-dimensional mesh dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
+use crate::rec::Pass as _;
 use larp_d3d::*;
 
 use crate::host::{HostList, host};
@@ -362,21 +363,16 @@ pub(crate) fn record_check(list: &HostList, (src, src_offset): (&crate::res::Res
     }
     list.note_op(|| "check (ours, the group counts of a record executed as made by its count's bound)".to_owned());
     let constants = [2u32, 12, 1, args_offset, CHECK, tag];
-    // SAFETY: an open list; our root signature and pipeline; the record's
-    // buffer and the list's budget words, live. Nothing is written but the
-    // budget's words 7 and 8, by atomics.
-    unsafe {
-        let l = &list.list;
-        l.SetComputeRootSignature(&c.root);
-        l.SetPipelineState(&c.pso);
-        l.SetComputeRootUnorderedAccessView(4, budget);
-        l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-        l.SetComputeRootShaderResourceView(1, src_gpu);
-        l.SetComputeRootShaderResourceView(2, src_gpu);
-        // Not written in the check mode.
-        l.SetComputeRootUnorderedAccessView(3, budget);
-        l.Dispatch(1, 1, 1);
-    }
+    let l = &list.list;
+    l.root_signature(true, &c.root);
+    l.pipeline(&c.pso);
+    l.root_view(true, 4, budget);
+    l.root_constants(true, 0, &constants[..6], 0);
+    l.root_view(true, 1, src_gpu);
+    l.root_view(true, 2, src_gpu);
+    // Not written in the check mode.
+    l.root_view(true, 3, budget);
+    l.dispatch(1, 1, 1);
     true
 }
 
@@ -484,28 +480,22 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    // SAFETY: an open list; our root signature and pipeline; live source,
-    // count, scratch destination, and budget buffers. `src` and `count` stay
-    // in `COMMON` / `GENERIC_READ` via implicit buffer promotion, and the
-    // scratch destination stays `COMMON`, as the host copies do.
-    unsafe {
-        let mut bound = false;
-        for &(src_gpu, count_gpu, dst_gpu, constants, records) in passes {
-            if records == 0 {
-                continue;
-            }
-            if !bound {
-                l.SetComputeRootSignature(&c.root);
-                l.SetPipelineState(&c.pso);
-                l.SetComputeRootUnorderedAccessView(4, budget);
-                bound = true;
-            }
-            l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-            l.SetComputeRootShaderResourceView(1, src_gpu);
-            l.SetComputeRootShaderResourceView(2, count_gpu);
-            l.SetComputeRootUnorderedAccessView(3, dst_gpu);
-            l.Dispatch(records.div_ceil(64), 1, 1);
+    let mut bound = false;
+    for &(src_gpu, count_gpu, dst_gpu, constants, records) in passes {
+        if records == 0 {
+            continue;
         }
+        if !bound {
+            l.root_signature(true, &c.root);
+            l.pipeline(&c.pso);
+            l.root_view(true, 4, budget);
+            bound = true;
+        }
+        l.root_constants(true, 0, &constants[..6], 0);
+        l.root_view(true, 1, src_gpu);
+        l.root_view(true, 2, count_gpu);
+        l.root_view(true, 3, dst_gpu);
+        l.dispatch(records.div_ceil(64), 1, 1);
     }
 }
 

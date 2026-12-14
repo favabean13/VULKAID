@@ -20,6 +20,7 @@
 //! [`interface`] is a pass of the same shader for any generator given the title's picture without its interface
 //! ([`crate::hudless`]): it puts the interface back, unmoved, over the frames generated from such pictures.
 
+use crate::rec::Pass as _;
 use crate::res::D3d as _;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -510,58 +511,53 @@ impl Context {
 
         let groups = |s: [u32; 2]| (s[0].div_ceil(8), s[1].div_ceil(8));
         let all_uav = crate::rec::Bar::Uav;
-        // SAFETY: an open list; our heap, root signature and pipelines, live for the run; tables written above;
-        // resources that live at least as long as the list (the context's, kept by the caller until its lists have
-        // run; the caller's inputs and pictures, likewise).
-        unsafe {
-            let dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2]| {
-                list.SetPipelineState(&shared.pipelines[pass]);
-                list.SetComputeRoot32BitConstants(0, CONSTANTS, (c as *const Constants).cast(), 0);
-                list.SetComputeRootDescriptorTable(1, table);
-                let (x, y) = groups(size);
-                list.Dispatch(x, y, 1);
-                crate::rec::barrier(&list, std::slice::from_ref(&all_uav));
-            };
-            list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
-            list.SetComputeRootSignature(&shared.root);
-            if !show_b {
-                dispatch(PREP, tables[0], &base, f.render);
-            }
-            for (k, &table) in tables.iter().enumerate() {
-                let mut c = base;
-                c.t = (k + 1) as f32 / (count + 1) as f32;
-                if !show_b {
-                    dispatch(CLEAR, table, &c, f.render);
-                    dispatch(KEYS, table, &c, f.render);
-                    dispatch(SCATTER, table, &c, f.render);
-                    for l in 0..LEVELS {
-                        c.level = l as u32;
-                        dispatch(DOWN, table, &c, self.level_size[l + 1]);
-                    }
-                    for l in (0..LEVELS).rev() {
-                        c.level = l as u32;
-                        dispatch(UP, table, &c, self.level_size[l]);
-                    }
-                    c.level = 0;
-                }
-                dispatch(RESOLVE, table, &c, f.size);
-            }
-            // This frame becomes the frame before.
-            let copy = |from: &crate::res::Res, to: &crate::res::Res| {
-                crate::rec::barrier(&list, &[
-                    transition(from, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                    transition(to, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
-                ]);
-                crate::rec::copy_resource(&list, to, from);
-                crate::rec::barrier(&list, &[
-                    transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                    transition(to, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
-                ]);
-            };
-            copy(f.picture, &history.picture);
-            copy(f.depth, &depth_a);
-            copy(f.vectors, &vectors_a);
+        let dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2]| {
+            list.pipeline(&shared.pipelines[pass]);
+            list.root_constants(true, 0, crate::rec::words(c), 0);
+            list.root_table(true, 1, table.ptr);
+            let (x, y) = groups(size);
+            list.dispatch(x, y, 1);
+            crate::rec::barrier(&list, std::slice::from_ref(&all_uav));
+        };
+        list.heaps(&[&shared.views]);
+        list.root_signature(true, &shared.root);
+        if !show_b {
+            dispatch(PREP, tables[0], &base, f.render);
         }
+        for (k, &table) in tables.iter().enumerate() {
+            let mut c = base;
+            c.t = (k + 1) as f32 / (count + 1) as f32;
+            if !show_b {
+                dispatch(CLEAR, table, &c, f.render);
+                dispatch(KEYS, table, &c, f.render);
+                dispatch(SCATTER, table, &c, f.render);
+                for l in 0..LEVELS {
+                    c.level = l as u32;
+                    dispatch(DOWN, table, &c, self.level_size[l + 1]);
+                }
+                for l in (0..LEVELS).rev() {
+                    c.level = l as u32;
+                    dispatch(UP, table, &c, self.level_size[l]);
+                }
+                c.level = 0;
+            }
+            dispatch(RESOLVE, table, &c, f.size);
+        }
+        // This frame becomes the frame before.
+        let copy = |from: &crate::res::Res, to: &crate::res::Res| {
+            crate::rec::barrier(&list, &[
+                transition(from, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(to, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            crate::rec::copy_resource(&list, to, from);
+            crate::rec::barrier(&list, &[
+                transition(from, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(to, D3D12_RESOURCE_STATE_COPY_DEST, HISTORY_REST),
+            ]);
+        };
+        copy(f.picture, &history.picture);
+        copy(f.depth, &depth_a);
+        copy(f.vectors, &vectors_a);
         history.render = f.render;
         history.vectors_scale = f.vectors_scale;
         history.valid = true;
@@ -623,20 +619,16 @@ pub(crate) fn interface(
         tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
     }
     let all_uav = crate::rec::Bar::Uav;
-    // SAFETY: an open list; our heap, root signature and pipeline, live for the run; tables written above; the
-    // caller's resources live until the list has run.
-    unsafe {
-        // (the generator's writes to the frames finished before they are read here)
-        crate::rec::barrier(&list, std::slice::from_ref(&all_uav));
-        list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
-        list.SetComputeRootSignature(&shared.root);
-        list.SetPipelineState(&shared.pipelines[INTERFACE]);
-        list.SetComputeRoot32BitConstants(0, CONSTANTS, (&constants as *const Constants).cast(), 0);
-        for table in tables {
-            list.SetComputeRootDescriptorTable(1, table);
-            list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
-        }
-        crate::rec::barrier(&list, std::slice::from_ref(&all_uav));
+    // (the generator's writes to the frames finished before they are read here)
+    crate::rec::barrier(&list, std::slice::from_ref(&all_uav));
+    list.heaps(&[&shared.views]);
+    list.root_signature(true, &shared.root);
+    list.pipeline(&shared.pipelines[INTERFACE]);
+    list.root_constants(true, 0, crate::rec::words(&constants), 0);
+    for table in tables {
+        list.root_table(true, 1, table.ptr);
+        list.dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
     }
+    crate::rec::barrier(&list, std::slice::from_ref(&all_uav));
     Ok(())
 }

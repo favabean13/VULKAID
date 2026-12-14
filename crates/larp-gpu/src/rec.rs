@@ -469,6 +469,120 @@ fn rects(rects: Option<&[larp_d3d::RECT]>) -> Vec<larp_vk::vk::Rect2D> {
         .collect()
 }
 
+/// Viewports and scissors a list takes at most (D3D12's).
+const VIEWPORTS: usize = 16;
+/// Render targets, and vertex buffer slots, a list takes at most (D3D12's).
+const TARGETS: usize = 8;
+const SLOTS: usize = 32;
+
+fn rect(r: &larp_d3d::RECT) -> larp_vk::vk::Rect2D {
+    let (x, y) = (r.left.max(0), r.top.max(0));
+    larp_vk::vk::Rect2D {
+        offset: larp_vk::vk::Offset2D { x, y },
+        extent: larp_vk::vk::Extent2D { width: (r.right - x).max(0) as u32, height: (r.bottom - y).max(0) as u32 },
+    }
+}
+
+/// `RSSetViewports`.
+pub(crate) fn viewports(list: &ID3D12GraphicsCommandList, viewports: &[larp_d3d::D3D12_VIEWPORT]) {
+    let mut v = [larp_vk::Viewport::default(); VIEWPORTS];
+    for (to, from) in v.iter_mut().zip(viewports) {
+        *to = larp_vk::Viewport {
+            x: from.TopLeftX,
+            y: from.TopLeftY,
+            width: from.Width,
+            height: from.Height,
+            min_depth: from.MinDepth,
+            max_depth: from.MaxDepth,
+        };
+    }
+    let n = viewports.len().min(VIEWPORTS);
+    list.with_vk(|l| l.set_viewports(&v[..n]));
+}
+
+/// `RSSetScissorRects`.
+pub(crate) fn scissors(list: &ID3D12GraphicsCommandList, rects: &[larp_d3d::RECT]) {
+    let mut r = [larp_vk::vk::Rect2D::default(); VIEWPORTS];
+    for (to, from) in r.iter_mut().zip(rects) {
+        *to = rect(from);
+    }
+    let n = rects.len().min(VIEWPORTS);
+    list.with_vk(|l| l.set_scissors(&r[..n]));
+}
+
+/// `IASetPrimitiveTopology` of a D3D topology.
+pub(crate) fn topology(list: &ID3D12GraphicsCommandList, topology: u32) {
+    if let Some((t, _)) = larp_vk::d3d12::topology(topology) {
+        list.with_vk(|l| l.set_topology(t));
+    }
+}
+
+/// `OMSetBlendFactor` (none: ones).
+pub(crate) fn blend_factor(list: &ID3D12GraphicsCommandList, factor: Option<&[f32; 4]>) {
+    let factor = factor.copied().unwrap_or([1.0; 4]);
+    list.with_vk(|l| l.set_blend_factor(factor));
+}
+
+/// `OMSetStencilRef`.
+pub(crate) fn stencil_ref(list: &ID3D12GraphicsCommandList, reference: u32) {
+    list.with_vk(|l| l.set_stencil_ref(reference));
+}
+
+/// `OMSetDepthBounds`.
+pub(crate) fn depth_bounds(list: &ID3D12GraphicsCommandList, min: f32, max: f32) {
+    list.with_vk(|l| l.set_depth_bounds(min, max));
+}
+
+/// `OMSetRenderTargets`: the views in the slots `targets` (`count` of them; with `single`, a
+/// range from the first) and the depth view in the slot `depth`.
+pub(crate) fn targets_of(
+    list: &ID3D12GraphicsCommandList,
+    count: u32,
+    targets: Option<*const larp_d3d::D3D12_CPU_DESCRIPTOR_HANDLE>,
+    single: bool,
+    depth: Option<*const larp_d3d::D3D12_CPU_DESCRIPTOR_HANDLE>,
+) {
+    let view = |ptr: usize| {
+        // SAFETY: the layer's handles are slots of its live heaps.
+        match unsafe { larp_d3d::descriptor::read(ptr) } {
+            larp_vk::Desc::Target { view, read_only } => Some((view, read_only)),
+            _ => None,
+        }
+    };
+    let mut colors: [Option<std::sync::Arc<larp_vk::ImageView>>; TARGETS] = [const { None }; TARGETS];
+    let mut n = 0;
+    if let Some(t) = targets.filter(|t| !t.is_null()) {
+        n = (count as usize).min(TARGETS);
+        for (i, color) in colors[..n].iter_mut().enumerate() {
+            // SAFETY: the caller's handles: one (a range) or `count`.
+            let ptr = unsafe { if single { (*t).ptr + i * larp_d3d::descriptor::INCREMENT as usize } else { (*t.add(i)).ptr } };
+            *color = view(ptr).map(|v| v.0);
+        }
+    }
+    // SAFETY: the caller's handle.
+    let depth = depth.filter(|d| !d.is_null()).and_then(|d| view(unsafe { (*d).ptr }));
+    let refs: [Option<&larp_vk::ImageView>; TARGETS] = std::array::from_fn(|i| colors[i].as_deref());
+    list.with_vk(|l| l.set_targets(&refs[..n], depth.as_ref().map(|(v, ro)| (&**v, *ro))));
+}
+
+/// `IASetVertexBuffers` from slot `start`: each a buffer, the offset in it, the bytes and the
+/// stride (none: unbound).
+pub(crate) fn vertex_buffers(list: &ID3D12GraphicsCommandList, start: u32, views: &[Option<(&crate::res::Res, u64, u64, u64)>]) {
+    let views = &views[..views.len().min(SLOTS)];
+    let refs: [Option<(&larp_vk::Buffer, u64, u64, u64)>; SLOTS] = std::array::from_fn(|i| {
+        let &(r, o, s, st) = views.get(i)?.as_ref()?;
+        Some((r.buffer()?, o, s, st))
+    });
+    list.with_vk(|l| l.set_vertex_buffers(start, &refs[..views.len()]));
+}
+
+/// `IASetIndexBuffer`: a buffer, the offset in it and whether its indices are 16-bit.
+pub(crate) fn index_buffer(list: &ID3D12GraphicsCommandList, view: (&crate::res::Res, u64, bool)) {
+    let (r, offset, short) = view;
+    let ty = if short { larp_vk::vk::IndexType::UINT16 } else { larp_vk::vk::IndexType::UINT32 };
+    list.with_vk(|l| l.set_index_buffer(r.buffer().map(|b| (b, offset, ty))));
+}
+
 /// `ClearRenderTargetView`: the target in the slot `at` (an integer format's as integers).
 pub(crate) fn clear_target(
     list: &ID3D12GraphicsCommandList,
@@ -521,5 +635,99 @@ pub(crate) fn map(buffer: &crate::res::Res, data: &mut *mut std::ffi::c_void) ->
             Ok(())
         }
         None => Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_0057_u32 as i32))),
+    }
+}
+
+/// The layer's own passes on a host list: root arguments, pipelines, heaps, targets and
+/// fixed-function state, draws and dispatches, each under the list's lock and straight onto
+/// its Vulkan list. (`compute`: the compute bind point, else the graphics one.)
+pub(crate) trait Pass {
+    fn root_signature(&self, compute: bool, root: &larp_d3d::ID3D12RootSignature);
+    fn pipeline(&self, pso: &larp_d3d::ID3D12PipelineState);
+    /// A root CBV, SRV or UAV at GPU address `va`.
+    fn root_view(&self, compute: bool, param: u32, va: u64);
+    /// A root table at GPU handle `handle`.
+    fn root_table(&self, compute: bool, param: u32, handle: u64);
+    fn root_constants(&self, compute: bool, param: u32, values: &[u32], offset: u32);
+    fn heaps(&self, heaps: &[&larp_d3d::ID3D12DescriptorHeap]);
+    fn targets(
+        &self,
+        count: u32,
+        targets: Option<*const larp_d3d::D3D12_CPU_DESCRIPTOR_HANDLE>,
+        single: bool,
+        depth: Option<*const larp_d3d::D3D12_CPU_DESCRIPTOR_HANDLE>,
+    );
+    fn viewports(&self, viewports: &[larp_d3d::D3D12_VIEWPORT]);
+    fn scissors(&self, rects: &[larp_d3d::RECT]);
+    fn topology(&self, topology: u32);
+    fn draw(&self, vertices: u32, instances: u32, first: u32, first_instance: u32);
+    fn dispatch(&self, x: u32, y: u32, z: u32);
+    fn dispatch_mesh(&self, x: u32, y: u32, z: u32);
+}
+
+/// The words of a value made of 32-bit words (root constants).
+pub(crate) fn words<T: Copy>(value: &T) -> &[u32] {
+    const { assert!(size_of::<T>().is_multiple_of(4) && align_of::<T>() >= 4) };
+    // SAFETY: a value of whole, aligned words.
+    unsafe { std::slice::from_raw_parts(std::ptr::from_ref(value).cast(), size_of::<T>() / 4) }
+}
+
+impl Pass for ID3D12GraphicsCommandList {
+    fn root_signature(&self, compute: bool, root: &larp_d3d::ID3D12RootSignature) {
+        self.direct(|d| d.root_signature(compute, root));
+    }
+
+    fn pipeline(&self, pso: &larp_d3d::ID3D12PipelineState) {
+        self.direct(|d| d.pipeline(pso));
+    }
+
+    fn root_view(&self, compute: bool, param: u32, va: u64) {
+        self.direct(|d| d.view(compute, param, va));
+    }
+
+    fn root_table(&self, compute: bool, param: u32, handle: u64) {
+        self.direct(|d| d.table(compute, param, handle));
+    }
+
+    fn root_constants(&self, compute: bool, param: u32, values: &[u32], offset: u32) {
+        self.direct(|d| d.constants(compute, param, values, offset));
+    }
+
+    fn heaps(&self, heaps: &[&larp_d3d::ID3D12DescriptorHeap]) {
+        self.direct(|d| d.heaps(heaps.iter().copied()));
+    }
+
+    fn targets(
+        &self,
+        count: u32,
+        targets: Option<*const larp_d3d::D3D12_CPU_DESCRIPTOR_HANDLE>,
+        single: bool,
+        depth: Option<*const larp_d3d::D3D12_CPU_DESCRIPTOR_HANDLE>,
+    ) {
+        targets_of(self, count, targets, single, depth);
+    }
+
+    fn viewports(&self, v: &[larp_d3d::D3D12_VIEWPORT]) {
+        viewports(self, v);
+    }
+
+    fn scissors(&self, rects: &[larp_d3d::RECT]) {
+        scissors(self, rects);
+    }
+
+    fn topology(&self, t: u32) {
+        topology(self, t);
+    }
+
+    fn draw(&self, vertices: u32, instances: u32, first: u32, first_instance: u32) {
+        self.direct(|d| d.draw(vertices, instances, first, first_instance));
+    }
+
+    fn dispatch(&self, x: u32, y: u32, z: u32) {
+        self.direct(|d| d.dispatch(x, y, z));
+    }
+
+    fn dispatch_mesh(&self, x: u32, y: u32, z: u32) {
+        self.direct(|d| d.dispatch_mesh(x, y, z));
     }
 }

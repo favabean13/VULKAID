@@ -6,6 +6,7 @@
 //! in the timing run every submission is waited for, so CPU and GPU never
 //! overlap there.
 
+use crate::rec::Pass as _;
 use crate::res::D3d as _;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -2629,35 +2630,29 @@ fn record_plane_pass(
             let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
                 ptr: pass.gpu + u64::from(slot * pass.step),
             };
-            // SAFETY: an open list; a slot of our heap; live resources and
-            // objects (the pass's own live as long as the process).
-            unsafe {
-                crate::views::texture(cpu, plane, &view);
-                crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
-                list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-                list.SetGraphicsRootSignature(&root);
-                list.SetPipelineState(&pipeline);
-                list.SetGraphicsRootDescriptorTable(0, gpu);
-                list.OMSetRenderTargets(0, None, false, Some(&target));
-                list.RSSetViewports(&[D3D12_VIEWPORT {
-                    TopLeftX: 0.0,
-                    TopLeftY: 0.0,
-                    Width: width as f32,
-                    Height: height as f32,
-                    MinDepth: 0.0,
-                    MaxDepth: 1.0,
-                }]);
-                list.RSSetScissorRects(&[RECT {
-                    left: 0,
-                    top: 0,
-                    right: width as i32,
-                    bottom: height as i32,
-                }]);
-                list.IASetPrimitiveTopology(
-                    larp_d3d::D3D_PRIMITIVE_TOPOLOGY(4),
-                );
-                list.DrawInstanced(3, 1, 0, 0);
-            }
+            crate::views::texture(cpu, plane, &view);
+            crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
+            list.heaps(&[&pass.views]);
+            list.root_signature(false, &root);
+            list.pipeline(&pipeline);
+            list.root_table(false, 0, gpu.ptr);
+            list.targets(0, None, false, Some(&target));
+            list.viewports(&[D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: width as f32,
+                Height: height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]);
+            list.scissors(&[RECT {
+                left: 0,
+                top: 0,
+                right: width as i32,
+                bottom: height as i32,
+            }]);
+            list.topology(4);
+            list.draw(3, 1, 0, 0);
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -7748,11 +7743,11 @@ impl Host {
                         // hashed again, all of them the first time; the
                         // compare after the lists hashes the declared
                         // pieces and flags those whose hash is another.
-                        list.SetComputeRootSignature(&work.root);
-                        list.SetPipelineState(&work.pso);
-                        list.SetComputeRootShaderResourceView(1, shadow.buffer.address);
-                        list.SetComputeRootUnorderedAccessView(2, before.address);
-                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.address);
+                        list.root_signature(true, &work.root);
+                        list.pipeline(&work.pso);
+                        list.root_view(true, 1, shadow.buffer.address);
+                        list.root_view(true, 2, before.address);
+                        list.root_view(true, 3, work.differs.0.address);
                         let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                             vec![shadow.card_run(0, usize::MAX)]
                         } else {
@@ -7762,8 +7757,8 @@ impl Host {
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                         for run in runs {
                             let constants = [run.first, run.skew, size as u32, run.pieces, 0, 0];
-                            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-                            list.Dispatch(run.pieces, 1, 1);
+                            list.root_constants(true, 0, &constants[..6], 0);
+                            list.dispatch(run.pieces, 1, 1);
                         }
                     }
                     crate::cardzones::layer_close(list);
@@ -7878,19 +7873,19 @@ impl Host {
                     crate::cardzones::layer(list, false, "layer: compare of card copies");
                     // What the submission's shaders wrote, first.
                     crate::rec::barrier(&list, &[crate::rec::Bar::Uav]);
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.address);
+                    list.root_signature(true, &work.root);
+                    list.pipeline(&work.pso);
+                    list.root_view(true, 3, work.differs.0.address);
                     for r in plan.ranges.iter().filter(|r| r.compared) {
                         let Some((_, Some(before), size)) = r.shadow.card_sides() else {
                             continue;
                         };
                         let store = flown;
                         let constants = [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if store { 2 } else { 1 }];
-                        list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.address);
-                        list.SetComputeRootUnorderedAccessView(2, before.address);
-                        list.Dispatch(r.span.pieces, 1, 1);
+                        list.root_constants(true, 0, &constants[..6], 0);
+                        list.root_view(true, 1, r.shadow.buffer.address);
+                        list.root_view(true, 2, before.address);
+                        list.dispatch(r.span.pieces, 1, 1);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
                     // The fetch inside the flight (`inflight_fetch`): behind
@@ -7898,11 +7893,11 @@ impl Host {
                     // to slots in the PC's memory.
                     if flown && let Some(inflight) = &work.inflight {
                         crate::rec::barrier(&list, &[crate::rec::Bar::Uav]);
-                        list.SetComputeRootSignature(&inflight.root);
-                        list.SetPipelineState(&inflight.pso);
-                        list.SetComputeRootUnorderedAccessView(2, work.differs.0.address);
-                        list.SetComputeRootUnorderedAccessView(3, inflight.table.0.address);
-                        list.SetComputeRootUnorderedAccessView(4, inflight.fetched.0.address);
+                        list.root_signature(true, &inflight.root);
+                        list.pipeline(&inflight.pso);
+                        list.root_view(true, 2, work.differs.0.address);
+                        list.root_view(true, 3, inflight.table.0.address);
+                        list.root_view(true, 4, inflight.fetched.0.address);
                         let mut every = true;
                         for r in plan.ranges.iter().filter(|r| r.compared) {
                             let Some((_, Some(_), size)) = r.shadow.card_sides() else {
@@ -7912,9 +7907,9 @@ impl Host {
                             let groups = r.span.pieces.clamp(1, 65535);
                             let constants =
                                 [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, inflight.landed, inflight.fetched.2, groups];
-                            list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
-                            list.SetComputeRootShaderResourceView(1, r.shadow.buffer.address);
-                            list.Dispatch(groups, 1, 1);
+                            list.root_constants(true, 0, &constants[..8], 0);
+                            list.root_view(true, 1, r.shadow.buffer.address);
+                            list.dispatch(groups, 1, 1);
                         }
                         plan.inflight = every;
                         plan.inflight_landed = inflight.landed;

@@ -46,6 +46,7 @@
 //! sample or store) is said once and gives the pass up for the run: the
 //! picture stays as DLSS made it.
 
+use crate::rec::Pass as _;
 use crate::res::D3d as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -388,24 +389,19 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: &c
     #[cfg(feature = "diagnostics")]
     list.note_op(|| "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned());
     let l = &list.list;
-    // SAFETY: an open list; slots of our heap; the output, live, and our
-    // texture, which the list keeps; our heap, root signature and pipeline,
-    // live as long as the process; constants of the root signature's count.
-    unsafe {
-        crate::views::texture(cpu(0), &copy, &read);
-        crate::shows::wrote(cpu(0), Some(&copy), "as NIS's view of its copy of the upscaled picture");
-        crate::views::texture(cpu(1), output, &write);
-        crate::shows::wrote(cpu(1), Some(output), "as NIS's view of the upscaled picture");
-        crate::barriers::record_textures(l, &[output_there, copy_there]);
-        crate::rec::copy_texture_region(l, location(&copy), [0; 3], location(output), None);
-        crate::barriers::record_textures(l, &[output_back, copy_back]);
-        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-        l.SetComputeRootSignature(&pass.root);
-        l.SetPipelineState(pipeline);
-        l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
-        l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
-        l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
-    }
+    crate::views::texture(cpu(0), &copy, &read);
+    crate::shows::wrote(cpu(0), Some(&copy), "as NIS's view of its copy of the upscaled picture");
+    crate::views::texture(cpu(1), output, &write);
+    crate::shows::wrote(cpu(1), Some(output), "as NIS's view of the upscaled picture");
+    crate::barriers::record_textures(l, &[output_there, copy_there]);
+    crate::rec::copy_texture_region(l, location(&copy), [0; 3], location(output), None);
+    crate::barriers::record_textures(l, &[output_back, copy_back]);
+    l.heaps(&[&pass.views]);
+    l.root_signature(true, &pass.root);
+    l.pipeline(pipeline);
+    l.root_constants(true, 0, crate::rec::words(&constants), 0);
+    l.root_table(true, 1, pass.gpu + u64::from(slot * pass.step));
+    l.dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
     list.keep_res(&copy);
     state.after_foreign(list);
     PASSES.fetch_add(1, Relaxed);

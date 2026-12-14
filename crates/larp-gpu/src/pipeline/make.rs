@@ -29,6 +29,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
+use crate::rec::Pass as _;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -1501,10 +1502,10 @@ fn warm_mesh(p: &HostPipeline) {
         let Ok((lease, list)) = opened else { return };
         // SAFETY: an open list of ours that is closed below and never executed; live objects.
         unsafe {
-            list.SetGraphicsRootSignature(&p.root);
-            list.SetPipelineState(&p.pso);
+            list.root_signature(false, &p.root);
+            list.pipeline(&p.pso);
             if let Ok(l6) = list.cast::<larp_d3d::ID3D12GraphicsCommandList6>() {
-                l6.DispatchMesh(1, 1, 1);
+                l6.dispatch_mesh(1, 1, 1);
             }
             let _ = list.Close();
         }

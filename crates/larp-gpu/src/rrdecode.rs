@@ -13,6 +13,7 @@
 //! it against the title's encoding as its pixel shaders do it. Keep the two
 //! alike.
 
+use crate::rec::Pass as _;
 use crate::res::D3d as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -246,12 +247,12 @@ pub(crate) fn record(
         }
         let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         crate::rec::barrier(&l, &outs.map(|o| crate::host::transition(o, READ, uav)));
-        l.SetDescriptorHeaps(&[Some(heap.clone())]);
-        l.SetComputeRootSignature(&pass.root);
-        l.SetPipelineState(&pass.pso);
-        l.SetComputeRoot32BitConstants(0, 2, words.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
-        l.Dispatch(size[0].div_ceil(GROUP), size[1].div_ceil(GROUP), 1);
+        l.heaps(&[&heap]);
+        l.root_signature(true, &pass.root);
+        l.pipeline(&pass.pso);
+        l.root_constants(true, 0, &words[..2], 0);
+        l.root_table(true, 1, heap.GetGPUDescriptorHandleForHeapStart().ptr);
+        l.dispatch(size[0].div_ceil(GROUP), size[1].div_ceil(GROUP), 1);
         crate::rec::barrier(&l, &outs.map(|o| crate::host::transition(o, uav, READ)));
     }
     list.hold(Box::new(outputs.clone()));

@@ -25,6 +25,7 @@
 //! Not read in the title: the blend its own one-plane path uses for the
 //! same picture.
 
+use crate::rec::Pass as _;
 use crate::res::D3d as _;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -398,54 +399,50 @@ fn record_draw(
     let slot = 2 * (pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS);
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
     let target = host.rtv(0, Some(back), None);
-    // SAFETY: an open list; a slot of our heap; live resources and objects
-    // (the pass's own live as long as the process).
-    unsafe {
-        for (i, (plane, viewed)) in std::iter::once(video).chain(ui).enumerate() {
-            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + i as u32) * pass.step) as usize };
-            let view = crate::views::tex(viewed.0 as u32, larp_vk::vk::ImageViewType::TYPE_2D, (0, 1), (0, 1), larp_vk::ViewUse::Sampled);
-            crate::views::texture(cpu, plane, &view);
-            crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
-        }
-        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-        list.SetGraphicsRootSignature(root);
-        list.SetPipelineState(&pipeline);
-        list.SetGraphicsRootDescriptorTable(0, gpu);
-        let hdr = crate::hdr::hdr_active();
-        let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
-        let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
-            2
-        } else if hdr {
-            1
-        } else {
-            0
-        } | (u32::from(paint == Paint::Composite && format == DXGI_FORMAT_R10G10B10A2_UNORM) << 2);
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
-        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        let window_viewport = aspect_viewport(size);
-        let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: size[0] as f32,
-            Height: size[1] as f32,
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        });
-        if blend && fit_ui_aspect(size, video.0) {
-            let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
-            vp.TopLeftX += (vp.Width - width) * 0.5;
-            vp.Width = width;
-        }
-        if !blend && window_viewport.is_some() {
-            crate::rec::clear_target(&list, target, &[0.0, 0.0, 0.0, 1.0], None);
-        }
-        list.OMSetRenderTargets(1, Some(&target), false, None);
-        list.RSSetViewports(&[vp]);
-        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
-        list.IASetPrimitiveTopology(larp_d3d::D3D_PRIMITIVE_TOPOLOGY(4));
-        list.DrawInstanced(3, 1, 0, 0);
+    for (i, (plane, viewed)) in std::iter::once(video).chain(ui).enumerate() {
+        let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + i as u32) * pass.step) as usize };
+        let view = crate::views::tex(viewed.0 as u32, larp_vk::vk::ImageViewType::TYPE_2D, (0, 1), (0, 1), larp_vk::ViewUse::Sampled);
+        crate::views::texture(cpu, plane, &view);
+        crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
     }
+    list.heaps(&[&pass.views]);
+    list.root_signature(false, root);
+    list.pipeline(&pipeline);
+    list.root_table(false, 0, gpu.ptr);
+    let hdr = crate::hdr::hdr_active();
+    let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
+    let paper_white = crate::hdr::paper_white();
+    let flags: u32 = if hdr && blend {
+        2
+    } else if hdr {
+        1
+    } else {
+        0
+    } | (u32::from(paint == Paint::Composite && format == DXGI_FORMAT_R10G10B10A2_UNORM) << 2);
+    let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
+    list.root_constants(false, 1, &constants, 0);
+    let window_viewport = aspect_viewport(size);
+    let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: size[0] as f32,
+        Height: size[1] as f32,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    });
+    if blend && fit_ui_aspect(size, video.0) {
+        let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
+        vp.TopLeftX += (vp.Width - width) * 0.5;
+        vp.Width = width;
+    }
+    if !blend && window_viewport.is_some() {
+        crate::rec::clear_target(&list, target, &[0.0, 0.0, 0.0, 1.0], None);
+    }
+    list.targets(1, Some(&target), false, None);
+    list.viewports(&[vp]);
+    list.scissors(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
+    list.topology(4);
+    list.draw(3, 1, 0, 0);
     true
 }
 

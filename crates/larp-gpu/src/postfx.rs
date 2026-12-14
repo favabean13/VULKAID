@@ -53,6 +53,7 @@
 //! read or draw) is said once and gives the pass up for the run: the
 //! picture stays as the title made it.
 
+use crate::rec::Pass as _;
 use crate::res::D3d as _;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -433,33 +434,28 @@ pub(crate) fn record(list: &HostList, target: &crate::res::Res, view: Option<D3D
     #[cfg(feature = "diagnostics")]
     list.note_op(|| "luma sharpening, vibrance (ours): the composite's target copied, drawn back into it".to_owned());
     let l = &list.list;
-    // SAFETY: an open list; a slot of our heap; the target, live, and our
-    // texture, which the list keeps; our heap, root signature and pipeline,
-    // live as long as the process; constants of the root signature's count.
-    unsafe {
-        crate::views::texture(cpu, &copy, &read);
-        crate::shows::wrote(cpu, Some(&copy), "as the picture pass's view of its copy of the composite");
-        crate::barriers::record_textures(l, &[target_there, copy_there]);
-        crate::rec::copy_texture_region(l, location(&copy), [0; 3], location(target), None);
-        crate::barriers::record_textures(l, &[target_back, copy_back]);
-        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-        l.SetGraphicsRootSignature(&pass.root);
-        l.SetPipelineState(&pipeline);
-        l.SetGraphicsRoot32BitConstants(0, CONSTANTS, constants.as_ptr().cast(), 0);
-        l.SetGraphicsRootDescriptorTable(1, gpu);
-        l.OMSetRenderTargets(1, Some(&rtv), false, None);
-        l.RSSetViewports(&[D3D12_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: width as f32,
-            Height: height as f32,
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        }]);
-        l.RSSetScissorRects(&[RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 }]);
-        l.IASetPrimitiveTopology(larp_d3d::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        l.DrawInstanced(3, 1, 0, 0);
-    }
+    crate::views::texture(cpu, &copy, &read);
+    crate::shows::wrote(cpu, Some(&copy), "as the picture pass's view of its copy of the composite");
+    crate::barriers::record_textures(l, &[target_there, copy_there]);
+    crate::rec::copy_texture_region(l, location(&copy), [0; 3], location(target), None);
+    crate::barriers::record_textures(l, &[target_back, copy_back]);
+    l.heaps(&[&pass.views]);
+    l.root_signature(false, &pass.root);
+    l.pipeline(&pipeline);
+    l.root_constants(false, 0, &constants[..CONSTANTS as usize], 0);
+    l.root_table(false, 1, gpu.ptr);
+    l.targets(1, Some(&rtv), false, None);
+    l.viewports(&[D3D12_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: width as f32,
+        Height: height as f32,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    }]);
+    l.scissors(&[RECT { left: 0, top: 0, right: width as i32, bottom: height as i32 }]);
+    l.topology(larp_d3d::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32);
+    l.draw(3, 1, 0, 0);
     list.keep_res(&copy);
     PASSES.fetch_add(1, Relaxed);
     true

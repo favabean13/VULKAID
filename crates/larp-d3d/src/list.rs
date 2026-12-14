@@ -12,7 +12,6 @@
 
 #![allow(non_snake_case)]
 
-use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
 use larp_vk::vk;
@@ -153,7 +152,6 @@ pub struct List {
     common: Common,
     pub(crate) device: Arc<Device>,
     pub(crate) kind: QueueKind,
-    ty: D3D12_COMMAND_LIST_TYPE,
     pub(crate) rec: Mutex<Rec>,
 }
 
@@ -614,7 +612,6 @@ impl ID3D12Device {
                 common: Common::default(),
                 device: self.0.arc(),
                 kind,
-                ty,
                 rec: Mutex::new(Rec {
                     vk: None,
                     allocator: None,
@@ -814,36 +811,6 @@ impl ID3D12GraphicsCommandList {
         self.0.with_vk(f)
     }
 
-    /// `SetMarker`: a debug label (`metadata` 1: UTF-16 text, 0: 8-bit text; PIX's encoded
-    /// events are not read).
-    pub unsafe fn SetMarker(&self, metadata: u32, data: Option<*const c_void>, size: u32) {
-        // SAFETY: the caller's text of `size` bytes.
-        let Some(text) = (unsafe { marker_text(metadata, data, size) }) else {
-            return;
-        };
-        self.0.record("SetMarker", |rec, _| {
-            rec.vk()?.marker(&text);
-            Ok(())
-        });
-    }
-
-    /// `BeginEvent`: a labelled region, to `EndEvent`.
-    pub unsafe fn BeginEvent(&self, metadata: u32, data: Option<*const c_void>, size: u32) {
-        // SAFETY: as above.
-        let text = unsafe { marker_text(metadata, data, size) }.unwrap_or_default();
-        self.0.record("BeginEvent", |rec, _| {
-            rec.vk()?.begin_event(&text);
-            Ok(())
-        });
-    }
-
-    pub unsafe fn EndEvent(&self) {
-        self.0.record("EndEvent", |rec, _| {
-            rec.vk()?.end_event();
-            Ok(())
-        });
-    }
-
     pub unsafe fn Close(&self) -> Result<()> {
         let mut rec = self.0.rec();
         if !rec.open {
@@ -931,10 +898,6 @@ impl ID3D12GraphicsCommandList {
             }
         }
         Ok(())
-    }
-
-    pub unsafe fn GetType(&self) -> D3D12_COMMAND_LIST_TYPE {
-        self.0.ty
     }
 
     pub unsafe fn ResourceBarrier(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
@@ -1116,32 +1079,8 @@ impl ID3D12GraphicsCommandList {
         self.0.rec().root_constants(false, param, values, offset);
     }
 
-    pub unsafe fn SetComputeRoot32BitConstants(
-        &self,
-        param: u32,
-        count: u32,
-        data: *const std::ffi::c_void,
-        offset: u32,
-    ) {
-        // SAFETY: the caller's `count` values.
-        let values = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), count as usize) };
-        self.0.rec().root_constants(true, param, values, offset);
-    }
-
-    pub unsafe fn SetGraphicsRoot32BitConstant(&self, param: u32, value: u32, offset: u32) {
-        self.0.rec().root_constants(false, param, &[value], offset);
-    }
-
     pub unsafe fn SetComputeRoot32BitConstant(&self, param: u32, value: u32, offset: u32) {
         self.0.rec().root_constants(true, param, &[value], offset);
-    }
-
-    pub unsafe fn SetGraphicsRootDescriptorTable(
-        &self,
-        param: u32,
-        base: D3D12_GPU_DESCRIPTOR_HANDLE,
-    ) {
-        self.0.rec().root_arg(false, param, Some(base.ptr), 0);
     }
 
     pub unsafe fn SetComputeRootDescriptorTable(
@@ -1152,50 +1091,12 @@ impl ID3D12GraphicsCommandList {
         self.0.rec().root_arg(true, param, Some(base.ptr), 0);
     }
 
-    pub unsafe fn SetGraphicsRootConstantBufferView(&self, param: u32, va: u64) {
-        self.0.rec().root_arg(false, param, None, va);
-    }
-
-    pub unsafe fn SetComputeRootConstantBufferView(&self, param: u32, va: u64) {
-        self.0.rec().root_arg(true, param, None, va);
-    }
-
-    pub unsafe fn SetGraphicsRootShaderResourceView(&self, param: u32, va: u64) {
-        self.0.rec().root_arg(false, param, None, va);
-    }
-
     pub unsafe fn SetComputeRootShaderResourceView(&self, param: u32, va: u64) {
         self.0.rec().root_arg(true, param, None, va);
     }
 
-    pub unsafe fn SetGraphicsRootUnorderedAccessView(&self, param: u32, va: u64) {
-        self.0.rec().root_arg(false, param, None, va);
-    }
-
     pub unsafe fn SetComputeRootUnorderedAccessView(&self, param: u32, va: u64) {
         self.0.rec().root_arg(true, param, None, va);
-    }
-
-    pub unsafe fn IASetIndexBuffer(&self, view: Option<*const D3D12_INDEX_BUFFER_VIEW>) {
-        self.0.record("IASetIndexBuffer", |rec, device| {
-            // SAFETY: the caller's view.
-            let Some(v) = view.and_then(|v| unsafe { v.as_ref() }) else {
-                rec.vk()?.set_index_buffer(None);
-                return Ok(());
-            };
-            let ty = if v.Format.0 == 57 {
-                vk::IndexType::UINT16
-            } else {
-                vk::IndexType::UINT32
-            };
-            let found = rec.buffer_at(device, v.BufferLocation);
-            let l = rec.vk()?;
-            match &found {
-                Some((r, offset)) => l.set_index_buffer(r.buffer().map(|b| (b, *offset, ty))),
-                None => l.set_index_buffer(None),
-            }
-            Ok(())
-        });
     }
 
     pub unsafe fn IASetVertexBuffers(
@@ -1278,28 +1179,6 @@ impl ID3D12GraphicsCommandList {
         });
     }
 
-    pub unsafe fn OMSetBlendFactor(&self, factor: Option<&[f32; 4]>) {
-        self.0.record("OMSetBlendFactor", |rec, _| {
-            rec.vk()?
-                .set_blend_factor(factor.copied().unwrap_or([1.0; 4]));
-            Ok(())
-        });
-    }
-
-    pub unsafe fn OMSetStencilRef(&self, reference: u32) {
-        self.0.record("OMSetStencilRef", |rec, _| {
-            rec.vk()?.set_stencil_ref(reference);
-            Ok(())
-        });
-    }
-
-    pub unsafe fn OMSetDepthBounds(&self, min: f32, max: f32) {
-        self.0.record("OMSetDepthBounds", |rec, _| {
-            rec.vk()?.set_depth_bounds(min, max);
-            Ok(())
-        });
-    }
-
     pub unsafe fn RSSetViewports(&self, viewports: &[D3D12_VIEWPORT]) {
         self.0.record("RSSetViewports", |rec, _| {
             let n = viewports.len().min(VIEWPORTS);
@@ -1355,31 +1234,6 @@ impl ID3D12GraphicsCommandList {
         });
     }
 
-    pub unsafe fn ClearDepthStencilView(
-        &self,
-        view: D3D12_CPU_DESCRIPTOR_HANDLE,
-        flags: D3D12_CLEAR_FLAGS,
-        depth: f32,
-        stencil: u8,
-        rects: Option<&[RECT]>,
-    ) {
-        self.0.record("ClearDepthStencilView", |rec, _| {
-            // SAFETY: a handle of a live heap.
-            let Desc::Target { view, .. } = (unsafe { descriptor::read(view.ptr) }) else {
-                return Err(invalid("not a depth-stencil view"));
-            };
-            let f = flags.0;
-            let r: Vec<vk::Rect2D> = rects.unwrap_or(&[]).iter().map(rect).collect();
-            rec.vk()?.clear_depth(
-                &view,
-                (f & 1 != 0).then_some(depth),
-                (f & 2 != 0).then_some(stencil),
-                &r,
-            );
-            Ok(())
-        });
-    }
-
     pub unsafe fn DrawInstanced(
         &self,
         vertices: u32,
@@ -1396,73 +1250,12 @@ impl ID3D12GraphicsCommandList {
         });
     }
 
-    pub unsafe fn DrawIndexedInstanced(
-        &self,
-        indices: u32,
-        instances: u32,
-        first_index: u32,
-        base_vertex: i32,
-        first_instance: u32,
-    ) {
-        self.0.record("DrawIndexedInstanced", |rec, device| {
-            if rec.flush(device, false)? {
-                rec.vk()?.draw_indexed(
-                    indices,
-                    instances,
-                    first_index,
-                    base_vertex,
-                    first_instance,
-                );
-            }
-            Ok(())
-        });
-    }
-
     pub unsafe fn Dispatch(&self, x: u32, y: u32, z: u32) {
         self.0.record("Dispatch", |rec, device| {
             if rec.flush(device, true)? {
                 rec.vk()?.dispatch(x, y, z);
             }
             Ok(())
-        });
-    }
-
-    pub unsafe fn DispatchMesh(&self, x: u32, y: u32, z: u32) {
-        self.0.record("DispatchMesh", |rec, device| {
-            if rec.flush(device, false)? {
-                rec.vk()?.draw_mesh(x, y, z);
-            }
-            Ok(())
-        });
-    }
-
-    pub unsafe fn ExecuteIndirect<
-        P0: Param<ID3D12CommandSignature>,
-        P2: Param<ID3D12Resource>,
-        P4: Param<ID3D12Resource>,
-    >(
-        &self,
-        signature: P0,
-        max: u32,
-        arguments: P2,
-        offset: u64,
-        count: P4,
-        count_offset: u64,
-    ) {
-        self.0.record("ExecuteIndirect", |rec, device| {
-            let s = signature
-                .param()
-                .ok_or_else(|| invalid("no command signature"))?;
-            let a = arguments.param().ok_or_else(|| invalid("no arguments"))?;
-            rec.indirect(
-                device,
-                s,
-                max,
-                a.native(),
-                offset,
-                count.param().map(|c| &**c.native()),
-                count_offset,
-            )
         });
     }
 
@@ -1484,25 +1277,6 @@ impl ID3D12GraphicsCommandList {
             rec.vk()?
                 .copy_buffer(to, to_offset, from, from_offset, bytes);
             Ok(())
-        });
-    }
-
-    pub unsafe fn CopyResource<P0: Param<ID3D12Resource>, P1: Param<ID3D12Resource>>(
-        &self,
-        to: P0,
-        from: P1,
-    ) {
-        self.0.record("CopyResource", |rec, device| {
-            let (to, from) = (res(&to)?, res(&from)?);
-            let l = rec.vk()?;
-            match (to.buffer(), from.buffer(), to.texture(), from.texture()) {
-                (Some(t), Some(f), ..) => {
-                    l.copy_buffer(t, 0, f, 0, t.size.min(f.size));
-                    Ok(())
-                }
-                (_, _, Some(t), Some(f)) => device.check(l.copy_resource(t, f)),
-                _ => Err(invalid("a copy between a buffer and a texture")),
-            }
         });
     }
 
@@ -1576,236 +1350,6 @@ impl ID3D12GraphicsCommandList {
             }
         });
     }
-
-    pub unsafe fn ResolveSubresource<P0: Param<ID3D12Resource>, P2: Param<ID3D12Resource>>(
-        &self,
-        to: P0,
-        to_sub: u32,
-        from: P2,
-        from_sub: u32,
-        format: DXGI_FORMAT,
-    ) {
-        self.0.record("ResolveSubresource", |rec, device| {
-            resolve(
-                rec,
-                device,
-                res(&to)?,
-                to_sub,
-                res(&from)?,
-                from_sub,
-                format,
-                None,
-            )
-        });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn ResolveSubresourceRegion<P0: Param<ID3D12Resource>, P4: Param<ID3D12Resource>>(
-        &self,
-        to: P0,
-        to_sub: u32,
-        x: u32,
-        y: u32,
-        from: P4,
-        from_sub: u32,
-        src_rect: Option<*const RECT>,
-        format: DXGI_FORMAT,
-        _mode: D3D12_RESOLVE_MODE,
-    ) {
-        self.0.record("ResolveSubresourceRegion", |rec, device| {
-            // SAFETY: the caller's rectangle.
-            let r = src_rect.and_then(|r| unsafe { r.as_ref() }).map(rect);
-            if r.is_some_and(|r| r.offset.x != x as i32 || r.offset.y != y as i32)
-                || (r.is_none() && (x, y) != (0, 0))
-            {
-                tracing::warn!("a resolve to another place than its source's: resolved in place");
-            }
-            resolve(
-                rec,
-                device,
-                res(&to)?,
-                to_sub,
-                res(&from)?,
-                from_sub,
-                format,
-                r,
-            )
-        });
-    }
-
-    pub unsafe fn BeginQuery<P0: Param<ID3D12QueryHeap>>(
-        &self,
-        heap: P0,
-        _ty: D3D12_QUERY_TYPE,
-        index: u32,
-    ) {
-        self.0.record("BeginQuery", |rec, _| {
-            let h = heap.param().ok_or_else(|| invalid("no query heap"))?;
-            rec.vk()?.begin_query(&h.0.vk, index);
-            Ok(())
-        });
-    }
-
-    pub unsafe fn EndQuery<P0: Param<ID3D12QueryHeap>>(
-        &self,
-        heap: P0,
-        _ty: D3D12_QUERY_TYPE,
-        index: u32,
-    ) {
-        self.0.record("EndQuery", |rec, _| {
-            let h = heap.param().ok_or_else(|| invalid("no query heap"))?;
-            rec.vk()?.end_query(&h.0.vk, index);
-            Ok(())
-        });
-    }
-
-    pub unsafe fn ResolveQueryData<P0: Param<ID3D12QueryHeap>, P4: Param<ID3D12Resource>>(
-        &self,
-        heap: P0,
-        _ty: D3D12_QUERY_TYPE,
-        first: u32,
-        count: u32,
-        to: P4,
-        offset: u64,
-    ) {
-        self.0.record("ResolveQueryData", |rec, _| {
-            let h = heap.param().ok_or_else(|| invalid("no query heap"))?;
-            let b = res(&to)?
-                .buffer()
-                .ok_or_else(|| invalid("query data into a texture"))?;
-            rec.vk()?.resolve_queries(&h.0.vk, first, count, b, offset);
-            Ok(())
-        });
-    }
-
-    pub unsafe fn BuildRaytracingAccelerationStructure(
-        &self,
-        desc: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
-        postbuild: Option<&[D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC]>,
-    ) {
-        self.0
-            .record("BuildRaytracingAccelerationStructure", |rec, device| {
-                // SAFETY: the caller's description.
-                let d = unsafe { desc.as_ref() }.ok_or_else(|| invalid("no description"))?;
-                let level = if d.Inputs.Type.0 == 0 {
-                    larp_vk::Level::Top
-                } else {
-                    larp_vk::Level::Bottom
-                };
-                let at = |rec: &mut Rec, va: u64| {
-                    rec.buffer_at(device, va)
-                        .ok_or_else(|| invalid("no buffer at a structure's address"))
-                };
-                let (dest, offset) = at(rec, d.DestAccelerationStructureData)?;
-                let to = device.check(dest.structure(offset, level))?;
-                let from = if d.SourceAccelerationStructureData != 0 {
-                    let (r, o) = at(rec, d.SourceAccelerationStructureData)?;
-                    Some(device.check(r.structure(o, level))?)
-                } else {
-                    None
-                };
-                let mut compacted = None;
-                for p in postbuild.unwrap_or(&[]) {
-                    if p.InfoType.0 == 0 {
-                        compacted = Some(at(rec, p.DestBuffer)?);
-                    } else {
-                        tracing::warn!(
-                            ty = p.InfoType.0,
-                            "ray-tracing postbuild information: left out"
-                        );
-                    }
-                }
-                let mut geometries = Vec::new();
-                // SAFETY: the caller's description.
-                let inputs = unsafe { build_inputs(&d.Inputs, &mut geometries) };
-                let compacted = compacted
-                    .as_ref()
-                    .and_then(|(r, o)| Some((r.buffer()?, *o)));
-                let scratch = d.ScratchAccelerationStructureData;
-                device.check(rec.vk()?.build_structure(
-                    &to,
-                    &inputs,
-                    from.as_deref(),
-                    scratch,
-                    compacted,
-                ))
-            });
-    }
-
-    pub unsafe fn CopyRaytracingAccelerationStructure(
-        &self,
-        to: u64,
-        from: u64,
-        mode: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE,
-    ) {
-        self.0
-            .record("CopyRaytracingAccelerationStructure", |rec, device| {
-                let mode = match mode.0 {
-                    0 => larp_vk::CopyMode::Clone,
-                    1 => larp_vk::CopyMode::Compact,
-                    m => return Err(invalid(format!("structure copy mode {m}"))),
-                };
-                let (fr, fo) = rec
-                    .buffer_at(device, from)
-                    .ok_or_else(|| invalid("no source structure"))?;
-                let source = fr
-                    .existing_structure(fo)
-                    .ok_or_else(|| invalid("a copy of a structure never built"))?;
-                let (tr, to_offset) = rec
-                    .buffer_at(device, to)
-                    .ok_or_else(|| invalid("no buffer for the copy"))?;
-                let dest = device.check(tr.structure(to_offset, source.level))?;
-                device.check(rec.vk()?.copy_structure(&dest, &source, mode))
-            });
-    }
-
-    pub unsafe fn WriteBufferImmediate(
-        &self,
-        count: u32,
-        params: *const D3D12_WRITEBUFFERIMMEDIATE_PARAMETER,
-        _modes: Option<*const D3D12_WRITEBUFFERIMMEDIATE_MODE>,
-    ) {
-        self.0.record("WriteBufferImmediate", |rec, device| {
-            // SAFETY: the caller's `count` parameters.
-            let params = unsafe { std::slice::from_raw_parts(params, count as usize) };
-            let found: Vec<_> = params
-                .iter()
-                .filter_map(|p| rec.buffer_at(device, p.Dest).map(|(r, o)| (r, o, p.Value)))
-                .collect();
-            let writes: Vec<_> = found
-                .iter()
-                .filter_map(|(r, o, v)| Some((r.buffer()?, *o, *v)))
-                .collect();
-            device.check(rec.vk()?.write_immediate(&writes))
-        });
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve(
-    rec: &mut Rec,
-    device: &Device,
-    to: &Shared<Resource>,
-    to_sub: u32,
-    from: &Shared<Resource>,
-    from_sub: u32,
-    format: DXGI_FORMAT,
-    region: Option<vk::Rect2D>,
-) -> Result<()> {
-    let (tt, ft) = (to.texture(), from.texture());
-    let (Some(tt), Some(ft)) = (tt, ft) else {
-        return Err(invalid("a resolve of buffers"));
-    };
-    let (mip, layer, _) = subresource(to, to_sub);
-    let (_, from_layer, _) = subresource(from, from_sub);
-    let d = format.0 as u32;
-    let format = larp_vk::format::resource(d)
-        .and_then(|i| larp_vk::format::view(d, i))
-        .map_or(tt.desc().format, |v| v.format);
-    device.check(
-        rec.vk()?
-            .resolve(tt, (mip, layer), ft, from_layer, format, region),
-    )
 }
 
 /// D3D12's most vertex buffer slots, render targets, and viewports or scissors: the state
@@ -1824,29 +1368,6 @@ fn rect(r: &RECT) -> vk::Rect2D {
             width: (r.right - x).max(0) as u32,
             height: (r.bottom - y).max(0) as u32,
         },
-    }
-}
-
-/// A marker's text: UTF-16 (`metadata` 1) or 8-bit (0), up to its NUL.
-///
-/// # Safety
-/// `data` holds `size` bytes.
-unsafe fn marker_text(metadata: u32, data: Option<*const c_void>, size: u32) -> Option<String> {
-    let data = data.filter(|d| !d.is_null())?;
-    match metadata {
-        1 => {
-            // SAFETY: the caller's.
-            let w = unsafe { std::slice::from_raw_parts(data.cast::<u16>(), size as usize / 2) };
-            let end = w.iter().position(|&c| c == 0).unwrap_or(w.len());
-            Some(String::from_utf16_lossy(&w[..end]))
-        }
-        0 => {
-            // SAFETY: the caller's.
-            let b = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), size as usize) };
-            let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-            Some(String::from_utf8_lossy(&b[..end]).into_owned())
-        }
-        _ => None,
     }
 }
 

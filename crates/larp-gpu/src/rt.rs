@@ -95,6 +95,7 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
+use crate::rec::Pass as _;
 use crate::res::D3d as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2279,14 +2280,10 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             copies.copy.bind(l);
             let quads = (f.len / 16) as u32;
             let groups = quads.div_ceil(64).clamp(1, MOST_GROUPS);
-            // SAFETY: an open list; the pool lives as long as the process, both ranges while
-            // the list holds them.
-            unsafe {
-                let constants = [f.at as u32, r.at as u32, quads, groups * 64];
-                l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                l.list.SetComputeRootUnorderedAccessView(1, copies.gpu);
-                l.list.Dispatch(groups, 1, 1);
-            }
+            let constants = [f.at as u32, r.at as u32, quads, groups * 64];
+            l.list.root_constants(true, 0, &constants[..4], 0);
+            l.list.root_view(true, 1, copies.gpu);
+            l.list.dispatch(groups, 1, 1);
             l.hold(Box::new([f.clone(), r.clone()]));
             state.host_compute_lost();
             POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
@@ -2964,15 +2961,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         for job in &mut jobs {
             for &(g, (source, bias), triangles, swap) in &job.decodes {
-                // SAFETY: an open list, live buffers (the copy is held by the list).
-                unsafe {
-                    let constants = [triangles, u32::from(swap), bias as u32, 0];
-                    l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                    l.list.SetComputeRootShaderResourceView(1, source);
-                    l.list.SetComputeRootUnorderedAccessView(2, base + at);
-                    l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
-                    job.geometries[g].Anonymous.Triangles.IndexBuffer = base + at;
-                }
+                let constants = [triangles, u32::from(swap), bias as u32, 0];
+                l.list.root_constants(true, 0, &constants[..4], 0);
+                l.list.root_view(true, 1, source);
+                l.list.root_view(true, 2, base + at);
+                l.list.dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
+                job.geometries[g].Anonymous.Triangles.IndexBuffer = base + at;
                 at += decoded_indices(triangles);
                 C[C_DECODED].fetch_add(1, Ordering::Relaxed);
             }
@@ -2982,15 +2976,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         for job in &mut jobs {
             for &(g, (source, bias), vertices, stride) in &job.positions {
-                // SAFETY: an open list, live buffers (the copy is held by the list).
-                unsafe {
-                    let constants = [vertices, stride, bias as u32, 0];
-                    l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                    l.list.SetComputeRootShaderResourceView(1, source);
-                    l.list.SetComputeRootUnorderedAccessView(2, base + at);
-                    l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
-                    job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = base + at;
-                }
+                let constants = [vertices, stride, bias as u32, 0];
+                l.list.root_constants(true, 0, &constants[..4], 0);
+                l.list.root_view(true, 1, source);
+                l.list.root_view(true, 2, base + at);
+                l.list.dispatch(vertices.div_ceil(64).max(1), 1, 1);
+                job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = base + at;
                 at += (u64::from(vertices) * 12).next_multiple_of(256);
                 C[C_POSITIONS].fetch_add(1, Ordering::Relaxed);
                 C[C_POSITION_VERTICES].fetch_add(u64::from(vertices), Ordering::Relaxed);
@@ -3042,24 +3033,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         #[cfg(feature = "diagnostics")]
         count_instances(&job.described, table, offsets);
         let array_gpu = ready.copies.gpu + array.at;
-        // SAFETY: an open list, live buffers.
-        unsafe {
-            let constants = [job.count, (table.len() / 2) as u32, bias, 0];
-            l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-            l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
-            l.list.SetComputeRootShaderResourceView(2, table_gpu);
-            l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
-            l.list.SetComputeRootUnorderedAccessView(4, out.address);
-            l.list.SetComputeRootUnorderedAccessView(
-                5,
-                ready.counts.address + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
-            );
-            l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
-            // The array may be written again in place: after any dispatch on this list that
-            // read it.
-            crate::rec::barrier(&l.list, &[crate::rec::Bar::Uav]);
-            l.list.Dispatch(job.count.div_ceil(64), 1, 1);
-        }
+        let constants = [job.count, (table.len() / 2) as u32, bias, 0];
+        l.list.root_constants(true, 0, &constants[..4], 0);
+        l.list.root_view(true, 1, source - u64::from(bias));
+        l.list.root_view(true, 2, table_gpu);
+        l.list.root_view(true, 3, offsets_gpu);
+        l.list.root_view(true, 4, out.address);
+        l.list.root_view(true, 5, ready.counts.address + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4);
+        l.list.root_view(true, 6, array_gpu);
+        // The array may be written again in place: after any dispatch on this list that
+        // read it.
+        crate::rec::barrier(&l.list, &[crate::rec::Bar::Uav]);
+        l.list.dispatch(job.count.div_ceil(64), 1, 1);
         l.keep_res(&ready.counts);
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
@@ -3576,16 +3561,12 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: &[(usize, A
                 0,
                 0,
             ];
-            // SAFETY: an open list; the inputs live while the list holds them (their copies, the
-            // call's decode buffer), the pool as long as the process.
-            unsafe {
-                l.list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
-                l.list.SetComputeRootShaderResourceView(1, vb);
-                l.list.SetComputeRootShaderResourceView(2, ib);
-                l.list.SetComputeRootShaderResourceView(3, tf);
-                l.list.SetComputeRootUnorderedAccessView(4, copies.gpu + range.at);
-                l.list.Dispatch(groups, 1, 1);
-            }
+            l.list.root_constants(true, 0, &constants, 0);
+            l.list.root_view(true, 1, vb);
+            l.list.root_view(true, 2, ib);
+            l.list.root_view(true, 3, tf);
+            l.list.root_view(true, 4, copies.gpu + range.at);
+            l.list.dispatch(groups, 1, 1);
             first += triangles;
         }
         l.hold(Box::new(range.clone()));
@@ -3646,11 +3627,8 @@ struct Pass {
 
 impl Pass {
     fn bind(&self, l: &HostList) {
-        // SAFETY: an open list; the objects live as long as the process.
-        unsafe {
-            l.list.SetComputeRootSignature(&self.root);
-            l.list.SetPipelineState(&self.pso);
-        }
+        l.list.root_signature(true, &self.root);
+        l.list.pipeline(&self.pso);
     }
 }
 
