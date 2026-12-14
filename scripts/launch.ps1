@@ -7,12 +7,14 @@
 # `series-s-debug.cmd -TextMenu`) draws the F9 panel and the F10 menu as text panels, not with ImGui.
 # series-s-capture.cmd passes -Capture: bandaid-capture.exe (built with diagnostics) runs instead, and
 # saves pictures of the frames to logs\capture; F5 in the world saves every target of one frame.
+# -Shaders <hash>,... saves those shaders' code; -DrawBytes <hash>,... (with -Capture) the bytes those
+# programs read in the frame F5 saves.
 #
 # The game's program is read from game-dir.txt (configure.cmd writes it), the rest from options.ini,
 # both in this folder, at each launch. The log is logs\play.log here (written anew at each launch).
 # The shader cache and the game's saves and settings go where options.ini says: by default larp's
 # own folders (%LOCALAPPDATA%\larp\cache and \data), so a cache larp made is used as it is.
-param([switch]$Intro, [switch]$SeriesS, [switch]$Diagnostics, [switch]$Validation, [switch]$TextMenu, [switch]$Profile, [switch]$Capture)
+param([switch]$Intro, [switch]$SeriesS, [switch]$Diagnostics, [switch]$Validation, [switch]$TextMenu, [switch]$Profile, [switch]$Capture, [string]$Shaders, [string]$DrawBytes)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $PSScriptRoot
 # A release keeps bandaid.exe beside this script (bin\); a source tree builds it into target\release.
@@ -168,6 +170,23 @@ if ($Capture) {
     $env:LARP_CAPTURE = $captureDir
     $env:LARP_CAPTURE_WORLD = '1'
     Write-Host "capture: on, to $captureDir; press F5 in the world to save every target of a frame"
+}
+# -Shaders <hash>[,...]: those shaders as the game gave them and as translated, to logs\shaders
+# (logs\capture\shaders with -Capture), for a bug report about them.
+if ($Shaders) {
+    $shaderDir = Join-Path $here $(if ($Capture) { 'logs\capture\shaders' } else { 'logs\shaders' })
+    if (Test-Path $shaderDir) { Remove-Item -Recurse -Force $shaderDir }
+    New-Item -ItemType Directory -Force $shaderDir | Out-Null
+    $env:LARP_SHADER_SAVE = $shaderDir
+    $env:LARP_SHADER_SAVE_HASHES = $Shaders
+    Write-Host "shaders: $Shaders saved to $shaderDir"
+}
+# -DrawBytes <hash>[,...] (with -Capture): in the frame F5 saves, the bytes each draw or dispatch of
+# those programs reads from its buffers, to frame-<n>-bytes.txt.
+if ($DrawBytes) {
+    if (-not $Capture) { throw '-DrawBytes goes with -Capture (series-s-capture.cmd)' }
+    $env:LARP_DUMP_DRAW_BYTES = $DrawBytes
+    Write-Host "draw bytes: $DrawBytes in the frame F5 saves"
 }
 # -TextMenu: the F9 panel and the F10 menu drawn as the layer's text panels, not with Dear ImGui.
 if ($TextMenu) {

@@ -119,6 +119,21 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .clone()
 }
 
+/// Whether `LARP_SHADER_SAVE` keeps the shader of `hash`: every shader, or with
+/// `LARP_SHADER_SAVE_HASHES` those whose hash starts with one of its prefixes.
+fn saved_hash(hash: &str) -> bool {
+    static ONLY: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let only = ONLY.get_or_init(|| {
+        std::env::var("LARP_SHADER_SAVE_HASHES")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect()
+    });
+    only.is_empty() || only.iter().any(|h| hash.starts_with(h.as_str()))
+}
+
 /// A translated shader and the console resources its code reads.
 pub(crate) struct Translated {
     pub(crate) host: larp_shader::emit::HostShader,
@@ -165,8 +180,11 @@ impl Shader {
                     without = true;
                 }
                 // `LARP_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
-                // translated (`.spv`), by the hash crash reports name it with
-                if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
+                // translated (`.spv`), by the hash crash reports name it with; with
+                // `LARP_SHADER_SAVE_HASHES=<prefix>[,...]`, only the shaders whose hash starts so
+                if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE")
+                    && saved_hash(&self.hash)
+                {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
