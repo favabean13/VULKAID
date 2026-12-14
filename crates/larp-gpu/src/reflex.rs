@@ -40,7 +40,7 @@
 //! simulation whose number no present takes.
 //!
 //! The calls are `VK_NV_low_latency2`'s on the swap chain, through
-//! `larp_d3d::latency` (NVAPI's D3D calls in Vulkan's terms). A present
+//! `larp_vk::reflex` (NVAPI's D3D calls in Vulkan's terms). A present
 //! carries the frame of the last present-start marker; the number 0 is none,
 //! and the presents' numbers must rise. Numbers from one counter, first
 //! marked at their ticks and presented in the ticks' order, meet that; where
@@ -60,7 +60,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
-use larp_d3d::latency;
+use larp_vk::reflex as latency;
 use larp_vk::{LatencyMarker, LowLatency};
 
 /// `NV_LATENCY_MARKER_TYPE` (Streamline's numbers).
@@ -187,7 +187,7 @@ fn give(wanted: u8) {
     let host = crate::host::host();
     let active = match host {
         Some(host) => {
-            let given = latency::set_sleep_mode(&host.device, LowLatency { on, boost, minimum_interval_us: 0 });
+            let given = latency::set_sleep_mode(host.device.vk(), LowLatency { on, boost, minimum_interval_us: 0 });
             match (given, on) {
                 (false, true) => {
                     tracing::info!("Reflex: not available: the card's driver has no low latency mode (VK_NV_low_latency2)");

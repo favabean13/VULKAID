@@ -12294,27 +12294,8 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
-/// Whether the swap chain was made to present without waiting for the
-/// screen's refresh and with tearing allowed (the system says it can:
-/// `DXGI_FEATURE_PRESENT_ALLOW_TEARING`). A present that names it goes to the
-/// screen when it is made, which a screen of variable refresh follows
-/// (G-SYNC, FreeSync); one that does not is held to the fixed refresh, in a
-/// window as on the whole screen. Set where the swap chain is made.
-static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// The swap chain's flags, at its making and at every resize (which must
-/// name them again).
-fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
-    if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
-}
-
-/// The flags of a present at interval 0 ([`TEARING`]).
-pub(crate) fn present_flags() -> DXGI_PRESENT {
-    if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
-}
-
 struct Presenter {
-    swap_chain: IDXGISwapChain3,
+    swap_chain: std::sync::Arc<larp_vk::Presenter>,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -12955,11 +12936,8 @@ impl Host {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
-            // SAFETY: no back buffer is held; every submission was waited for.
-            let resized = unsafe {
-                p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, swap_chain_flags())
-            };
+            // No back buffer is held; every submission was waited for.
+            let resized = p.swap_chain.resize(BUFFERS, width, height, format.0 as u32, None);
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
@@ -12987,142 +12965,134 @@ impl Host {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
-        // SAFETY: our swap chain, list and a live source texture.
-        unsafe {
-            let index = p.swap_chain.GetCurrentBackBufferIndex();
-            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index).map(|b| b.native().clone()) else {
-                return None;
-            };
-            // Sent ahead ([`late`]) unless the frame is to be
-            // read back at once (a saved or listed frame): then a list of
-            // its own, one whose last flight has finished or a new one.
-            let mut air = 0;
-            let slot = if late() && !read_now {
-                let finished = FINISHED.load(Ordering::Acquire);
-                air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
-                p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
-                    let list = self.new_list().ok()?;
-                    list.close();
-                    p.ahead.push((list, 0));
-                    Some(p.ahead.len() - 1)
-                })
-            } else {
-                None
-            };
-            let copy = match slot {
-                Some(i) => &p.ahead[i].0,
-                None => &p.copy,
-            };
-            copy.reset();
-            let list = &copy.list;
-            // Its card time under its own name; it goes with the
-            // submission made of it below (`crate::cardzones::layer`).
-            crate::cardzones::layer(list, false, "layer: the present's copy");
-            let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
-            let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
-            for plane in &over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
-                read.extend(there);
-                unread.extend(from);
-            }
-            crate::barriers::record_textures(list, &read);
-            // The picture: the first plane, then the others over it. With
-            // planes drawn, a saved frame is read from the picture.
-            let drawn = !whole || !over.is_empty();
-            let mut state = D3D12_RESOURCE_STATE_PRESENT;
-            let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
-                crate::rec::barrier(&list, &[transition(&back, *state, next)]);
-                *state = next;
-            };
-            if whole {
-                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                crate::rec::copy_resource(&list, &back, texture);
-            }
-            if drawn {
-                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                // `LARP_PLANE_COMPOSITE=1`: the scene and one interface plane in one draw.
-                let composed = !whole
-                    && match &over[..] {
-                        [(ui, viewed, _, _)] => crate::planes::record_composite(
-                            self, list, &back, [width, height], format, (texture, format), (&ui.texture, *viewed),
-                        ),
-                        _ => false,
-                    };
-                if !composed {
-                    if !whole {
-                        crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
-                    }
-                    for plane in &over {
-                        crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
-                    }
-                }
-            }
-            let capture = crate::capture::wanted(frame)
-                .then(|| {
-                    if drawn {
-                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                        crate::capture::read_back(&self.device, list, &back)
-                    } else {
-                        crate::capture::read_back(&self.device, list, texture)
-                    }
-                })
-                .flatten();
-            if state != D3D12_RESOURCE_STATE_COPY_DEST {
-                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-            }
-            // The layer's panel over the frame, if one shows.
-            let overlay =
-                if crate::overlay::shown() { crate::overlay::record(self, list, &back, format, width, height) } else { None };
-            // The settings menu drawn with ImGui (`LARP_MENU=imgui`), over the panels.
-            if crate::overlay::menu::drawing(format) {
-                crate::overlay::menu::record(&self.device, list, &back, format, width, height);
-            }
-            #[cfg(feature = "diagnostics")]
-            let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
-            // Diagnostics: rows for the pass recorder's flash detector.
-            #[cfg(feature = "diagnostics")]
-            let rows = crate::passrec::rows(list, texture, frame);
-            crate::barriers::record_textures(list, &unread);
-            crate::rec::barrier(&list, &[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
-            crate::cardzones::layer_close(list);
-            copy.close();
-            let flown = match slot {
-                Some(i) => {
-                    let flown = self.execute_own(copy);
-                    p.ahead[i].1 = flown;
-                    flown
-                }
-                None => {
-                    self.execute(&[copy]);
-                    0
-                }
-            };
-            #[cfg(feature = "diagnostics")]
-            crate::passrec::rows_sent(rows, flown);
-            if let Some(panel) = overlay {
-                // Until the list that copies from it has run.
-                retire(panel);
-            }
-            if let Some((buffer, footprint)) = capture {
-                crate::capture::save_read_back(frame, &buffer, &footprint);
-            }
-            {
-                let _zone = larp_tracy::zone!("swap chain Present");
-                let called = std::time::Instant::now();
-                presented(p.swap_chain.Present(0, present_flags()));
-                crate::skodar::presented();
-                // bandaid: how DXGI says the frames reach the screen, asked once a logged line.
-                crate::front::presented(&p.swap_chain);
-                if flown != 0 {
-                    present_ahead(flown, air, called.elapsed());
-                }
-            }
-            p.meter.frame(p.hwnd);
-            #[cfg(feature = "diagnostics")]
-            return Some(probe.is_some_and(|b| crate::capture::black(&b)));
-            #[cfg(not(feature = "diagnostics"))]
-            Some(false)
+        let back = p.swap_chain.back();
+        // Sent ahead ([`late`]) unless the frame is to be
+        // read back at once (a saved or listed frame): then a list of
+        // its own, one whose last flight has finished or a new one.
+        let mut air = 0;
+        let slot = if late() && !read_now {
+            let finished = FINISHED.load(Ordering::Acquire);
+            air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
+            p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+                let list = self.new_list().ok()?;
+                list.close();
+                p.ahead.push((list, 0));
+                Some(p.ahead.len() - 1)
+            })
+        } else {
+            None
+        };
+        let copy = match slot {
+            Some(i) => &p.ahead[i].0,
+            None => &p.copy,
+        };
+        copy.reset();
+        let list = &copy.list;
+        // Its card time under its own name; it goes with the
+        // submission made of it below (`crate::cardzones::layer`).
+        crate::cardzones::layer(list, false, "layer: the present's copy");
+        let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
+        let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
+        for plane in &over {
+            let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
+            read.extend(there);
+            unread.extend(from);
         }
+        crate::barriers::record_textures(list, &read);
+        // The picture: the first plane, then the others over it. With
+        // planes drawn, a saved frame is read from the picture.
+        let drawn = !whole || !over.is_empty();
+        let mut state = D3D12_RESOURCE_STATE_PRESENT;
+        let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
+            crate::rec::barrier(&list, &[transition(&back, *state, next)]);
+            *state = next;
+        };
+        if whole {
+            to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+            crate::rec::copy_resource(&list, &back, texture);
+        }
+        if drawn {
+            to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            // `LARP_PLANE_COMPOSITE=1`: the scene and one interface plane in one draw.
+            let composed = !whole
+                && match &over[..] {
+                    [(ui, viewed, _, _)] => crate::planes::record_composite(
+                        self, list, &back, [width, height], format, (texture, format), (&ui.texture, *viewed),
+                    ),
+                    _ => false,
+                };
+            if !composed {
+                if !whole {
+                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                }
+                for plane in &over {
+                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                }
+            }
+        }
+        let capture = crate::capture::wanted(frame)
+            .then(|| {
+                if drawn {
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    crate::capture::read_back(&self.device, list, &back)
+                } else {
+                    crate::capture::read_back(&self.device, list, texture)
+                }
+            })
+            .flatten();
+        if state != D3D12_RESOURCE_STATE_COPY_DEST {
+            to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+        }
+        // The layer's panel over the frame, if one shows.
+        let overlay =
+            if crate::overlay::shown() { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+        // The settings menu drawn with ImGui (`LARP_MENU=imgui`), over the panels.
+        if crate::overlay::menu::drawing(format) {
+            crate::overlay::menu::record(&self.device, list, &back, format, width, height);
+        }
+        #[cfg(feature = "diagnostics")]
+        let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
+        // Diagnostics: rows for the pass recorder's flash detector.
+        #[cfg(feature = "diagnostics")]
+        let rows = crate::passrec::rows(list, texture, frame);
+        crate::barriers::record_textures(list, &unread);
+        crate::rec::barrier(&list, &[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
+        crate::cardzones::layer_close(list);
+        copy.close();
+        let flown = match slot {
+            Some(i) => {
+                let flown = self.execute_own(copy);
+                p.ahead[i].1 = flown;
+                flown
+            }
+            None => {
+                self.execute(&[copy]);
+                0
+            }
+        };
+        #[cfg(feature = "diagnostics")]
+        crate::passrec::rows_sent(rows, flown);
+        if let Some(panel) = overlay {
+            // Until the list that copies from it has run.
+            retire(panel);
+        }
+        if let Some((buffer, footprint)) = capture {
+            crate::capture::save_read_back(frame, &buffer, &footprint);
+        }
+        {
+            let _zone = larp_tracy::zone!("swap chain Present");
+            let called = std::time::Instant::now();
+            presented(p.swap_chain.present(0));
+            crate::skodar::presented();
+            if flown != 0 {
+                present_ahead(flown, air, called.elapsed());
+            }
+        }
+        p.meter.frame(p.hwnd);
+        #[cfg(feature = "diagnostics")]
+        return Some(probe.is_some_and(|b| crate::capture::black(&b)));
+        #[cfg(not(feature = "diagnostics"))]
+        Some(false)
     }
 
     fn presenter(
@@ -13136,53 +13106,30 @@ impl Host {
             None => window(width, height)?,
         };
         self.log_video_memory("right before the swap chain is made");
-        // SAFETY: plain object creation for our window.
-        unsafe {
-            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
-            // Presents that the screen's refresh does not hold, where the
-            // system has them ([`TEARING`]).
-            let mut tearing = windows::core::BOOL(0);
-            let asked = factory.cast::<IDXGIFactory5>().and_then(|f| {
-                f.CheckFeatureSupport(
-                    DXGI_FEATURE_PRESENT_ALLOW_TEARING,
-                    std::ptr::from_mut(&mut tearing).cast(),
-                    std::mem::size_of::<windows::core::BOOL>() as u32,
-                )
-            });
-            TEARING.store(asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: width,
-                Height: height,
-                Format: format,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        // SAFETY: our window, which lives as long as the process.
+        let surface = unsafe {
+            let module = std::num::NonZeroIsize::new(GetWindowLongPtrW(hwnd, GWLP_HINSTANCE));
+            let hwnd = std::num::NonZeroIsize::new(hwnd.0 as isize).ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_HANDLE))?;
+            larp_vk::Surface::of_win32(self.device.vk(), hwnd, module)
+        };
+        let surface = std::sync::Arc::new(self.device.check(surface)?);
+        // Where Skodar (Streamline) runs, the device loads Vulkan from its interposer: the
+        // swap chain made here is then Streamline's, which shows the frames it makes.
+        let swap_chain = self.device.check(larp_vk::Presenter::new(
+            &self.queues[crate::queues::GRAPHICS],
+            &surface,
+            larp_vk::PresenterDesc {
+                width,
+                height,
+                format: format.0 as u32,
                 // Two, or more where DLSS generates 3x or 4x (`crate::dlssfg`).
-                BufferCount: BUFFERS.max(crate::dlssfg::swap_chain_buffers()),
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                Flags: swap_chain_flags().0 as u32,
-                ..Default::default()
-            };
-            // Where Skodar (Streamline) runs, the device loads Vulkan from its interposer: the
-            // swap chain made here is then Streamline's, which shows the frames it makes.
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.device.queue_of(self.queues[crate::queues::GRAPHICS].clone()), hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
-            crate::hdr::apply_swap_chain(&swap_chain, format);
-            // DXGI's own Alt+Enter puts the swap chain into its full-screen
-            // state, where a flip-model swap chain presents nothing until
-            // its buffers are made again for the screen; ours follow the
-            // title's picture. The layer takes the key itself
-            // ([`alt_enter`]). On the factory the swap chain names as its
-            // parent, which is the one whose association counts.
-            let associated = swap_chain
-                .GetParent::<IDXGIFactory1>()
-                .and_then(|parent| parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER));
-            if let Err(e) = associated {
-                tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
-            }
+                buffers: BUFFERS.max(crate::dlssfg::swap_chain_buffers()),
+                unordered_access: false,
+            },
+        ))?;
+        crate::hdr::apply_swap_chain(&swap_chain, format);
+        // SAFETY: plain calls on our window.
+        unsafe {
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
             // `LARP_DISPLAY_MODE=borderless` (options.ini `display_mode`): the window starts as a borderless
             // window over its monitor, as Alt+Enter makes it; Alt+Enter switches back (larp-dilih's
@@ -13198,7 +13145,6 @@ impl Host {
                 width,
                 height,
                 format = format.0,
-                tearing = TEARING.load(Ordering::Relaxed),
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
@@ -13298,23 +13244,21 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
     }
 }
 
-/// The result of a swap chain's Present: one other than plain success is
-/// said once for each result, since a swap chain that shows nothing says
-/// why only there.
-pub(crate) fn presented(result: windows::core::HRESULT) {
+/// The result of a present: one other than plain success is said once
+/// for each result, since a swap chain that shows nothing says why only
+/// there.
+pub(crate) fn presented(result: larp_vk::Result<bool>) {
     crate::overlay::perf::presented();
-    if result.0 == 0 {
-        return;
-    }
-    static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if !said.contains(&result.0) {
-        said.push(result.0);
-        tracing::warn!(
-            result = format_args!("{:#010x}", result.0 as u32),
-            message = %result.message(),
-            "swap chain: Present did not plainly succeed (said once per result)"
-        );
+    let said = match result {
+        Ok(true) => return,
+        Ok(false) => "nothing shown: the window is minimized or hidden".to_owned(),
+        Err(e) => e.to_string(),
+    };
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut all = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !all.contains(&said) {
+        tracing::warn!(result = %said, "swap chain: the present did not plainly succeed (said once per result)");
+        all.push(said);
     }
 }
 

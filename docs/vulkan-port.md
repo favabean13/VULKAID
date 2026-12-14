@@ -577,7 +577,17 @@ first moved onto unchanged, goes away in steps, each built, tested and played:
           command runs and its stride (`cmd::Signature`, `larp_vk::Indirect::from_d3d12`):
           nothing is made or cached. `larp-gpu`'s query heaps are `larp_vk::QueryHeap`s
           (`rec::query_heap`), owned by their chunks as before.
-     9. The swap chain, the menu and the SDKs.
+     9. The swap chain, the device, the menu and the SDKs.
+        - *Done:* the swap chain. `larp_vk::Presenter` (`present.rs`) is DXGI's flip-model
+          swap chain on a lane: buffers of the caller's that lists draw into, each present
+          copied into the Vulkan swap chain's image once the lane's work before it has run;
+          resized, put in HDR10 and given its metadata itself; the window's size is the
+          surface's (`Surface::of_win32`). Reflex's calls go to the latest presenter made
+          (`larp_vk::reflex`, which was `larp-d3d`'s `latency`). `larp-gpu` holds
+          `Arc<larp_vk::Presenter>` (host and frame generation present through it, HDR is
+          set on it); `larp-d3d`'s swap chain wraps one. The composition mode DXGI's
+          `GetFrameStatisticsMedia` never told on Vulkan is gone from the `front` line, and
+          the tearing query with it (interval 0 is Vulkan's immediate or mailbox mode).
      10. `larp-d3d` deleted, its tests moved to `larp-vk` and `larp-gpu`; the D3D12
          descriptions' conversion (`pipeline.rs`, `root.rs`'s `from_versioned`) and type
          definitions moved to `larp-gpu`; the launcher's window (`apps/bandaid-launcher`

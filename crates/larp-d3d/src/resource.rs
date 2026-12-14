@@ -276,6 +276,18 @@ pub(crate) fn vk_desc(d: &D3D12_RESOURCE_DESC1) -> larp_vk::ResourceDesc {
     }
 }
 
+/// A committed resource of the device's default heap made elsewhere (a swap chain's buffer).
+pub(crate) fn wrap(device: &Arc<Device>, native: Arc<larp_vk::Resource>) -> Arc<Resource> {
+    Arc::new(Resource {
+        common: Common::default(),
+        device: device.clone(),
+        heap_properties: heap_properties(larp_vk::HeapKind::Default),
+        heap_flags: D3D12_HEAP_FLAG_NONE,
+        native,
+        _heap: None,
+    })
+}
+
 /// A resource of `desc` made at `place`.
 pub(crate) fn make(
     device: &Arc<Device>,

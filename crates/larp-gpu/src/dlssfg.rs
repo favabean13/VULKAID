@@ -86,7 +86,6 @@ use std::time::{Duration, Instant};
 
 use larp_d3d::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES};
 use larp_d3d::{DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
-use larp_d3d::IDXGISwapChain3;
 
 use crate::dlss::{Map, Params, succeeded};
 use crate::host::{Host, HostList, transition};
@@ -1082,7 +1081,7 @@ fn swap_chain_has_a_buffer_for_each_shown_picture() {
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
-    swap_chain: IDXGISwapChain3,
+    swap_chain: Arc<larp_vk::Presenter>,
     /// The size and format of the swap chain's buffers.
     window: ([u32; 2], DXGI_FORMAT),
     fence: crate::sync::Fence,
@@ -1128,7 +1127,7 @@ static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 static WAITING: Condvar = Condvar::new();
 
 impl Presenting {
-    fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
+    fn new(host: &Host, swap_chain: &Arc<larp_vk::Presenter>, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
         // SAFETY: plain object creation.
         let fence = crate::sync::Fence::new(host.device.par_made(8)).ok()?;
         Some(Presenting {
@@ -1204,12 +1203,7 @@ impl Presenting {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
         };
-        // SAFETY: our swap chain.
-        let back = unsafe {
-            let index = self.swap_chain.GetCurrentBackBufferIndex();
-            self.swap_chain.GetBuffer::<larp_d3d::ID3D12Resource>(index).map(|b| b.native().clone())
-        };
-        let Ok(back) = back else { return };
+        let back = self.swap_chain.back();
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
@@ -1272,8 +1266,7 @@ impl Presenting {
 
     fn present(&self) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        crate::host::presented(self.swap_chain.present(0));
         PRESENTED.fetch_add(1, Relaxed);
         PRESENTS_RUN.fetch_add(1, Relaxed);
     }
@@ -1601,7 +1594,7 @@ fn forget_inputs() {
 fn switch(
     presenting: &mut Option<Presenting>,
     host: &Host,
-    swap_chain: &IDXGISwapChain3,
+    swap_chain: &Arc<larp_vk::Presenter>,
     window: ([u32; 2], DXGI_FORMAT),
     (generator, wanted): (Generator, u32),
 ) -> u32 {
@@ -1661,7 +1654,7 @@ fn switch(
 /// nothing of ours waits to be shown.
 pub(crate) fn present(
     host: &Host,
-    swap_chain: &IDXGISwapChain3,
+    swap_chain: &Arc<larp_vk::Presenter>,
     shown: &crate::resource::HostTexture,
     over: &[Over],
     size: [u32; 2],
@@ -1703,7 +1696,7 @@ pub(crate) fn present(
     }
     let generator = target.0;
     let Some(p) = presenting.as_mut() else { return false };
-    if p.swap_chain != *swap_chain {
+    if !Arc::ptr_eq(&p.swap_chain, swap_chain) {
         p.swap_chain = swap_chain.clone();
     }
     // What still waits is shown in the window as it was when it was made.
@@ -2083,7 +2076,7 @@ fn skodar_hudless_texture(window: [u32; 2], format: DXGI_FORMAT) -> Option<crate
 #[allow(clippy::too_many_arguments)]
 fn skodar_hudless(
     host: &Host,
-    swap_chain: &IDXGISwapChain3,
+    swap_chain: &Arc<larp_vk::Presenter>,
     shown: &crate::resource::HostTexture,
     over: &[Over],
     copy: Option<&crate::res::Res>,
@@ -2147,7 +2140,7 @@ fn skodar_camera(view: &View, before: &View) -> crate::skodar::Camera {
 #[allow(clippy::too_many_arguments)]
 fn present_skodar(
     host: &Host,
-    swap_chain: &IDXGISwapChain3,
+    swap_chain: &Arc<larp_vk::Presenter>,
     (shown, over, hudless_copy): (&crate::resource::HostTexture, &[Over], Option<crate::res::Res>),
     window: [u32; 2],
     format: DXGI_FORMAT,

@@ -8,8 +8,8 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use larp_d3d::{DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM};
-use larp_d3d::{CreateDXGIFactory1, DXGI_HDR_METADATA_HDR10, DXGI_HDR_METADATA_TYPE_HDR10, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3, IDXGISwapChain4};
+use larp_d3d::{DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM};
+use larp_d3d::{CreateDXGIFactory1, DXGI_HDR_METADATA_HDR10, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6};
 use larp_d3d::Interface;
 
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -185,31 +185,28 @@ pub fn display_info() -> Option<[f32; 3]> {
 
 /// Configures the swap chain color space for HDR10 when `LARP_HDR=1` is active
 /// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`).
-pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
+pub(crate) fn apply_swap_chain(chain: &larp_vk::Presenter, format: DXGI_FORMAT) {
     let want_hdr = display_info().is_some() && format == DXGI_FORMAT_R10G10B10A2_UNORM;
-    let cs = if want_hdr {
-        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
-    } else {
-        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
-    };
-    let ok = unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
+    let ok = chain.set_hdr10(want_hdr).is_ok();
     HDR_ACTIVE.store(want_hdr && ok, Ordering::Relaxed);
     if want_hdr {
         if ok {
-            if let (Some(info), Ok(sc4)) = (display_info(), swap_chain.cast::<IDXGISwapChain4>()) {
+            if let Some(info) = display_info() {
                 let m = metadata(info);
-                // SAFETY: our live swap chain; the struct's own bytes (plain integers).
-                let set = unsafe {
-                    let bytes = std::slice::from_raw_parts(std::ptr::from_ref(&m).cast::<u8>(), std::mem::size_of_val(&m));
-                    sc4.SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10, Some(bytes))
-                };
-                if let Err(e) = set {
-                    tracing::debug!(error = %e, "swap chain: HDR10 metadata not set");
-                }
+                chain.set_hdr_metadata(&larp_vk::Hdr10Metadata {
+                    red: m.RedPrimary,
+                    green: m.GreenPrimary,
+                    blue: m.BluePrimary,
+                    white: m.WhitePoint,
+                    max_mastering_luminance: m.MaxMasteringLuminance,
+                    min_mastering_luminance: m.MinMasteringLuminance,
+                    max_content_light_level: m.MaxContentLightLevel,
+                    max_frame_average_light_level: m.MaxFrameAverageLightLevel,
+                });
             }
-            tracing::info!(paper_white = paper_white(), "swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active");
+            tracing::info!(paper_white = paper_white(), "swap chain: HDR10 (ST 2084 over BT.2020) active");
         } else {
-            tracing::warn!("swap chain: SetColorSpace1(HDR10) failed; presenting SDR");
+            tracing::warn!("swap chain: HDR10 refused; presenting SDR");
         }
     }
 }

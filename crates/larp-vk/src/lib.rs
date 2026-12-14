@@ -41,6 +41,7 @@ mod list;
 mod marks;
 mod memory;
 mod pipeline;
+mod present;
 mod query;
 pub mod reflect;
 mod resolve;
@@ -77,6 +78,7 @@ pub use pipeline::{
     Blend, DepthStencil, GraphicsDesc, Pipeline, Rasterizer, ShaderCode, StencilFace, TargetBlend,
     VertexInput,
 };
+pub use present::{Presenter, PresenterDesc, chain_format, reflex};
 pub use query::{QueryHeap, QueryKind};
 pub use resource::{Keepsake, Memory, Place, Resource, ResourceDesc};
 pub use root::{

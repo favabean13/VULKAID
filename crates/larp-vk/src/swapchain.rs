@@ -56,6 +56,29 @@ impl Surface {
         Ok(Self::from_raw(device, raw))
     }
 
+    /// The surface of a Win32 window (`HWND`) of module `hinstance`.
+    ///
+    /// # Safety
+    ///
+    /// As [`Surface::of_window`]'s.
+    pub unsafe fn of_win32(
+        device: &Arc<Device>,
+        hwnd: std::num::NonZeroIsize,
+        hinstance: Option<std::num::NonZeroIsize>,
+    ) -> Result<Self> {
+        let mut handle = raw_window_handle::Win32WindowHandle::new(hwnd);
+        handle.hinstance = hinstance;
+        unsafe {
+            Self::of_window(
+                device,
+                raw_window_handle::RawDisplayHandle::Windows(
+                    raw_window_handle::WindowsDisplayHandle::new(),
+                ),
+                raw_window_handle::RawWindowHandle::Win32(handle),
+            )
+        }
+    }
+
     /// A surface of no window, for a device made with `DeviceOptions::headless`.
     pub fn headless(device: &Arc<Device>) -> Result<Self> {
         let loader = ash::ext::headless_surface::Instance::new(&device.entry, &device.instance);

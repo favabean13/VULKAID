@@ -15,9 +15,8 @@
 //!   `GetLogicalProcessorInformationEx`, read once), so a run behind another window that is moved to the efficient
 //!   cores shows it;
 //! - with the frame line every five seconds ([`line`]): both, with the card scheduler's priority class of the
-//!   process (`D3DKMTGetProcessSchedulingPriorityClass`) and what DXGI tells of how the swap chain's frames reach
-//!   the screen (`IDXGISwapChainMedia::GetFrameStatisticsMedia`'s composition mode, if this swap chain answers
-//!   that interface at all; the certain way is the system's present events, which need a trace).
+//!   process (`D3DKMTGetProcessSchedulingPriorityClass`). (How the frames reach the screen, composed or on an
+//!   overlay plane, is in the system's present events, which need a trace.)
 //!
 //! The switches (all off by default; none names a processor, a core or a mask):
 //! - `LARP_GPU_CLASS=above|high`: the process asks the card's scheduler for that priority class of its own
@@ -29,9 +28,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Foundation::HWND;
-use larp_d3d::{DXGI_FRAME_STATISTICS_MEDIA, IDXGISwapChain3, IDXGISwapChainMedia};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, IsIconic};
-use larp_d3d::Interface;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -1226,33 +1223,6 @@ pub(crate) fn start() {
     );
 }
 
-/// Asked by [`line`], answered at the next present ([`presented`]): how DXGI says the frames reach the screen.
-static ASK_MODE: AtomicBool = AtomicBool::new(true);
-/// The answer: the composition mode (0 composed, 1 overlay, 2 none, 3 composition failure), -1 not asked yet,
-/// -2 the swap chain has no such interface, -3 the call failed ([`MODE_ERROR`]).
-static MODE: AtomicI32 = AtomicI32::new(-1);
-static MODE_ERROR: AtomicI32 = AtomicI32::new(0);
-
-/// Right after the swap chain's present (the presenting thread): answers [`ASK_MODE`], once a line.
-pub(crate) fn presented(swap_chain: &IDXGISwapChain3) {
-    if !ASK_MODE.swap(false, Relaxed) {
-        return;
-    }
-    let Ok(media) = swap_chain.cast::<IDXGISwapChainMedia>() else {
-        MODE.store(-2, Relaxed);
-        return;
-    };
-    let mut stats = DXGI_FRAME_STATISTICS_MEDIA::default();
-    // SAFETY: a live swap chain and a place for the answer.
-    match unsafe { media.GetFrameStatisticsMedia(&mut stats) } {
-        Ok(()) => MODE.store(stats.CompositionMode.0, Relaxed),
-        Err(e) => {
-            MODE_ERROR.store(e.code().0, Relaxed);
-            MODE.store(-3, Relaxed);
-        }
-    }
-}
-
 /// The line with the frame line (every five seconds), over the frames since the last.
 pub(crate) fn line() {
     let [all, front, small] = [0, 1, 2].map(|i| FRAMES[i].swap(0, Relaxed));
@@ -1273,17 +1243,6 @@ pub(crate) fn line() {
             .collect();
         said.join(", ")
     };
-    let mode = match MODE.load(Relaxed) {
-        0 => "composed by the desktop".to_owned(),
-        1 => "on an overlay plane".to_owned(),
-        2 => "none".to_owned(),
-        3 => "composition failure".to_owned(),
-        -1 => "not asked yet".to_owned(),
-        -2 => "not told (this swap chain has no IDXGISwapChainMedia)".to_owned(),
-        -3 => format!("not told (the call failed, {:#x})", MODE_ERROR.load(Relaxed)),
-        other => format!("{other}"),
-    };
-    ASK_MODE.store(true, Relaxed);
     let placed = PLACED.iter().map(|p| p.load(Relaxed)).collect::<Vec<_>>();
     let places = if yield_on() {
         format!("{places}; LARP_YIELD threads given way {} (refused {})", YIELDED[0].load(Relaxed), YIELDED[1].load(Relaxed))
@@ -1307,7 +1266,7 @@ pub(crate) fn line() {
     tracing::info!(
         "bandaid window (front): the game's window was the foreground window at {:.0}% of {all} presents (now {}{}); \
          asks that found the thread on a processor of a lower efficiency class: {places}; the card scheduler's class of the \
-         process: {}; the frames as DXGI tells: {mode}",
+         process: {}",
         f64::from(front) * 100.0 / f64::from(all),
         if WAS.load(Relaxed) == 1 { "in front" } else { "behind" },
         if small != 0 { ", minimized" } else { "" },
