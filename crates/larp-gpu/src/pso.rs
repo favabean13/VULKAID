@@ -92,6 +92,21 @@ impl Pso {
         })
     }
 
+    /// The layer's compute program `name` (`larp_spirv`'s) on `root`.
+    pub(crate) fn program(device: &crate::gpu::Device, root: &Root, name: &str) -> Result<Self> {
+        let words =
+            larp_spirv::module(name).ok_or_else(|| invalid(format!("no program {name}")))?;
+        let d = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            CS: larp_d3d::D3D12_SHADER_BYTECODE {
+                pShaderBytecode: words.as_ptr().cast(),
+                BytecodeLength: words.len() * 4,
+            },
+            ..Default::default()
+        };
+        // SAFETY: the words live for the process.
+        unsafe { Self::compute(device, root, &d) }
+    }
+
     /// A graphics pipeline of `root` (the description's `pRootSignature` is not read).
     ///
     /// # Safety

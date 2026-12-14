@@ -520,7 +520,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         return Err(format!("{} bytes, not whole words", bytes.len()));
     }
     let words: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
-    let model = larp_d3d::reflect::execution_model(&words).ok_or("not SPIR-V with an entry point")?;
+    let model = larp_vk::reflect::execution_model(&words).ok_or("not SPIR-V with an entry point")?;
     let wanted = match kind {
         ShaderKind::Vertex => 0,
         ShaderKind::Pixel => 4,
@@ -541,7 +541,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
 /// and 3, an unsized array at binding 0) are no registers.
 fn bindings(words: &[u32], pixel: bool) -> Result<Vec<Binding>, String> {
     use larp_vk::vk::DescriptorType as T;
-    let bound = larp_d3d::reflect::bound(words).ok_or("its bindings do not read")?;
+    let bound = larp_vk::reflect::bound(words).ok_or("its bindings do not read")?;
     let mut out = Vec::with_capacity(bound.len());
     for b in bound {
         if matches!(b.set, 2 | 3) && b.binding == 0 && b.count == 0 {
@@ -717,7 +717,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     // inputs and outputs"); the tone mapping pass read nothing at 0 and drew black.
     if stage != "compute"
         && let (Some((ins, outs)), Some((had_ins, had_outs))) =
-            (larp_d3d::reflect::stage_io(&file.words), larp_d3d::reflect::stage_io(&host.spirv))
+            (larp_vk::reflect::stage_io(&file.words), larp_vk::reflect::stage_io(&host.spirv))
         && (ins.iter().any(|i| !had_ins.contains(i)) || outs != had_outs)
     {
         REFUSED.fetch_add(1, Relaxed);

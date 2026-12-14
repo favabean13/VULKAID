@@ -506,7 +506,7 @@ impl HostHeap {
                         MaxAnisotropy: 1,
                         ..Default::default()
                     };
-                    let plain = larp_d3d::descriptor::sampler_desc(&plain);
+                    let plain = crate::views::sampler_desc(&plain);
                     for i in count..size {
                         let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i as usize * step };
                         crate::views::sampler(at, host.device.vk(), &plain);
@@ -747,7 +747,7 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
         ..Default::default()
     };
-    crate::views::sampler(at, host.device.vk(), &larp_d3d::descriptor::sampler_desc(&desc));
+    crate::views::sampler(at, host.device.vk(), &crate::views::sampler_desc(&desc));
 }
 
 /// Diagnostics: what recording a draw's table entries costs, per frame
@@ -3596,12 +3596,12 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             };
-            crate::views::sampler(at, device.vk(), &larp_d3d::descriptor::sampler_desc(&desc));
+            crate::views::sampler(at, device.vk(), &crate::views::sampler_desc(&desc));
             Some((None, 0))
         }
         View::ConsoleSampler(words) => {
             let desc = crate::sampler::console(words);
-            crate::views::sampler(at, device.vk(), &larp_d3d::descriptor::sampler_desc(&desc));
+            crate::views::sampler(at, device.vk(), &crate::views::sampler_desc(&desc));
             Some((None, 0))
         }
         View::Placed(unordered, resource, desc) => {

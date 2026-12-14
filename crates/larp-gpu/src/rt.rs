@@ -3635,26 +3635,11 @@ const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 /// One of our passes, `source` compiled for a root signature of `shape`.
 /// (`module`: the pass's `larp_spirv` module, `shaders/<module>.hlsl` compiled with the crate.)
 fn pass(device: &crate::gpu::Device, what: &str, module: &str, shape: &RootShape) -> Option<Pass> {
-    let code = match larp_d3d::program(module) {
-        Ok(code) => code,
-        Err(e) => {
-            tracing::warn!(what, error = %e, "host ray tracing: a pass of ours has no program");
-            return None;
-        }
-    };
     let mut params = vec![crate::host::root_param_constants(0, shape.constants)];
     params.extend((0..shape.srvs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, r)));
     params.extend((0..shape.uavs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, r)));
     let root = crate::host::root_signature_from_params(device, &params).ok()?;
-    // SAFETY: the blob's own bytes; the root signature outlives the call.
-    let pso = unsafe {
-        let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        crate::pso::Pso::compute(device.par_made(7), &root, &D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
-            ..Default::default()
-        })
-    };
-    match pso {
+    match crate::pso::Pso::program(device.par_made(7), &root, module) {
         Ok(pso) => Some(Pass { root, pso }),
         Err(e) => {
             tracing::warn!(what, error = %e, "host ray tracing: a pass of ours has no pipeline");

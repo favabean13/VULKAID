@@ -70,21 +70,9 @@ fn make() -> windows::core::Result<Clamp> {
 
 /// The clamp: `shaders/indirect_clamp.hlsl`, compiled to SPIR-V with the crate (`larp_spirv`).
 fn make_for(device: &crate::gpu::Device) -> windows::core::Result<Clamp> {
-    let code = larp_d3d::program("indirect_clamp")?;
     let root = root_signature(device)?;
-    // SAFETY: the blob's own bytes.
-    unsafe {
-        let bytes =
-            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        let pso = crate::pso::Pso::compute(device.par_made(7), &root, &D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            CS: D3D12_SHADER_BYTECODE {
-                pShaderBytecode: bytes.as_ptr().cast(),
-                BytecodeLength: bytes.len(),
-            },
-            ..Default::default()
-        })?;
-        Ok(Clamp { root, pso })
-    }
+    let pso = crate::pso::Pso::program(device.par_made(7), &root, "indirect_clamp")?;
+    Ok(Clamp { root, pso })
 }
 
 /// Constants b0 (six words), SRVs t0..t1, and UAVs u0..u1.

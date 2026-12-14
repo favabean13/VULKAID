@@ -36,14 +36,16 @@ impl Fence {
         if event.0.is_null() {
             return self.lanes.wait(&self.vk, value).map_err(crate::gpu::error);
         }
-        self.lanes.on_reached(
-            &self.vk,
-            value,
-            larp_d3d::queue::set_event,
-            event.0 as usize,
-        );
+        self.lanes
+            .on_reached(&self.vk, value, set_event, event.0 as usize);
         Ok(())
     }
+}
+
+/// Sets a Win32 event (`on_reached`'s callback).
+fn set_event(event: usize) {
+    // SAFETY: the caller's event handle.
+    unsafe { windows_sys::Win32::System::Threading::SetEvent(event as _) };
 }
 
 /// A lane of `kind` of `device`'s.

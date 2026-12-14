@@ -7255,43 +7255,31 @@ impl Host {
     }
 
     fn make_card_work(&self) -> windows::core::Result<CardWork> {
-        let code = larp_d3d::program("card_compare")?;
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission.
         const RESULTS: u64 = 1 << 20;
         let (differs, data) = self.shared_buffer(Pool::ReadBack, RESULTS).ok_or_else(windows::core::Error::empty)?;
         crate::host::name_res(&differs, || "card compare results".into());
         let root = card_compare_root_signature(&self.device)?;
-        // SAFETY: the blob's own bytes.
-        unsafe {
-            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-            let pso: Pso = crate::pso::Pso::compute(self.device.par_made(7), &root, &D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                CS: D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: bytes.as_ptr().cast(),
-                    BytecodeLength: bytes.len(),
-                },
-                ..Default::default()
-            })?;
-            Ok(CardWork {
-                sync: vec![self.own_pair()],
-                check: vec![self.own_pair()],
-                fetch: self.own_pair(),
-                root,
-                pso,
-                differs: (differs, data as usize, RESULTS),
-                fetched: None,
-                taken: 0,
-                out: 0,
-                inflight: if inflight_fetch() { self.make_card_inflight(RESULTS) } else { None },
-            })
-        }
+        let pso = Pso::program(self.device.par_made(7), &root, "card_compare")?;
+        Ok(CardWork {
+            sync: vec![self.own_pair()],
+            check: vec![self.own_pair()],
+            fetch: self.own_pair(),
+            root,
+            pso,
+            differs: (differs, data as usize, RESULTS),
+            fetched: None,
+            taken: 0,
+            out: 0,
+            inflight: if inflight_fetch() { self.make_card_inflight(RESULTS) } else { None },
+        })
     }
 
     /// [`CardInflight`] for `results` bytes of the compare's results; `None`
     /// (and the old fetch) if the shader or the memory cannot be had.
     fn make_card_inflight(&self, results: u64) -> Option<CardInflight> {
         let made = (|| -> windows::core::Result<CardInflight> {
-            let code = larp_d3d::program("card_fetch")?;
             let slots = inflight_slots(INFLIGHT_FETCH_BYTES);
             let (table, table_data) =
                 self.shared_buffer(Pool::ReadBack, 4 + results).ok_or_else(windows::core::Error::empty)?;
@@ -7304,25 +7292,15 @@ impl Host {
             // on the card with it yet.
             unsafe { table_data.cast::<u32>().write_volatile(0) };
             let root = card_fetch_root_signature(&self.device)?;
-            // SAFETY: the blob's own bytes.
-            unsafe {
-                let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-                let pso: Pso = crate::pso::Pso::compute(self.device.par_made(7), &root, &D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    CS: D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: bytes.as_ptr().cast(),
-                        BytecodeLength: bytes.len(),
-                    },
-                    ..Default::default()
-                })?;
-                Ok(CardInflight {
-                    root,
-                    pso,
-                    table: (table, table_data as usize, 4 + results),
-                    fetched: (fetched, fetched_data as usize, slots),
-                    landed: 0,
-                    brought: Vec::new(),
-                })
-            }
+            let pso = Pso::program(self.device.par_made(7), &root, "card_fetch")?;
+            Ok(CardInflight {
+                root,
+                pso,
+                table: (table, table_data as usize, 4 + results),
+                fetched: (fetched, fetched_data as usize, slots),
+                landed: 0,
+                brought: Vec::new(),
+            })
         })();
         match made {
             Ok(inflight) => {

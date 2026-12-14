@@ -144,6 +144,20 @@ pub(crate) fn null(at: D3D12_CPU_DESCRIPTOR_HANDLE, uav: bool) {
     put(at, Desc::null(uav));
 }
 
+/// A D3D12 sampler description as larp-vk's.
+pub(crate) fn sampler_desc(d: &larp_d3d::D3D12_SAMPLER_DESC) -> larp_vk::SamplerDesc {
+    larp_vk::SamplerDesc {
+        filter: d.Filter.0 as u32,
+        address: [d.AddressU.0 as u32, d.AddressV.0 as u32, d.AddressW.0 as u32],
+        mip_lod_bias: d.MipLODBias,
+        max_anisotropy: d.MaxAnisotropy,
+        comparison: d.ComparisonFunc.0 as u32,
+        border: d.BorderColor,
+        min_lod: d.MinLOD,
+        max_lod: d.MaxLOD,
+    }
+}
+
 /// The sampler `desc`.
 pub(crate) fn sampler(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
