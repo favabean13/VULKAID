@@ -428,6 +428,7 @@ dependencies = [
  "larp-spirv",
  "larp-tracy",
  "larp-vk",
+ "raw-window-handle",
  "tracing",
  "windows",
  "windows-sys",

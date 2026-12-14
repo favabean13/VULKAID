@@ -199,14 +199,14 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
+fn pass(device: &crate::gpu::Device) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its heap or root signature ({e})"))).ok())
         .as_ref()
 }
 
 impl Pass {
-    fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
+    fn new(device: &crate::gpu::Device) -> windows::core::Result<Pass> {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let range = |kind, at| D3D12_DESCRIPTOR_RANGE {
             RangeType: kind,
@@ -279,7 +279,7 @@ impl Pass {
     }
 
     /// The pipeline of the linear HDR mode (`hdr`) or the SDR one.
-    fn pipeline(&self, device: &ID3D12Device, hdr: bool) -> Option<&Pso> {
+    fn pipeline(&self, device: &crate::gpu::Device, hdr: bool) -> Option<&Pso> {
         self.pipelines[usize::from(hdr)]
             .get_or_init(|| {
                 let made = self.make(device, hdr);
@@ -288,7 +288,7 @@ impl Pass {
             .as_ref()
     }
 
-    fn make(&self, device: &ID3D12Device, hdr: bool) -> windows::core::Result<Pso> {
+    fn make(&self, device: &crate::gpu::Device, hdr: bool) -> windows::core::Result<Pso> {
         let code = crate::host::program(if hdr { "nis.hdr" } else { "nis.sdr" })?;
         // SAFETY: the description points at the live code and root
         // signature through the call.
@@ -302,7 +302,7 @@ impl Pass {
 
     /// Our texture for an output of `desc`: the one there is if it has the
     /// output's size and format, else a new one in the common layout.
-    fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, hdr: bool) -> Option<crate::res::Res> {
+    fn copy(&self, device: &crate::gpu::Device, desc: &D3D12_RESOURCE_DESC, hdr: bool) -> Option<crate::res::Res> {
         let mut copy = self.copy.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = copy.as_ref() {
             let d = c.d3d();
@@ -347,16 +347,12 @@ impl Pass {
 
 /// Whether shaders on the host can sample `format` and store to it through
 /// a typed unordered access view.
-fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
-    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
-    // SAFETY: a plain query into a struct of its size.
-    let asked = unsafe {
-        device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut support).cast(), size_of_val(&support) as u32)
-    };
-    asked.is_ok()
-        && support.Support1.0 & D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE.0 != 0
-        && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
-        && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
+fn usable(device: &crate::gpu::Device, format: DXGI_FORMAT) -> bool {
+    device.supports(
+        format,
+        D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE.0 | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0,
+        D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0,
+    )
 }
 
 /// A DLSS evaluation was recorded into `list` (`crate::dlss` `dispatch`),

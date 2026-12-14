@@ -181,7 +181,7 @@ pub(crate) static REFUSED_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomi
 pub(crate) fn device_removed() -> Option<String> {
     let host = host()?;
     // SAFETY: a plain query.
-    let reason = unsafe { host.device.GetDeviceRemovedReason() };
+    let reason = host.device.alive();
     reason.err().map(|e| e.to_string())
 }
 
@@ -3334,21 +3334,8 @@ fn typed_store(format: u32) -> bool {
     if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
         return ok;
     }
-    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
-        Format: DXGI_FORMAT(format as i32),
-        ..Default::default()
-    };
     let ok = host().is_some_and(|h| {
-        // SAFETY: a plain query into a struct of its size.
-        unsafe {
-            h.device.CheckFeatureSupport(
-                D3D12_FEATURE_FORMAT_SUPPORT,
-                (&raw mut support).cast(),
-                size_of_val(&support) as u32,
-            )
-        }
-        .is_ok()
-            && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
+        h.device.supports(DXGI_FORMAT(format as i32), D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0, 0)
     });
     known.push((format, ok));
     ok

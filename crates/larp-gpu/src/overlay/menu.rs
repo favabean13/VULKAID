@@ -75,7 +75,7 @@ const FRAMES: u32 = 16;
 /// Draws the menu into `back` (`width` x `height` of `format`), on `list`. `back` is in the copy-destination state
 /// before and after.
 pub(crate) fn record(
-    device: &ID3D12Device,
+    device: &crate::gpu::Device,
     list: &crate::cmd::List,
     back: &crate::res::Res,
     format: DXGI_FORMAT,

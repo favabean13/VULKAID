@@ -132,7 +132,7 @@ unsafe impl Send for Heaps {}
 static HEAP_LIST: Mutex<Heaps> = Mutex::new(Heaps(Vec::new()));
 static NEXT_HEAP: AtomicUsize = AtomicUsize::new(0);
 
-fn output(device: &ID3D12Device, size: [u32; 2]) -> Result<crate::res::Res, &'static str> {
+fn output(device: &crate::gpu::Device, size: [u32; 2]) -> Result<crate::res::Res, &'static str> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Width: u64::from(size[0]),

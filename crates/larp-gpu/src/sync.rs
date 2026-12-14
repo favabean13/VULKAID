@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use larp_d3d::{HANDLE, ID3D12Device};
+use larp_d3d::HANDLE;
 use larp_vk::{Lane, Lanes};
 use windows::core::Result;
 
@@ -19,7 +19,7 @@ pub(crate) struct Fence {
 }
 
 impl Fence {
-    pub(crate) fn new(device: &ID3D12Device) -> Result<Fence> {
+    pub(crate) fn new(device: &crate::gpu::Device) -> Result<Fence> {
         let lanes = device.lanes().clone();
         let vk = Arc::new(device.check(larp_vk::Fence::new(device.vk(), 0))?);
         Ok(Fence { vk, lanes })
@@ -34,7 +34,7 @@ impl Fence {
     /// for it here).
     pub(crate) fn set_event(&self, value: u64, event: HANDLE) -> Result<()> {
         if event.0.is_null() {
-            return self.lanes.wait(&self.vk, value).map_err(larp_d3d::vk);
+            return self.lanes.wait(&self.vk, value).map_err(crate::gpu::error);
         }
         self.lanes.on_reached(
             &self.vk,
@@ -47,13 +47,13 @@ impl Fence {
 }
 
 /// A lane of `kind` of `device`'s.
-pub(crate) fn queue(device: &ID3D12Device, kind: larp_vk::QueueKind) -> Result<Queue> {
-    device.lanes().lane(kind).map_err(larp_d3d::vk)
+pub(crate) fn queue(device: &crate::gpu::Device, kind: larp_vk::QueueKind) -> Result<Queue> {
+    device.lanes().lane(kind).map_err(crate::gpu::error)
 }
 
 /// `Signal`: `fence` set to `value` once what `queue` was sent so far has run.
 pub(crate) fn signal(queue: &Queue, fence: &Fence, value: u64) -> Result<()> {
-    queue.signal(&fence.vk, value).map_err(larp_d3d::vk)
+    queue.signal(&fence.vk, value).map_err(crate::gpu::error)
 }
 
 /// `Wait`: `queue`'s next batch waits for `fence` to reach `value`.

@@ -1217,7 +1217,7 @@ fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOU
     let (mut rows, mut row_bytes, mut bytes) = (0u32, 0u64, 0u64);
     // SAFETY: outputs for one subresource.
     unsafe {
-        host.device.GetCopyableFootprints(
+        host.device.footprints(
             d,
             sub,
             1,
@@ -2363,7 +2363,7 @@ fn plan(shape: &Shape, hosted: &Hosted, level: u32) -> Option<Plan> {
         total = total.next_multiple_of(PLACEMENT);
         // SAFETY: outputs for one subresource.
         unsafe {
-            host.device.GetCopyableFootprints(d, sub, 1, total, Some(&mut f), Some(&mut rows), Some(&mut row_bytes), Some(&mut bytes));
+            host.device.footprints(d, sub, 1, total, Some(&mut f), Some(&mut rows), Some(&mut row_bytes), Some(&mut bytes));
         }
         if bytes == u64::MAX || bytes == 0 {
             return None;

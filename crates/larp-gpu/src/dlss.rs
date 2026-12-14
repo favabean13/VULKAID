@@ -751,11 +751,11 @@ pub fn ask_extensions() {
         if succeeded(unsafe { required(&mut instance_count, &mut instance, &mut device_count, &mut device) }) {
             let (instance, device) = (names(instance_count, instance), names(device_count, device));
             tracing::debug!(?instance, ?device, "NGX: the Vulkan extensions asked");
-            larp_d3d::ask_extensions(&instance, &device);
+            crate::gpu::ask_extensions(&instance, &device);
             return;
         }
     }
-    larp_d3d::ask_extensions(
+    crate::gpu::ask_extensions(
         &[],
         &[c"VK_NVX_binary_import", c"VK_NVX_image_view_handle", c"VK_KHR_push_descriptor"],
     );

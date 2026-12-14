@@ -40,7 +40,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
-use larp_d3d::{CreateDXGIFactory1, IDXGIFactory1};
 use larp_vk::vk::{self, Handle};
 
 const INTERPOSER: &str = "sl.interposer.dll";
@@ -140,13 +139,7 @@ fn ada_or_blackwell(vendor: u32, device: u32) -> bool {
 
 /// Whether any adapter of the system is an RTX 40 or 50 card ([`ada_or_blackwell`]).
 fn rtx_40_or_50() -> bool {
-    // SAFETY: plain DXGI enumeration; the factory and adapters are released when dropped.
-    unsafe {
-        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return false };
-        (0..16u32).map_while(|i| factory.EnumAdapters1(i).ok()).any(|adapter| {
-            adapter.GetDesc1().is_ok_and(|d| ada_or_blackwell(d.VendorId, d.DeviceId))
-        })
-    }
+    crate::gpu::cards().iter().any(|c| ada_or_blackwell(c.vendor_id, c.device_id))
 }
 
 /// Owner 2026-12-06: "make skodar automatic on 40/50". With the frame generator left at Automatic
@@ -192,7 +185,7 @@ pub(crate) fn loading() -> bool {
 /// The host device could not be made through Streamline's interposer: it is made again with the
 /// system's loader, and Streamline's frame generation is off for the run.
 pub(crate) fn device_failed(error: &dyn std::fmt::Display) {
-    larp_d3d::use_loader(None);
+    crate::gpu::use_loader(None);
     let why = format!("no device through Streamline's interposer ({error})");
     tracing::warn!("Skodar (Streamline): {why}; the device is made with the system's Vulkan, frame generation off");
     let _ = MISSING.set(why);
@@ -274,7 +267,7 @@ fn load_and_init() -> Result<(), String> {
     supported(abi::FEATURE_REFLEX, "Reflex")?;
     // The host device loads Vulkan from the interposer: its device, swap chain and presents are
     // Streamline's to hook.
-    larp_d3d::use_loader(Some(path.clone()));
+    crate::gpu::use_loader(Some(path.clone()));
     tracing::info!(library = %path.display(), sdk = "2.14.16", "Streamline loaded (manual hooking, no downloads); the host device loads Vulkan from it");
     Ok(())
 }

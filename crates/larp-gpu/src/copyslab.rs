@@ -385,16 +385,7 @@ fn slabs() -> Option<&'static Slabs> {
 
 fn gpu_upload_supported() -> bool {
     let Some(host) = crate::host::host() else { return false };
-    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-    // SAFETY: a plain query into a struct of its size.
-    let asked = unsafe {
-        host.device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS16,
-            (&raw mut options).cast(),
-            size_of_val(&options) as u32,
-        )
-    };
-    asked.is_ok() && options.GPUUploadHeapSupported.as_bool()
+    host.device.card_upload()
 }
 
 fn nudge(s: &Slabs) {

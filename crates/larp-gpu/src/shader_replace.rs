@@ -453,31 +453,19 @@ fn blackwell_name(description: &str) -> bool {
     upper.contains("RTX 50")
 }
 
-/// The run's card (`crate::host::host_adapter_luid`), if it is NVIDIA's: whether it is an RTX 50, and its
-/// driver's version (61664 for 616.64), read from DXGI without making a device.
+/// The run's card (`crate::host::host_card`), if it is NVIDIA's: whether it is an RTX 50, and its
+/// driver's version (61664 for 616.64), read from the card list without making a device.
 fn nvidia_card() -> Option<(bool, Option<u32>)> {
-    use larp_d3d::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory4};
-    use larp_d3d::Interface;
     if crate::host::on_wine() {
         return None;
     }
-    let luid = crate::host::host_adapter_luid()?;
-    // SAFETY: plain DXGI queries.
-    unsafe {
-        let factory: IDXGIFactory4 = CreateDXGIFactory1().ok()?;
-        let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(luid).ok()?;
-        let desc = adapter.GetDesc1().ok()?;
-        if desc.VendorId != 0x10de {
-            return None;
-        }
-        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-        let name = String::from_utf16_lossy(&desc.Description[..len]);
-        let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|umd| {
-            let umd = umd as u64;
-            (((umd >> 16) & 0xffff) as u32 % 10) * 10_000 + (umd & 0xffff) as u32
-        });
-        Some((blackwell_name(&name), driver))
+    let card = crate::host::host_card()?;
+    if card.vendor_id != 0x10de {
+        return None;
     }
+    // NVIDIA's version on Vulkan: 10 bits of major, 8 of minor (616.64 is 61664 here).
+    let v = card.driver_version;
+    Some((blackwell_name(&card.name), Some((v >> 22) * 100 + ((v >> 14) & 0xff))))
 }
 
 /// Puts the `-Od` build of [`NVIDIA_SHADOW`] (`nvidia-od\` in `dir`) in place of the `-O3` one, or takes the

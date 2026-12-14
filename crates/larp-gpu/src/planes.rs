@@ -96,7 +96,7 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
+fn pass(device: &crate::gpu::Device) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| match Pass::new(device) {
         Ok(pass) => Some(pass),
@@ -109,7 +109,7 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
 }
 
 impl Pass {
-    fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
+    fn new(device: &crate::gpu::Device) -> windows::core::Result<Pass> {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let root = Self::make_root(device, 1)?;
         let views: crate::slots::Heap = crate::slots::heap(device.par_made(6), &D3D12_DESCRIPTOR_HEAP_DESC {
@@ -131,7 +131,7 @@ impl Pass {
     }
 
     /// The root signature: a table of `descriptors` plane views (t0 on), three constants, the sampler.
-    fn make_root(device: &ID3D12Device, descriptors: u32) -> windows::core::Result<Root> {
+    fn make_root(device: &crate::gpu::Device, descriptors: u32) -> windows::core::Result<Root> {
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
             NumDescriptors: descriptors,
@@ -191,7 +191,7 @@ impl Pass {
 
     /// The root signature `paint` draws with; `None` if the composite's could not be made (the two
     /// draws are used then).
-    fn root(&self, device: &ID3D12Device, paint: Paint) -> Option<&Root> {
+    fn root(&self, device: &crate::gpu::Device, paint: Paint) -> Option<&Root> {
         if paint != Paint::Composite {
             return Some(&self.root);
         }
@@ -207,7 +207,7 @@ impl Pass {
     }
 
     /// The pipeline that draws `paint` into a target of `format`.
-    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, paint: Paint, root: &Root) -> Option<Pso> {
+    fn pipeline(&self, device: &crate::gpu::Device, format: DXGI_FORMAT, paint: Paint, root: &Root) -> Option<Pso> {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, paint)) {
             return pipeline.clone();
@@ -223,7 +223,7 @@ impl Pass {
         pipeline
     }
 
-    fn make(device: &ID3D12Device, format: DXGI_FORMAT, paint: Paint, root: &Root) -> windows::core::Result<Pso> {
+    fn make(device: &crate::gpu::Device, format: DXGI_FORMAT, paint: Paint, root: &Root) -> windows::core::Result<Pso> {
         let vs = crate::host::program("planes.corner")?;
         let ps = crate::host::program(if paint == Paint::Composite { "planes.composite" } else { "planes.texel" })?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };

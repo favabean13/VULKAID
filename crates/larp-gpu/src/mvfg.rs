@@ -172,13 +172,13 @@ unsafe impl Send for Shared {}
 // SAFETY: as above.
 unsafe impl Sync for Shared {}
 
-fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
+fn shared(device: &crate::gpu::Device) -> Result<&'static Shared, String> {
     static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
     SHARED.get_or_init(|| Shared::new(device)).as_ref().map_err(Clone::clone)
 }
 
 impl Shared {
-    fn new(device: &ID3D12Device) -> Result<Shared, String> {
+    fn new(device: &crate::gpu::Device) -> Result<Shared, String> {
         let range = |kind, count, at| D3D12_DESCRIPTOR_RANGE {
             RangeType: kind,
             NumDescriptors: count,

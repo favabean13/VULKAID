@@ -588,6 +588,20 @@ first moved onto unchanged, goes away in steps, each built, tested and played:
           set on it); `larp-d3d`'s swap chain wraps one. The composition mode DXGI's
           `GetFrameStatisticsMedia` never told on Vulkan is gone from the `front` line, and
           the tearing query with it (interval 0 is Vulkan's immediate or mailbox mode).
+        - *Done:* the device. `larp-gpu`'s host holds its own (`gpu.rs`: the `larp-vk` device,
+          its lanes and the descriptor heaps' layouts), made with the options the SDKs ask for
+          before it (`ask_extensions`, `use_loader`, `use_pipeline_cache`, validation for
+          `LARP_D3D12_DEBUG`, breadcrumbs for device-removed data), on the card
+          `LARP_D3D12_ADAPTER` names in Vulkan's card list (`gpu::cards`). What D3D12 answered
+          through `CheckFeatureSupport` is read from the device's capabilities where it is
+          asked (ray queries, mesh shaders, depth bounds, sparse buffers, wave sizes, card
+          memory the processor maps, format support); copyable footprints, allocation sizes and
+          ray-tracing prebuild sizes are the device's own (`footprints`, `allocation`,
+          `prebuild`); the card's maker, name and driver are the card list's; the memory budget
+          is `VK_EXT_memory_budget`'s; HDR is Windows' display configuration. No DXGI factory,
+          adapter, output, info queue or debug interface is left in `larp-gpu`. Textures are
+          always castable (a Vulkan image takes views of any format of its size), so the
+          `ID3D12Device10` path is gone.
      10. `larp-d3d` deleted, its tests moved to `larp-vk` and `larp-gpu`; the D3D12
          descriptions' conversion (`pipeline.rs`, `root.rs`'s `from_versioned`) and type
          definitions moved to `larp-gpu`; the launcher's window (`apps/bandaid-launcher`

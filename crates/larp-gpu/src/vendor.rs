@@ -7,7 +7,6 @@
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-use larp_d3d::*;
 
 pub const NVIDIA: u32 = 0x10DE;
 pub const AMD: u32 = 0x1002;
@@ -35,18 +34,8 @@ pub fn vendor() -> u32 {
 }
 
 /// The host device is made: notes its card's maker.
-pub(crate) fn at_device(device: &ID3D12Device) {
-    // SAFETY: plain factory and adapter queries.
-    let desc = unsafe {
-        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
-            .and_then(|a| a.GetDesc1())
-    };
-    match desc {
-        Ok(desc) => {
-            VENDOR.store(desc.VendorId, Relaxed);
-            tracing::info!("host GPU: {} (vendor {:#06x}, device {:#06x})", name(desc.VendorId), desc.VendorId, desc.DeviceId);
-        }
-        Err(e) => tracing::warn!(error = %e, "host GPU: its maker is not known (NVIDIA's features are tried)"),
-    }
+pub(crate) fn at_device(device: &crate::gpu::Device) {
+    let (vendor, id) = (device.vendor(), device.vk().props.device_id);
+    VENDOR.store(vendor, Relaxed);
+    tracing::info!("host GPU: {} (vendor {vendor:#06x}, device {id:#06x})", name(vendor));
 }

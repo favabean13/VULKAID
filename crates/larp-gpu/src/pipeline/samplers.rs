@@ -26,7 +26,6 @@ use std::sync::{Mutex, OnceLock};
 use larp_shader::emit::StaticSampler;
 use larp_d3d::ID3DBlob;
 use larp_d3d::*;
-use larp_d3d::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
 
 /// Filter, the three address modes, LOD bias (bits), anisotropy, comparison,
 /// border, least and greatest LOD (bits).
@@ -77,7 +76,7 @@ static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
 
 /// Makes the title's samplers in their order. Called right after the device
 /// is made, before anything else has a static sampler.
-pub(crate) fn prime(device: &ID3D12Device) {
+pub(crate) fn prime(device: &crate::gpu::Device) {
     if crate::host::on_wine() || !nvidia(device) {
         return;
     }
@@ -103,7 +102,7 @@ pub(crate) fn prime(device: &ID3D12Device) {
 /// For a sampler not in [`TITLE`] the place is this run's own, and so is the
 /// name: a later run never reads the blob. Call before the root signature is
 /// made.
-pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u8> {
+pub(crate) fn places(device: &crate::gpu::Device, samplers: &[StaticSampler]) -> Vec<u8> {
     let Some(made) = MADE.get().filter(|_| !samplers.is_empty()) else {
         return Vec::new();
     };
@@ -134,14 +133,8 @@ fn run() -> u128 {
     *RUN.get_or_init(|| std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_nanos()) ^ u128::from(std::process::id()) << 96)
 }
 
-fn nvidia(device: &ID3D12Device) -> bool {
-    // SAFETY: plain calls on live objects.
-    unsafe {
-        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
-            .and_then(|a| a.GetDesc1())
-            .is_ok_and(|d| d.VendorId == 0x10de)
-    }
+fn nvidia(device: &crate::gpu::Device) -> bool {
+    device.vendor() == 0x10de
 }
 
 fn words(s: &StaticSampler) -> Words {
@@ -161,7 +154,7 @@ fn words(s: &StaticSampler) -> Words {
 }
 
 /// A root signature with the one static sampler `w`.
-fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<Root> {
+fn root_with(device: &crate::gpu::Device, w: &Words) -> windows::core::Result<Root> {
     let sampler = D3D12_STATIC_SAMPLER_DESC {
         Filter: D3D12_FILTER(w[0] as i32),
         AddressU: D3D12_TEXTURE_ADDRESS_MODE(w[1] as i32),

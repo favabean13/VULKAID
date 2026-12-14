@@ -50,7 +50,7 @@ pub(crate) fn as_d3d(desc: &ResourceDesc) -> &D3D12_RESOURCE_DESC {
 }
 
 #[inline]
-fn vk(desc: &D3D12_RESOURCE_DESC) -> &ResourceDesc {
+pub(crate) fn vk(desc: &D3D12_RESOURCE_DESC) -> &ResourceDesc {
     // SAFETY: as in `as_d3d`.
     unsafe { &*std::ptr::from_ref(desc).cast() }
 }

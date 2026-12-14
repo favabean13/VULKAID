@@ -69,7 +69,7 @@ fn make() -> windows::core::Result<Clamp> {
 }
 
 /// The clamp: `shaders/indirect_clamp.hlsl`, compiled to SPIR-V with the crate (`larp_spirv`).
-fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
+fn make_for(device: &crate::gpu::Device) -> windows::core::Result<Clamp> {
     let code = larp_d3d::program("indirect_clamp")?;
     let root = root_signature(device)?;
     // SAFETY: the blob's own bytes.
@@ -88,7 +88,7 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 }
 
 /// Constants b0 (six words), SRVs t0..t1, and UAVs u0..u1.
-fn root_signature(device: &ID3D12Device) -> windows::core::Result<Root> {
+fn root_signature(device: &crate::gpu::Device) -> windows::core::Result<Root> {
     crate::host::root_signature_from_params(
         device,
         &[

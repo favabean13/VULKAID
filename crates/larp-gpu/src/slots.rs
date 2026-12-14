@@ -2,9 +2,10 @@
 
 use std::sync::Arc;
 
+use crate::gpu::error as vk;
 use larp_d3d::{
     D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-    D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, ID3D12Device, vk,
+    D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
 };
 use windows::core::Result;
 
@@ -12,7 +13,7 @@ use windows::core::Result;
 pub(crate) type Heap = Arc<larp_vk::SlotHeap>;
 
 /// A descriptor heap of `desc`.
-pub(crate) fn heap(device: &ID3D12Device, desc: &D3D12_DESCRIPTOR_HEAP_DESC) -> Result<Heap> {
+pub(crate) fn heap(device: &crate::gpu::Device, desc: &D3D12_DESCRIPTOR_HEAP_DESC) -> Result<Heap> {
     let lanes = device.lanes();
     lanes.alive().map_err(vk)?;
     let made = larp_vk::SlotHeap::new(

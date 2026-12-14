@@ -173,12 +173,12 @@ pub(crate) fn resolve(
 
 /// A query heap of `count` queries of `kind`.
 pub(crate) fn query_heap(
-    device: &larp_d3d::ID3D12Device,
+    device: &crate::gpu::Device,
     kind: larp_vk::QueryKind,
     count: u32,
 ) -> windows::core::Result<larp_vk::QueryHeap> {
     let made = larp_vk::QueryHeap::new(device.vk(), kind, count.max(1));
-    device.lanes().check(made).map_err(larp_d3d::vk)
+    device.lanes().check(made).map_err(crate::gpu::error)
 }
 
 /// `BeginQuery` (`begin`) or `EndQuery` of query `index` of `heap`.
@@ -313,7 +313,7 @@ pub(crate) fn copy_structure(list: &crate::cmd::List, to: u64, from: u64, compac
 ///
 /// # Safety
 /// `d`'s arrays (of descriptions or pointers to them) hold `NumDescs` entries.
-unsafe fn build_inputs<'a>(
+pub(crate) unsafe fn build_inputs<'a>(
     d: &larp_d3d::D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
     geometries: &'a mut Vec<larp_vk::Geometry>,
 ) -> larp_vk::BuildInputs<'a> {

@@ -234,14 +234,14 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
-fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
+fn pass(device: &crate::gpu::Device) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its heap or root signature ({e})"))).ok())
         .as_ref()
 }
 
 impl Pass {
-    fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
+    fn new(device: &crate::gpu::Device) -> windows::core::Result<Pass> {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
@@ -296,7 +296,7 @@ impl Pass {
     }
 
     /// The pipeline that draws into a target of `format`.
-    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT) -> Option<Pso> {
+    fn pipeline(&self, device: &crate::gpu::Device, format: DXGI_FORMAT) -> Option<Pso> {
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, pipeline)) = made.iter().find(|m| m.0 == format.0) {
             return pipeline.clone();
@@ -306,7 +306,7 @@ impl Pass {
         pipeline
     }
 
-    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<Pso> {
+    fn make(&self, device: &crate::gpu::Device, format: DXGI_FORMAT) -> windows::core::Result<Pso> {
         let vs = crate::host::program("postfx.vs")?;
         let ps = crate::host::program("postfx.ps")?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
@@ -338,7 +338,7 @@ impl Pass {
 
     /// Our texture for a target of `desc`: the one there is if it has the
     /// target's size and format, else a new one in the common layout.
-    fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<crate::res::Res> {
+    fn copy(&self, device: &crate::gpu::Device, desc: &D3D12_RESOURCE_DESC) -> Option<crate::res::Res> {
         let mut copy = self.copy.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = copy.as_ref() {
             let d = c.d3d();
@@ -376,15 +376,8 @@ impl Pass {
 }
 
 /// Whether pixel shaders on the host can load `format` and draw into it.
-fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
-    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
-    // SAFETY: a plain query into a struct of its size.
-    let asked = unsafe {
-        device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut support).cast(), size_of_val(&support) as u32)
-    };
-    asked.is_ok()
-        && support.Support1.0 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD.0 != 0
-        && support.Support1.0 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0 != 0
+fn usable(device: &crate::gpu::Device, format: DXGI_FORMAT) -> bool {
+    device.supports(format, D3D12_FORMAT_SUPPORT1_SHADER_LOAD.0 | D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0, 0)
 }
 
 /// A draw of the title's composite into `target` (the host texture of its

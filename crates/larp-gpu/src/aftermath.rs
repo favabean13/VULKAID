@@ -227,7 +227,7 @@ pub(crate) fn enable() {
         tracing::warn!("Aftermath: crash dumps were not enabled: {}; off", said(result));
         return;
     }
-    larp_d3d::ask_extensions(&[], &[c"VK_NV_device_diagnostics_config", c"VK_NV_device_diagnostic_checkpoints"]);
+    crate::gpu::ask_extensions(&[], &[c"VK_NV_device_diagnostics_config", c"VK_NV_device_diagnostic_checkpoints"]);
     tracing::debug!(
         folder = %lib.folder.display(),
         "Aftermath: on; the driver tracks resources and keeps the shaders' debug information, and a fault's dump goes to the folder"

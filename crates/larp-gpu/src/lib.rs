@@ -39,6 +39,7 @@ mod byteviews;
 mod made;
 mod cmd;
 mod sync;
+mod gpu;
 mod pso;
 mod slots;
 mod res;

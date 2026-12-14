@@ -12,7 +12,7 @@
 use crate::pso::{Pso, Root};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use larp_d3d::{ID3D12Device, fail, invalid};
+use larp_d3d::{fail, invalid};
 use larp_vk::{Desc, HeapBind, Kept, Pushed, QueueKind, vk};
 use windows::core::Result;
 
@@ -158,7 +158,7 @@ unsafe impl Send for Rec {}
 pub(crate) struct List(Arc<Shared>);
 
 pub(crate) struct Shared {
-    device: ID3D12Device,
+    device: crate::gpu::Device,
     kind: QueueKind,
     rec: Mutex<Rec>,
 }
@@ -378,7 +378,7 @@ impl larp_vk::Resolve for Resolver<'_> {
 
 impl List {
     /// A closed list for queue `kind` of `device`, with no allocator: [`Self::reset`] opens it.
-    pub(crate) fn new(device: &ID3D12Device, kind: QueueKind) -> List {
+    pub(crate) fn new(device: &crate::gpu::Device, kind: QueueKind) -> List {
         let layouts = device.heap_layouts();
         List(Arc::new(Shared {
             device: device.clone(),
@@ -402,7 +402,7 @@ impl List {
 
     /// A list open on `allocator`.
     pub(crate) fn open(
-        device: &ID3D12Device,
+        device: &crate::gpu::Device,
         kind: QueueKind,
         allocator: &Arc<Allocator>,
     ) -> Result<List> {
@@ -538,7 +538,7 @@ impl List {
 impl Rec {
     /// Applies the bind point's pipeline and changed root arguments before a draw or dispatch:
     /// whether there is a pipeline to run.
-    fn flush(&mut self, device: &ID3D12Device, compute: bool) -> Result<bool> {
+    fn flush(&mut self, device: &crate::gpu::Device, compute: bool) -> Result<bool> {
         let Rec {
             vk,
             open,
@@ -587,7 +587,7 @@ impl Rec {
 /// An open list under its lock ([`List::direct`]).
 pub(crate) struct Direct<'a> {
     rec: &'a mut Rec,
-    device: &'a ID3D12Device,
+    device: &'a crate::gpu::Device,
 }
 
 impl Direct<'_> {

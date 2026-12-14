@@ -13,32 +13,11 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use larp_d3d::ID3D12Device10;
-
 /// The pairs (format written, format read through a placed view): the
 /// title states one (R32_UINT written, R9G9B9E5 read).
 /// A pair is added only when a copy's first line ("read
 /// from that texture by a copy on the host") names it.
 const CASTS: [(u32, u32); 1] = [(42, 67)];
-
-/// The host device to make castable textures with: if the host has
-/// `ID3D12Device10` and reports relaxed format casting. Asked once
-/// (`Host::format_casting`), and said.
-pub(crate) fn casting() -> Option<&'static ID3D12Device10> {
-    static SAID: std::sync::Once = std::sync::Once::new();
-    let host = crate::host::host()?;
-    let (device, relaxed, device10) = host.format_casting();
-    SAID.call_once(|| {
-        tracing::info!(
-            relaxed_format_casting = relaxed,
-            device10,
-            "format views: a texture shaders write in a format the pair table casts is made castable to the format it \
-             is read in, and the views placed at its memory in that format are views of it (without the host's \
-             answer: copied into a texture of their own)"
-        );
-    });
-    device
-}
 
 /// Whether the pair table casts textures written as `written` to `read`.
 pub(crate) fn pair(written: u32, read: u32) -> bool {
@@ -76,9 +55,8 @@ pub(crate) enum N {
     Alive,
     AliveBytes,
     AliveViewed,
-    /// Host textures that would have been castable, made as before: the
-    /// host has no answer; its creation failed.
-    NoCap,
+    /// Host textures that would have been castable, made as before: their
+    /// creation failed.
     Failed,
     /// Slots of cast views made: views of the written texture.
     Views,
@@ -170,7 +148,7 @@ pub(crate) fn report(frames: f64) {
     let at = |n: N| c[n as usize];
     tracing::debug!(
         "  format views: castable host textures made {}, alive {} ({:.1} MB), alive with a cast view {}; made \
-         not castable: no host answer {}, creation failed {}; cast views made {}; left to the copy: shape {}, not \
+         not castable: creation failed {}; cast views made {}; left to the copy: shape {}, not \
          castable {}; per frame: alias copies {:.1}, commands writing a texture and reading its cast view \
          {:.1} (since the start, by program: {}); views of another family refused {}; same-family views given the \
          texture's format, by pair (texture->view): {}, other pairs {}; title castable lists {}",
@@ -178,7 +156,6 @@ pub(crate) fn report(frames: f64) {
         at(N::Alive),
         at(N::AliveBytes) as f64 / 1e6,
         at(N::AliveViewed),
-        at(N::NoCap),
         at(N::Failed),
         at(N::Views),
         at(N::LeftShape),

@@ -2,11 +2,11 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::gpu::error as vk;
 use larp_d3d::pipeline::Native;
 use larp_d3d::{
     D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_GRAPHICS_PIPELINE_STATE_DESC,
-    D3D12_PIPELINE_STATE_STREAM_DESC, D3D12_VERSIONED_ROOT_SIGNATURE_DESC, ID3D12Device, invalid,
-    vk,
+    D3D12_PIPELINE_STATE_STREAM_DESC, D3D12_VERSIONED_ROOT_SIGNATURE_DESC, invalid,
 };
 use windows::core::Result;
 
@@ -14,7 +14,7 @@ use windows::core::Result;
 pub(crate) type Root = Arc<larp_vk::RootSignature>;
 
 /// A root signature from its serialized form.
-pub(crate) fn root(device: &ID3D12Device, bytes: &[u8]) -> Result<Root> {
+pub(crate) fn root(device: &crate::gpu::Device, bytes: &[u8]) -> Result<Root> {
     let desc = larp_vk::RootDesc::parse(bytes).map_err(|e| invalid(e.to_string()))?;
     made_root(device, desc)
 }
@@ -24,7 +24,7 @@ pub(crate) fn root(device: &ID3D12Device, bytes: &[u8]) -> Result<Root> {
 /// # Safety
 /// `desc` points at live parameters, ranges and samplers, as D3D12 asks.
 pub(crate) unsafe fn root_of(
-    device: &ID3D12Device,
+    device: &crate::gpu::Device,
     desc: &D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
 ) -> Result<(Root, Vec<u8>)> {
     // SAFETY: the caller's.
@@ -33,7 +33,7 @@ pub(crate) unsafe fn root_of(
     Ok((made_root(device, desc)?, bytes))
 }
 
-fn made_root(device: &ID3D12Device, desc: larp_vk::RootDesc) -> Result<Root> {
+fn made_root(device: &crate::gpu::Device, desc: larp_vk::RootDesc) -> Result<Root> {
     let lanes = device.lanes();
     lanes.alive().map_err(vk)?;
     let made = lanes.check(larp_vk::RootSignature::new(device.heap_layouts(), desc));
@@ -57,7 +57,7 @@ impl PartialEq for Pso {
 }
 
 impl Pso {
-    fn of(device: &ID3D12Device, native: Result<Native>) -> Result<Self> {
+    fn of(device: &crate::gpu::Device, native: Result<Native>) -> Result<Self> {
         Ok(Self(Arc::new(State {
             native: native?,
             device: device.vk().clone(),
@@ -70,7 +70,7 @@ impl Pso {
     /// # Safety
     /// The description's program alive.
     pub(crate) unsafe fn compute(
-        device: &ID3D12Device,
+        device: &crate::gpu::Device,
         root: &Root,
         d: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
     ) -> Result<Self> {
@@ -85,7 +85,7 @@ impl Pso {
     /// # Safety
     /// The description's pointers alive.
     pub(crate) unsafe fn graphics(
-        device: &ID3D12Device,
+        device: &crate::gpu::Device,
         root: &Root,
         d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     ) -> Result<Self> {
@@ -100,7 +100,7 @@ impl Pso {
     /// # Safety
     /// The stream's bytes and the pointers in them alive.
     pub(crate) unsafe fn stream(
-        device: &ID3D12Device,
+        device: &crate::gpu::Device,
         root: &Root,
         d: &D3D12_PIPELINE_STATE_STREAM_DESC,
     ) -> Result<Self> {

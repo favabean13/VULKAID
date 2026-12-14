@@ -268,21 +268,9 @@ pub(crate) fn target_format(format: u32) -> u32 {
             let Some(host) = crate::host::host() else {
                 return false;
             };
-            let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
-                Format: larp_d3d::DXGI_FORMAT(f as i32),
-                ..Default::default()
-            };
-            // SAFETY: a plain query into our own structure.
-            let asked = unsafe {
-                host.device.CheckFeatureSupport(
-                    D3D12_FEATURE_FORMAT_SUPPORT,
-                    (&raw mut support).cast(),
-                    size_of_val(&support) as u32,
-                )
-            };
             let both = D3D12_FORMAT_SUPPORT1_RENDER_TARGET.0
                 | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
-            let refused = asked.is_err() || support.Support1.0 & both != both;
+            let refused = !host.device.supports(larp_d3d::DXGI_FORMAT(f as i32), both, 0);
             if refused {
                 tracing::debug!(
                     format = f,
@@ -478,7 +466,7 @@ fn twin_texture(
         let mut bytes = 0;
         // SAFETY: a plain query; the out pointer is ours.
         unsafe {
-            host.device.GetCopyableFootprints(
+            host.device.footprints(
                 of,
                 planes,
                 planes,
@@ -1807,8 +1795,7 @@ fn host_bytes(desc: larp_d3d::D3D12_RESOURCE_DESC) -> u64 {
     let Some(host) = crate::host::host() else {
         return 0;
     };
-    // SAFETY: a plain query on a live device.
-    unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
+    host.device.allocation(&desc).SizeInBytes
 }
 
 impl HostTexture {
@@ -2154,11 +2141,7 @@ fn host_texture(
         crate::host::note_texture(what, &texture);
         return Some((texture, Box::default()));
     };
-    let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
-    if !casts.is_empty() && crate::formatviews::casting().is_none() {
-        crate::formatviews::add(crate::formatviews::N::NoCap, 1);
-        casts.clear();
-    }
+    let casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
     // (A Vulkan image takes views of any format of its size: the list is its views'.)
     let in_pool = if at != 0 { crate::poolheap::texture(at, crate::res::as_d3d(&d)) } else { None };
     let placed = in_pool.and_then(|(heap, offset)| {
@@ -2570,11 +2553,7 @@ pub(crate) extern "system" fn create_at_address(
             // `host_texture`).
             let plain = unsafe { std::ptr::from_ref(&d).cast::<larp_d3d::D3D12_RESOURCE_DESC>().read() };
             // (The title gives an object at an address no castable list.)
-            let casts = if crate::formatviews::casting().is_some() {
-                crate::formatviews::casts_for(d.format, d.flags, d.sample_count, &[])
-            } else {
-                Vec::new()
-            };
+            let casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, &[]);
             crate::poolheap::member(object, address as usize, (address + title.size) as usize, plain, casts.into_boxed_slice());
         }
     }

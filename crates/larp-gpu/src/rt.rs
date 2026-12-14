@@ -103,7 +103,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use larp_d3d::*;
-use larp_d3d::Interface;
 
 use crate::askwhy::{Ask, Who};
 use crate::host::{HostList, host, transition};
@@ -166,7 +165,7 @@ const NONE: u32 = u32::MAX;
 /// What the host side needs, made once: the device's ray-tracing interface, our passes,
 /// the empty top level and the counters' buffer.
 struct Ready {
-    device: ID3D12Device5,
+    device: crate::gpu::Device,
     decode: Pass,
     positions: Pass,
     /// The empty top level (built and run before anything could bind it).
@@ -234,23 +233,15 @@ fn made() -> Option<&'static Ready> {
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
     let host = host()?;
-    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
-    // SAFETY: a plain query into a struct of its size.
-    let asked = unsafe {
-        host.device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS5,
-            (&raw mut options).cast(),
-            size_of_val(&options) as u32,
-        )
-    };
-    let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
+    // ray queries only (inline ray tracing, 1.1's): no state objects
+    let tier = if host.device.vk().caps.ray_query { D3D12_RAYTRACING_TIER_1_1.0 } else { 0 };
     TIER.store(tier as u64, Ordering::Relaxed);
     tracing::info!(tier = format_args!("{}.{}", tier / 10, tier % 10), "host ray tracing: the device's ray-tracing tier");
     if tier < D3D12_RAYTRACING_TIER_1_1.0 {
         tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
         return None;
     }
-    let device = host.device.cast::<ID3D12Device5>().ok()?;
+    let device = host.device.clone();
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
     let positions = pass(&host.device, "quantised positions", POSITIONS, &DECODE_ROOT)?;
     let size = pool_bytes();
@@ -286,7 +277,7 @@ fn make_ready() -> Option<Ready> {
 /// pool is a reserved buffer ([`Sparse`], chunks of [`POOL_CHUNK`]): a run uses what its
 /// triangles need of it, and its offsets stay where they are. Where one cannot be made it is
 /// made whole.
-fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
+fn make_copies(device: &crate::gpu::Device, size: u64) -> Option<Copies> {
     let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
@@ -536,7 +527,7 @@ const X_ARRAYS_MOVED: usize = 9;
 static POS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// The empty top level, built on a list of ours and run now.
-fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<crate::res::Res> {
+fn make_empty(host: &'static crate::host::Host, device: &crate::gpu::Device) -> Option<crate::res::Res> {
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
@@ -544,7 +535,7 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     };
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
     // SAFETY: plain inputs, no descriptions.
-    unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+    unsafe { device.prebuild(&inputs, &mut info) };
     let structure = buffer(info.ResultDataMaxSizeInBytes, "ray tracing structure")?;
     let scratch = buffer(info.ScratchDataSizeInBytes.max(256), "ray tracing scratch")?;
     crate::host::name_res(&structure, || "host ray tracing: the empty top level".into());
@@ -2437,7 +2428,7 @@ fn size_job(ready: &Ready, job: &mut Job) {
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
     let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    unsafe { ready.device.prebuild(&inputs, &mut job.info) };
 }
 
 thread_local! {
@@ -2676,7 +2667,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        unsafe { ready.device.prebuild(&inputs, &mut info) };
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -3643,7 +3634,7 @@ const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
 /// One of our passes, `source` compiled for a root signature of `shape`.
 /// (`module`: the pass's `larp_spirv` module, `shaders/<module>.hlsl` compiled with the crate.)
-fn pass(device: &ID3D12Device, what: &str, module: &str, shape: &RootShape) -> Option<Pass> {
+fn pass(device: &crate::gpu::Device, what: &str, module: &str, shape: &RootShape) -> Option<Pass> {
     let code = match larp_d3d::program(module) {
         Ok(code) => code,
         Err(e) => {

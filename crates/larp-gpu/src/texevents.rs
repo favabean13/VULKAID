@@ -220,7 +220,7 @@ fn footprints(d: &D3D12_RESOURCE_DESC, first: u32, base: u32) -> Option<Footprin
         let mut bytes = 0;
         // SAFETY: outputs for `count` subresources.
         unsafe {
-            host.device.GetCopyableFootprints(
+            host.device.footprints(
                 d,
                 start,
                 count,
@@ -341,19 +341,12 @@ fn hash_runs(bytes: &[u8], runs: &[(u64, u64)]) -> blake3::Hash {
 fn unaligned_blocks() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let Some(host) = crate::host::host() else { return false };
-        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS8::default();
-        // SAFETY: a plain query into a struct of its size.
-        let asked = unsafe {
-            host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS8, (&raw mut o).cast(), size_of_val(&o) as u32)
-        };
-        let on = asked.is_ok() && o.UnalignedBlockTexturesSupported.as_bool();
+        // (Vulkan's images of block formats need no whole blocks at the top level)
         tracing::debug!(
-            unaligned_blocks = on,
-            "texture events: block-compressed host textures that start at a level smaller than the block{}",
-            if on { " are made with that level on top" } else { " keep the title's top level" }
+            "texture events: block-compressed host textures that start at a level smaller than the block are made \
+             with that level on top"
         );
-        on
+        true
     })
 }
 
@@ -609,11 +602,8 @@ impl Hosted {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
                 };
-                // SAFETY: plain queries on a live resource and device.
-                let (made, bytes) = unsafe {
-                    let made = texture.d3d();
-                    (made, host.device.GetResourceAllocationInfo(0, &[*made]).SizeInBytes)
-                };
+                let made = texture.d3d();
+                let bytes = host.device.allocation(made).SizeInBytes;
                 // What the footprints go by ([`footprints`]).
                 let d = &self.desc;
                 let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)

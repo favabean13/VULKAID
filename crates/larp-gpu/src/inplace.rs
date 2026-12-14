@@ -294,7 +294,7 @@ pub(crate) fn line(frames: f64) {
 /// end)` listed (handle, size, committed whole, the heap's bytes they show), each whole one opened and a
 /// buffer placed at its first window, with what the host answered; where views do not show the range,
 /// the kinds of memory there (`VirtualQuery`). Once, at the fill.
-pub(crate) fn probe_heap(device: &ID3D12Device, start: usize, end: usize) {
+pub(crate) fn probe_heap(device: &crate::gpu::Device, start: usize, end: usize) {
     if mode() == Mode::Off {
         return;
     }
@@ -359,8 +359,7 @@ pub(crate) fn probe_heap(device: &ID3D12Device, start: usize, end: usize) {
             bytes >> 10
         );
     }
-    // SAFETY: a device of the host's.
-    let removed = unsafe { device.GetDeviceRemovedReason() };
+    let removed = device.alive();
     tracing::info!("bandaid in place probe: done, the device's removed reason {removed:?}");
 }
 
@@ -408,7 +407,6 @@ mod tests {
     #[test]
     #[ignore = "driver test: needs the card"]
     fn driver_copies_from_a_section_in_place() {
-        use larp_d3d::D3D_FEATURE_LEVEL_12_0;
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Memory::{
             CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, SEC_COMMIT,
@@ -435,9 +433,7 @@ mod tests {
                 *b = pattern(i, 1);
             }
 
-            let mut device: Option<ID3D12Device> = None;
-            larp_d3d::D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
-            let device = device.unwrap();
+            let device = crate::gpu::Device::new(None).unwrap();
             let opened = std::time::Instant::now();
             let heap = open(device.vk(), handle as usize).expect("OpenExistingHeapFromFileMapping");
             let d = heap.vk();
@@ -506,7 +502,7 @@ mod tests {
             });
             let took = run(&many, 3);
             println!("64 copies of 64 KiB in place in {took:?} (submit to fence)");
-            assert!(device.GetDeviceRemovedReason().is_ok(), "device removed");
+            assert!(device.alive().is_ok(), "device removed");
 
             drop((w0, w1, heap));
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.Value });

@@ -96,7 +96,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 // SAFETY: plain queries; the out pointers are ours and
                 // hold `parts` layouts each.
                 unsafe {
-                    host.device.GetCopyableFootprints(
+                    host.device.footprints(
                         of_from,
                         0,
                         parts,
@@ -106,7 +106,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         None,
                         Some(&mut bytes[0]),
                     );
-                    host.device.GetCopyableFootprints(
+                    host.device.footprints(
                         of_to,
                         0,
                         parts,

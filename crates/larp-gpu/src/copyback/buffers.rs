@@ -321,7 +321,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     let mut total = 0u64;
     // SAFETY: outputs for one subresource.
     unsafe {
-        host.device.GetCopyableFootprints(
+        host.device.footprints(
             d,
             0,
             1,
@@ -532,7 +532,7 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
     let mut rows = 0u32;
     // SAFETY: outputs for one subresource.
     unsafe {
-        host.device.GetCopyableFootprints(d, subresource, 1, 0, Some(&raw mut footprint), Some(&raw mut rows), None, None)
+        host.device.footprints(d, subresource, 1, 0, Some(&raw mut footprint), Some(&raw mut rows), None, None)
     };
     if footprint.Footprint.RowPitch == 0 || rows == 0 {
         return Err("no copyable footprint of the item's level");

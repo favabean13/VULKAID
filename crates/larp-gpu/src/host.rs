@@ -15,12 +15,10 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 
 use larp_d3d::RECT;
-use larp_d3d::D3D_FEATURE_LEVEL_12_0;
 use larp_d3d::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use larp_d3d::Interface;
 use windows::core::{PCWSTR, w};
 
 use crate::askwhy::{Ask, Who};
@@ -65,7 +63,7 @@ thread_local! {
 }
 
 pub(crate) struct Host {
-    pub(crate) device: ID3D12Device,
+    pub(crate) device: crate::gpu::Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [crate::sync::Queue; 2],
     /// Each queue's fence, signalled behind what goes to it.
@@ -112,12 +110,7 @@ pub(crate) struct Host {
     /// The size of a render target descriptor, for the slots of the
     /// threads' own view heaps ([`TargetViews`]; the depth heap has one).
     rtv_size: u32,
-    /// With `LARP_D3D12_DEBUG` set: the debug layer's messages.
-    messages: Option<ID3D12InfoQueue>,
     presenter: Mutex<Option<Presenter>>,
-    /// The adapter the device is on, for its memory budget
-    /// ([`Host::video_memory`]); `None` if the system does not name it.
-    adapter: Option<IDXGIAdapter3>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -968,11 +961,8 @@ pub(crate) fn note_texture(what: &'static str, texture: &crate::res::Res) {
         return;
     }
     let Some(host) = host() else { return };
-    // SAFETY: plain queries of a live texture and the device.
-    let (desc, size) = unsafe {
-        let desc = texture.d3d();
-        (desc, host.device.GetResourceAllocationInfo(0, &[*desc]).SizeInBytes)
-    };
+    let desc = texture.d3d();
+    let size = host.device.allocation(desc).SizeInBytes;
     if size < (1 << 20) {
         return;
     }
@@ -1894,19 +1884,16 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
     let mut removed = false;
     if let Some(host) = host() {
-        // SAFETY: a plain query.
-        if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
+        if let Err(e) = host.device.alive() {
             removed = true;
             text.push_str(&format!("; device removed: {e}"));
             log_removal_context();
         }
-        match host.log_messages() {
-            Some(first) => text.push_str(&format!("; debug layer: {first}")),
-            None if host.messages.is_none() => text.push_str(
+        if !crate::gpu::VALIDATION.load(Ordering::Relaxed) {
+            text.push_str(
                 "; no validation messages (LARP_D3D12_DEBUG=1 turns the Khronos validation layer on, \
                  LARP_VK_BREADCRUMBS=1 the lists' breadcrumbs)",
-            ),
-            None => {}
+            );
         }
     }
     tracing::error!("{text}");
@@ -1947,46 +1934,14 @@ fn create() -> windows::core::Result<Host> {
     // And Skodar (Streamline), where its frame generation was chosen: the
     // device then loads Vulkan from its interposer.
     crate::skodar::init();
-    // SAFETY: plain D3D12 object creation with valid descriptions.
+    // SAFETY: plain object creation.
     unsafe {
-        // The debug layer under its switch, in every build: a fault that
+        // Vulkan's validation layer under its switch, in every build: a fault that
         // shows only at a release build's frame times is looked for there.
         let debug = std::env::var_os("LARP_D3D12_DEBUG").is_some();
-        if debug {
-            let mut layer: Option<ID3D12Debug> = None;
-            match D3D12GetDebugInterface(&mut layer) {
-                Ok(()) => layer.iter().for_each(|l| l.EnableDebugLayer()),
-                Err(e) => tracing::warn!(error = %e, "D3D12 debug layer: not available (LARP_D3D12_DEBUG)"),
-            }
-            // GPU-based validation (`LARP_D3D12_GBV`): out-of-range
-            // descriptor heap indices and the like become messages naming
-            // the command instead of page faults. Without state tracking
-            // (directly indexed textures are not transitioned).
-            if std::env::var_os("LARP_D3D12_GBV").is_some()
-                && let Some(l) = &layer
-            {
-                if let Ok(d1) = l.cast::<ID3D12Debug1>() {
-                    d1.SetEnableGPUBasedValidation(true);
-                }
-                if let Ok(d2) = l.cast::<ID3D12Debug2>() {
-                    d2.SetGPUBasedValidationFlags(
-                        D3D12_GPU_BASED_VALIDATION_FLAGS_DISABLE_STATE_TRACKING,
-                    );
-                }
-                tracing::debug!("D3D12 debug layer: GPU-based validation on (LARP_D3D12_GBV)");
-            }
-        }
-        // Device-removed data (the command that faulted, the faulting
-        // address), read when the device is removed.
-        if dred_on() {
-            let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
-            if D3D12GetDebugInterface(&mut dred).is_ok()
-                && let Some(dred) = dred
-            {
-                dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-                dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-            }
-        }
+        crate::gpu::VALIDATION.store(debug, Ordering::Relaxed);
+        // Breadcrumbs (the command that faulted), told when the device is lost.
+        crate::gpu::BREADCRUMBS.store(dred_on(), Ordering::Relaxed);
         // The card: the default one, or a discrete card beside an integrated
         // default (`host_device`, from larp-dilih).
         // NGX's Vulkan extensions, asked before the device is made.
@@ -2003,40 +1958,11 @@ fn create() -> windows::core::Result<Host> {
         crate::vendor::at_device(&device);
         // Before anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);
-        // bandaid, a test switch (`LARP_D3D12_BACKGROUND=0`; after darner's `DARNER_D3D12_BACKGROUND`, its
-        // `darner-gpu` `host.rs`): the runtime's background work is switched off for this run, to tell whether
-        // the "D3D Background Thread"s' bursts under deferral (30 to 150 ms of processor a frame) are the driver
-        // compiling shaders again or the freeing of objects.
-        if std::env::var_os("LARP_D3D12_BACKGROUND").is_some_and(|v| v == "0")
-            && let Ok(device6) = device.cast::<ID3D12Device6>()
-        {
-            let set = device6.SetBackgroundProcessingMode(
-                D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
-                D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
-                None,
-                None,
-            );
-            tracing::info!(ok = set.is_ok(), "the host's background shader work is switched off (LARP_D3D12_BACKGROUND=0)");
-        }
-        // The runtime's background work (the driver compiling shaders again
-        // on the "D3D Background Thread"s, for minutes after pipelines were
-        // made or loaded) is left as it is: while those threads ran, the
-        // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
-        // moment they stopped (one run), but whether
-        // the card is slower with the shaders it then keeps is not known.
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
-        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
-        if device
-            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
-            .is_ok()
-        {
-            tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
-            larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
-        }
-        let messages = debug
-            .then(|| device.cast::<ID3D12InfoQueue>().ok())
-            .flatten();
+        let (min, max) = device.vk().caps.subgroup_sizes;
+        tracing::info!(min, max, "host device: wave lanes");
+        larp_shader::emit::set_host_max_wave(max);
         // bandaid (`crate::front`): the card scheduler's class of the process is logged (and asked for with
         // LARP_GPU_CLASS).
         crate::front::start();
@@ -2052,14 +1978,8 @@ fn create() -> windows::core::Result<Host> {
         let tiles_fence = crate::sync::Fence::new(device.par_made(8))?;
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = larp_vk::INCREMENT;
-        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
-            .ok();
         // The card's maker, for the translator's AMD-compiler switches (off elsewhere unless asked).
-        if let Some(d) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
-            larp_shader::emit::set_host_vendor(d.VendorId);
-        }
-        tracing::info!("host device: D3D12 device made");
+        larp_shader::emit::set_host_vendor(device.vendor());
         Ok(Host {
             device,
             queues: [queue, compute],
@@ -2079,14 +1999,12 @@ fn create() -> windows::core::Result<Host> {
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
             event,
             rtv_size,
-            messages,
             presenter: Mutex::new(None),
-            adapter,
         })
     }
 }
 
-/// Whether the adapter named `name`, at index `index` of DXGI's list, is the
+/// Whether the card named `name`, at index `index` of the card list, is the
 /// one `asked` names (`LARP_D3D12_ADAPTER`): its index as a number, else a
 /// part of its name in any case.
 fn adapter_named(asked: &str, index: u32, name: &str) -> bool {
@@ -2098,70 +2016,55 @@ fn adapter_named(asked: &str, index: u32, name: &str) -> bool {
 
 /// The card the host runs on.
 ///
-/// `LARP_D3D12_ADAPTER` names one: its index in DXGI's list or a part of its
-/// name ("1", "Radeon", "RTX"); one that names no card is said and the
-/// default used. Unset: the default device of `larp-d3d`, the first card that
-/// has every Vulkan feature the layer needs, discrete cards first (a laptop's
-/// integrated GPU only where there is no such discrete card).
-fn host_device() -> windows::core::Result<ID3D12Device> {
-    let mut device: Option<ID3D12Device> = None;
-    // SAFETY: plain device creation, on the chosen card or the default one.
-    unsafe {
-        match chosen_adapter() {
-            Some(adapter) => D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?,
-            None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?,
-        }
-    }
-    device.ok_or_else(windows::core::Error::empty)
+/// `LARP_D3D12_ADAPTER` names one: its index in the card list (discrete cards
+/// first) or a part of its name ("1", "Radeon", "RTX"); one that names no card
+/// is said and the default used. Unset: the first card that has every Vulkan
+/// feature the layer needs, discrete cards first (a laptop's integrated GPU
+/// only where there is no such discrete card).
+fn host_device() -> windows::core::Result<crate::gpu::Device> {
+    crate::gpu::Device::new(chosen_card().map(|c| c.uuid))
 }
 
 /// The LUID of the card the host device is made on ([`host_device`]), for
 /// what asks before the device exists (Skodar's feature checks).
 pub(crate) fn host_adapter_luid() -> Option<larp_d3d::LUID> {
-    let luid = *CHOSEN.get_or_init(choose_adapter);
-    luid.or_else(|| {
-        // The default card: DXGI's first.
-        // SAFETY: plain DXGI queries.
-        unsafe {
-            let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-            Some(factory.EnumAdapters1(0).ok()?.GetDesc1().ok()?.AdapterLuid)
-        }
+    let l = host_card()?.luid?;
+    Some(larp_d3d::LUID {
+        LowPart: u32::from_le_bytes([l[0], l[1], l[2], l[3]]),
+        HighPart: i32::from_le_bytes([l[4], l[5], l[6], l[7]]),
     })
 }
 
-/// The card chosen in place of the default one, by its LUID (`None`: the default), once a run.
-static CHOSEN: std::sync::OnceLock<Option<larp_d3d::LUID>> = std::sync::OnceLock::new();
-
-/// The chosen card's adapter, or `None` for the default one.
-fn chosen_adapter() -> Option<IDXGIAdapter1> {
-    let luid = (*CHOSEN.get_or_init(choose_adapter))?;
-    // SAFETY: plain DXGI queries.
-    unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?.EnumAdapterByLuid::<IDXGIAdapter1>(luid).ok() }
+/// The card the host device is made on, before it is: the chosen one, else
+/// the first of the list (the default).
+pub(crate) fn host_card() -> Option<&'static larp_vk::Adapter> {
+    chosen_card().or_else(|| crate::gpu::cards().iter().find(|c| !c.software()))
 }
 
-/// Which card `LARP_D3D12_ADAPTER` names, by its LUID (`None`: the default one, [`host_device`]).
-/// No trial devices: the default device is already the first capable card, discrete first.
-fn choose_adapter() -> Option<larp_d3d::LUID> {
+/// The card chosen in place of the default one, once a run (`None`: the default).
+fn chosen_card() -> Option<&'static larp_vk::Adapter> {
+    static CHOSEN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let index = (*CHOSEN.get_or_init(choose_card))?;
+    crate::gpu::cards().get(index)
+}
+
+/// Which card `LARP_D3D12_ADAPTER` names, by its index in the list (`None`: the default one,
+/// [`host_device`]).
+fn choose_card() -> Option<usize> {
     let asked = std::env::var("LARP_D3D12_ADAPTER").unwrap_or_default();
     let asked = asked.trim();
     if asked.is_empty() {
         return None;
     }
-    let name_of = |d: &DXGI_ADAPTER_DESC1| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_owned();
-    // SAFETY: plain factory creation.
-    let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.ok()?;
-    for index in 0.. {
-        // SAFETY: plain adapter queries.
-        let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else { break };
-        // SAFETY: as above.
-        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else { continue };
-        if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0 && adapter_named(asked, index, &name_of(&desc)) {
-            tracing::info!(index, adapter = %name_of(&desc), "host card: chosen by LARP_D3D12_ADAPTER");
-            return Some(desc.AdapterLuid);
-        }
+    let found = crate::gpu::cards()
+        .iter()
+        .enumerate()
+        .position(|(index, c)| !c.software() && adapter_named(asked, index as u32, &c.name));
+    match found {
+        Some(index) => tracing::info!(index, adapter = %crate::gpu::cards()[index].name, "host card: chosen by LARP_D3D12_ADAPTER"),
+        None => tracing::warn!(asked, "host card: LARP_D3D12_ADAPTER names no card; the default one is used"),
     }
-    tracing::warn!(asked, "host card: LARP_D3D12_ADAPTER names no card; the default one is used");
-    None
+    found
 }
 
 #[cfg(test)]
@@ -2693,7 +2596,7 @@ fn record_twin_copy(
     let mut rows = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); planes as usize];
     // SAFETY: a plain query writing `planes` footprints.
     unsafe {
-        host.device.GetCopyableFootprints(
+        host.device.footprints(
             of,
             planes,
             planes,
@@ -3151,7 +3054,7 @@ pub(crate) fn root_param_descriptor(
 /// Serializes and creates a root signature from `params` without relying on
 /// HLSL `[RootSignature(...)]`, which Wine's `vkd3d-shader` drops.
 pub(crate) fn root_signature_from_params(
-    device: &ID3D12Device,
+    device: &crate::gpu::Device,
     params: &[D3D12_ROOT_PARAMETER],
 ) -> windows::core::Result<Root> {
     let desc = D3D12_ROOT_SIGNATURE_DESC {
@@ -3174,7 +3077,7 @@ pub(crate) fn root_signature_from_params(
 }
 
 pub(crate) fn card_compare_root_signature(
-    device: &ID3D12Device,
+    device: &crate::gpu::Device,
 ) -> windows::core::Result<Root> {
     root_signature_from_params(
         device,
@@ -3189,7 +3092,7 @@ pub(crate) fn card_compare_root_signature(
 
 /// `card_fetch`'s root signature: 8 constants, the copy, the tickets'
 /// table, the slots and the compare's results.
-pub(crate) fn card_fetch_root_signature(device: &ID3D12Device) -> windows::core::Result<Root> {
+pub(crate) fn card_fetch_root_signature(device: &crate::gpu::Device) -> windows::core::Result<Root> {
     root_signature_from_params(
         device,
         &[
@@ -6291,79 +6194,17 @@ impl Host {
     pub(crate) fn mesh_shaders(&self) -> bool {
         static MESH: OnceLock<bool> = OnceLock::new();
         *MESH.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
-            let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
-                HighestShaderModel: D3D_SHADER_MODEL_6_6,
-            };
-            // SAFETY: each query writes its own structure of the given size.
-            let ok = unsafe {
-                self.device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS7,
-                        (&raw mut options).cast(),
-                        size_of_val(&options) as u32,
-                    )
-                    .is_ok()
-                    && self
-                        .device
-                        .CheckFeatureSupport(
-                            D3D12_FEATURE_SHADER_MODEL,
-                            (&raw mut model).cast(),
-                            size_of_val(&model) as u32,
-                        )
-                        .is_ok()
-            };
-            let mesh = ok
-                && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
-                && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+            let mesh = self.device.vk().caps.mesh_shader;
             tracing::info!(supported = mesh, "host device: mesh shaders");
             mesh
         })
-    }
-
-    /// The host device as `ID3D12Device10` if it reports relaxed format
-    /// casting (`D3D12_OPTIONS12.RelaxedFormatCastingSupported`): what makes
-    /// a texture castable to formats outside its family
-    /// (`crate::formatviews`); with the answer and whether the device has
-    /// that interface. Asked once.
-    pub(crate) fn format_casting(&self) -> (Option<&'static ID3D12Device10>, bool, bool) {
-        static CASTING: OnceLock<(Option<ID3D12Device10>, bool, bool)> = OnceLock::new();
-        let (device, relaxed, device10) = CASTING.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
-            // SAFETY: writes `options` of the given size.
-            let ok = unsafe {
-                self.device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS12,
-                        (&raw mut options).cast(),
-                        size_of_val(&options) as u32,
-                    )
-                    .is_ok()
-            };
-            let relaxed = ok && options.RelaxedFormatCastingSupported.as_bool();
-            let device = self.device.cast::<ID3D12Device10>().ok();
-            let device10 = device.is_some();
-            (device.filter(|_| relaxed), relaxed, device10)
-        });
-        (device.as_ref(), *relaxed, *device10)
     }
 
     /// Whether the host GPU supports the depth bounds test; logged once.
     pub(crate) fn depth_bounds(&self) -> bool {
         static BOUNDS: OnceLock<bool> = OnceLock::new();
         *BOUNDS.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS2::default();
-            // SAFETY: writes `options` of the given size.
-            let ok = unsafe {
-                self.device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS2,
-                        (&raw mut options).cast(),
-                        size_of_val(&options) as u32,
-                    )
-                    .is_ok()
-            };
-            let supported = ok && options.DepthBoundsTestSupported.as_bool();
+            let supported = self.device.vk().caps.depth_bounds;
             tracing::info!(supported, "host device: depth bounds test");
             supported
         })
@@ -8346,8 +8187,7 @@ impl Host {
                 })
                 .collect();
             if !flights.is_empty() {
-                // SAFETY: a plain query.
-                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                if self.device.alive().is_err() {
                     // A removed device's fences read as reached (vkd3d-proton
                     // with its fault report and breadcrumbs off), so these are
                     // every flight the line held, the ones the card finished
@@ -8419,7 +8259,6 @@ impl Host {
             FINISHED.store(last, Ordering::Release);
             presents_landed(last);
         }
-        self.log_messages();
         {
             let mut line = line();
             let Line {
@@ -9751,8 +9590,7 @@ impl Host {
                 .collect();
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "host submission: slow, over 250 ms");
         }
-        // SAFETY: a plain query.
-        if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+        if self.device.alive().is_err() {
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
             for (n, run) in runs.iter().enumerate() {
@@ -9805,7 +9643,6 @@ impl Host {
                 what.write(at as *mut u8, bytes);
             }
         }
-        self.log_messages();
         submitting(0, 0);
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_ends(lock, before);
@@ -9835,39 +9672,6 @@ impl Host {
         }
         text.push_str(if dred_on() { "; breadcrumbs in the log" } else { dred_next_start() });
         text
-    }
-
-    /// Moves the debug layer's messages into our log; returns the first
-    /// error among them.
-    pub(crate) fn log_messages(&self) -> Option<String> {
-        let Some(queue) = &self.messages else {
-            return None;
-        };
-        let mut first_error = None;
-        // SAFETY: each message is read into a buffer of the size the queue
-        // reports, then the queue is emptied.
-        unsafe {
-            for i in 0..queue.GetNumStoredMessages() {
-                let mut size = 0;
-                if queue.GetMessage(i, None, &mut size).is_err() || size == 0 {
-                    continue;
-                }
-                let mut buffer = vec![0u64; size.div_ceil(8)];
-                let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
-                if queue.GetMessage(i, Some(message), &mut size).is_ok() {
-                    let m = &*message;
-                    let text = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength);
-                    let text = String::from_utf8_lossy(text);
-                    let text = text.trim_end_matches('\0');
-                    tracing::warn!(id = m.ID.0, severity = m.Severity.0, "D3D12 debug layer: {text}");
-                    if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 && first_error.is_none() {
-                        first_error = Some(text.to_owned());
-                    }
-                }
-            }
-            queue.ClearStoredMessages();
-        }
-        first_error
     }
 
     /// This thread's own view heaps ([`TargetViews`]): the start of each,
@@ -12035,9 +11839,8 @@ fn wait_long(event: HANDLE, what: &str) {
         if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
             return;
         }
-        // SAFETY: a plain query.
         if let Some(host) = host()
-            && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
+            && host.device.alive().is_err()
         {
             fail(format_args!("host GPU device removed while {what} waited for the card"));
         }
@@ -13301,18 +13104,11 @@ impl Host {
     /// PC's memory shared with the card (where the system moves what does
     /// not fit on the card).
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
-        let adapter = self.adapter.as_ref()?;
-        let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-        let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-        // SAFETY: plain queries that fill our structures.
-        unsafe {
-            adapter
-                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
-                .ok()?;
-            adapter
-                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
-                .ok()?;
-        }
+        let [own, shared] = self.video_memory_groups()?;
+        let (own, shared) = (
+            DXGI_QUERY_VIDEO_MEMORY_INFO { Budget: own[0], CurrentUsage: own[1], ..Default::default() },
+            DXGI_QUERY_VIDEO_MEMORY_INFO { Budget: shared[0], CurrentUsage: shared[1], ..Default::default() },
+        );
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
@@ -13342,22 +13138,10 @@ impl Host {
     /// card, the budget, the use, what could still be reserved and what
     /// is reserved (the layer reserves none).
     pub(crate) fn video_memory_groups(&self) -> Option<[[u64; 4]; 2]> {
-        let adapter = self.adapter.as_ref()?;
-        let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-        let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-        // SAFETY: plain queries that fill our structures.
-        unsafe {
-            adapter
-                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
-                .ok()?;
-            adapter
-                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
-                .ok()?;
-        }
-        let all = |m: &DXGI_QUERY_VIDEO_MEMORY_INFO| {
-            [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
-        };
-        Some([all(&own), all(&shared)])
+        let b = self.device.vk().memory_budget()?;
+        // (Vulkan reserves nothing: half the budget is said to be reservable, as DXGI says)
+        let all = |(budget, usage): (u64, u64)| [budget, usage, budget / 2, 0];
+        Some([all(b.local), all(b.shared)])
     }
 
     /// Logs [`Self::video_memory_groups`], with `when` it is said.
@@ -13449,16 +13233,7 @@ impl Host {
     ) -> Option<(crate::res::Res, *mut u8)> {
         static SUPPORTED: OnceLock<bool> = OnceLock::new();
         let supported = *SUPPORTED.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
-            // SAFETY: a plain query into a struct of its size.
-            let asked = unsafe {
-                self.device.CheckFeatureSupport(
-                    D3D12_FEATURE_D3D12_OPTIONS16,
-                    (&raw mut options).cast(),
-                    size_of_val(&options) as u32,
-                )
-            };
-            let supported = asked.is_ok() && options.GPUUploadHeapSupported.as_bool();
+            let supported = self.device.card_upload();
             tracing::info!(supported, "card memory the CPU maps (resizable BAR)");
             supported
         });

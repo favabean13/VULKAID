@@ -853,7 +853,6 @@ impl HostPipeline {
                 Ok(pso) => pso,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
-                    host.log_messages();
                     return None;
                 }
             };
@@ -915,7 +914,6 @@ impl HostPipeline {
                 Err(_) if super::cache::passed_over() => return None,
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
-                    host.log_messages();
                     return None;
                 }
             };
@@ -1023,7 +1021,6 @@ impl HostPipeline {
             super::cache::passed_over,
             || {
                 tracing::warn!(?shaders, "host pipeline: refused with the rectangle geometry stage, made again without it");
-                host.log_messages();
             },
         );
         let pso = match made {
@@ -1037,7 +1034,6 @@ impl HostPipeline {
             Fallback::PassedOver => return None,
             Fallback::Refused(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
-                host.log_messages();
                 return None;
             }
         };
@@ -1104,7 +1100,7 @@ impl HostPipeline {
 struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
 
 fn stream_pipeline<S>(
-    device: &ID3D12Device,
+    device: &crate::gpu::Device,
     root: &Root,
     stream: &mut S,
     name: &str,
@@ -1122,7 +1118,7 @@ fn stream_pipeline<S>(
 /// has no field for `DepthBoundsTestEnable`, so it is created and loaded as a
 /// pipeline-state stream with `DEPTH_STENCIL1`.
 fn graphics_depth_bounds_pipeline(
-    device: &ID3D12Device,
+    device: &crate::gpu::Device,
     root: &Root,
     d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     depth: D3D12_DEPTH_STENCIL_DESC1,
@@ -1188,7 +1184,7 @@ fn graphics_depth_bounds_pipeline(
 /// The translation makes triangle mesh shaders only (`mesh_prologue`
 /// refuses others).
 fn mesh_pipeline(
-    device: &ID3D12Device,
+    device: &crate::gpu::Device,
     root: &Root,
     ms: D3D12_SHADER_BYTECODE,
     ps: D3D12_SHADER_BYTECODE,
@@ -1272,7 +1268,7 @@ fn root_share() -> bool {
 }
 
 fn root_signature(
-    device: &ID3D12Device,
+    device: &crate::gpu::Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,

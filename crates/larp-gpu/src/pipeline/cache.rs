@@ -94,7 +94,7 @@ pub(crate) fn prepare_host() {
         pipelines = names.len(),
         "pipeline cache: the saved one given to the host device"
     );
-    larp_d3d::use_pipeline_cache(data);
+    crate::gpu::use_pipeline_cache(data);
     let _ = SAVED.set((header, names));
 }
 

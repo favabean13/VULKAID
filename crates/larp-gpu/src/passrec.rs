@@ -873,7 +873,7 @@ fn texture(
     let mut total = 0u64;
     // SAFETY: outputs for one subresource of a description.
     unsafe {
-        host_device.device.GetCopyableFootprints(&shape, 0, 1, 0, Some(&mut fp), Some(&mut rows), Some(&mut row_bytes), Some(&mut total))
+        host_device.device.footprints(&shape, 0, 1, 0, Some(&mut fp), Some(&mut rows), Some(&mut row_bytes), Some(&mut total))
     };
     if total == 0 || total == u64::MAX || rows == 0 {
         return refuse(copy, "no footprint", at::KIND);

@@ -1,6 +1,6 @@
-//! HDR10 presentation (`LARP_HDR=1`): queries the host display's HDR luminance
-//! via `IDXGIOutput6::GetDesc1` for `XDisplayTryEnableHdrMode` and configures
-//! the swap chain color space (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
+//! HDR10 presentation (`LARP_HDR=1`): whether a host display is in HDR (Windows' display
+//! configuration) for `XDisplayTryEnableHdrMode`, and the swap chain put in HDR10 (ST 2084 over
+//! BT.2020) with its metadata.
 //!
 //! Ported from Darner (`host/hdr.rs`, GPL-3.0-or-later); the PQ helpers,
 //! their ST 2084 tests and the HDR display pick (#129) also from Darner.
@@ -8,9 +8,8 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use larp_d3d::{DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM};
-use larp_d3d::{CreateDXGIFactory1, DXGI_HDR_METADATA_HDR10, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6};
-use larp_d3d::Interface;
+use larp_d3d::{DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM};
+use larp_d3d::DXGI_HDR_METADATA_HDR10;
 
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -84,29 +83,39 @@ pub(crate) fn pq_word([r, g, b]: [u8; 3], white: f32) -> u32 {
     cr | cg << 10 | cb << 20 | 3 << 30
 }
 
-/// The display to go by: the first output (of any card) in HDR, else the
-/// first. Only card 0's first output was asked, so a second monitor in HDR,
-/// or a monitor on the CPU's graphics, left HDR off.
-fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
-    let mut all = Vec::new();
-    // SAFETY: DXGI calls on interfaces we own.
+/// Whether a display of any card is in HDR (Windows' "advanced color"), from the display
+/// configuration's active paths: `None` where it cannot be read. (Only card 0's first output was
+/// once asked, so a second monitor in HDR, or a monitor on the CPU's graphics, left HDR off.)
+#[cfg(windows)]
+fn hdr_display() -> Option<bool> {
+    use windows_sys::Win32::Devices::Display::*;
+    let (mut np, mut nm) = (0u32, 0u32);
+    // SAFETY: counts asked, then arrays of those counts given; each request of the size it says.
     unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        for a in 0.. {
-            let Ok(adapter) = factory.EnumAdapters1(a) else { break };
-            for o in 0.. {
-                let Ok(output) = adapter.EnumOutputs(o) else { break };
-                all.extend(output.cast::<IDXGIOutput6>().ok().and_then(|o6| o6.GetDesc1().ok()));
-            }
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) != 0 {
+            return None;
         }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+        let flags = QDC_ONLY_ACTIVE_PATHS;
+        if QueryDisplayConfig(flags, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), std::ptr::null_mut()) != 0 {
+            return None;
+        }
+        Some(paths[..np as usize].iter().any(|p| {
+            let mut color = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO::default();
+            color.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+            color.header.size = size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32;
+            color.header.adapterId = p.targetInfo.adapterId;
+            color.header.id = p.targetInfo.id;
+            // (the union's bit 1: advanced color enabled)
+            DisplayConfigGetDeviceInfo(&mut color.header) == 0 && color.Anonymous.value & 2 != 0
+        }))
     }
-    let picked = pick_output(&all, |d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)?;
-    Some(all[picked])
 }
 
-/// Which of the displays to go by: the first in HDR, else the first.
-fn pick_output<T>(all: &[T], hdr: impl Fn(&T) -> bool) -> Option<usize> {
-    all.iter().position(hdr).or((!all.is_empty()).then_some(0))
+#[cfg(not(windows))]
+fn hdr_display() -> Option<bool> {
+    None
 }
 
 /// HDR10 static metadata for the swap chain: BT.2020 primaries, D65, and the
@@ -137,44 +146,26 @@ pub fn display_info() -> Option<[f32; 3]> {
         if !hdr_enabled() {
             return None;
         }
-        let Some(d) = output_desc() else {
-            tracing::warn!("HDR: could not query DXGI output; falling back to SDR");
-            return None;
-        };
-        tracing::info!(
-            color_space = d.ColorSpace.0,
-            min_nits = d.MinLuminance,
-            max_nits = d.MaxLuminance,
-            max_full_nits = d.MaxFullFrameLuminance,
-            "HDR display output queried via DXGI"
-        );
-        if d.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
-            tracing::warn!(
-                color_space = d.ColorSpace.0,
-                "HDR: Windows display is not in HDR mode; falling back to SDR"
-            );
-            return None;
+        match hdr_display() {
+            Some(true) => {}
+            Some(false) => {
+                tracing::warn!("HDR: no Windows display is in HDR mode; falling back to SDR");
+                return None;
+            }
+            None => {
+                tracing::warn!("HDR: the display configuration could not be read; falling back to SDR");
+                return None;
+            }
         }
         let override_max = std::env::var("LARP_HDR_MAX_NITS")
             .or_else(|_| std::env::var("DARNER_HDR_MAX_NITS"))
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .map(|n| n.clamp(200.0, 10_000.0));
-        let min = if d.MinLuminance > 0.0 && d.MinLuminance.is_finite() {
-            d.MinLuminance
-        } else {
-            0.001
-        };
-        let mut max = if d.MaxLuminance > 100.0 && d.MaxLuminance.is_finite() {
-            d.MaxLuminance
-        } else {
-            1000.0
-        };
-        let mut max_full = if d.MaxFullFrameLuminance > 100.0 && d.MaxFullFrameLuminance.is_finite() {
-            d.MaxFullFrameLuminance
-        } else {
-            max
-        };
+        // (Windows' display configuration gives no luminances: 1000 nits unless told)
+        let min = 0.001;
+        let mut max = 1000.0;
+        let mut max_full = max;
         if let Some(m) = override_max {
             max = m;
             max_full = max_full.min(m);
@@ -257,13 +248,6 @@ mod tests {
         for row in P709_TO_P2020 {
             assert!((row.iter().sum::<f64>() - 1.0).abs() < 1e-6);
         }
-    }
-
-    #[test]
-    fn an_hdr_display_is_picked_before_the_first() {
-        assert_eq!(pick_output(&[false, true, true], |&h| h), Some(1));
-        assert_eq!(pick_output(&[false, false], |&h| h), Some(0));
-        assert_eq!(pick_output::<bool>(&[], |&h| h), None);
     }
 
     #[test]

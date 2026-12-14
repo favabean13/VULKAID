@@ -24,7 +24,6 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
-use larp_d3d::*;
 
 /// The kinds of allocator: for direct lists (both host queues run them,
 /// `crate::queues::COMPUTE_KIND`) and for the copy queue's.
@@ -225,12 +224,12 @@ pub(crate) fn open(kind: usize, list: &crate::cmd::List) -> windows::core::Resul
 
 /// A new list of `kind`, open for recording on one of this thread's
 /// allocators, and its lease.
-pub(crate) fn create(kind: usize, device: &ID3D12Device) -> windows::core::Result<(Lease, crate::cmd::List)> {
+pub(crate) fn create(kind: usize, device: &crate::gpu::Device) -> windows::core::Result<(Lease, crate::cmd::List)> {
     open_with(kind, |allocator| crate::cmd::List::open(device.par_made(0), KINDS[kind], allocator))
 }
 
 /// A new list of `kind`, closed, on no allocator ([`open`] opens it).
-pub(crate) fn closed_list(kind: usize, device: &ID3D12Device) -> crate::cmd::List {
+pub(crate) fn closed_list(kind: usize, device: &crate::gpu::Device) -> crate::cmd::List {
     crate::cmd::List::new(device.par_made(0), KINDS[kind])
 }
 

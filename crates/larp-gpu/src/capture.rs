@@ -331,7 +331,7 @@ fn crc32(bytes: &[u8]) -> u32 {
 /// Records a copy of `texture` (in the copy-source state) into a
 /// readback buffer.
 pub(crate) fn read_back(
-    device: &ID3D12Device,
+    device: &crate::gpu::Device,
     list: &crate::cmd::List,
     texture: &crate::res::Res,
 ) -> Option<(crate::res::Res, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
@@ -341,7 +341,7 @@ pub(crate) fn read_back(
 /// As [`read_back`], of subresource `sub` (the stencil plane of a
 /// one-level, one-slice depth-stencil texture is subresource 1).
 fn read_back_of(
-    device: &ID3D12Device,
+    device: &crate::gpu::Device,
     list: &crate::cmd::List,
     texture: &crate::res::Res,
     sub: u32,
@@ -351,7 +351,7 @@ fn read_back_of(
     // SAFETY: a live texture; outputs for one subresource.
     unsafe {
         let desc = texture.d3d();
-        device.GetCopyableFootprints(
+        device.footprints(
             desc,
             sub,
             1,
@@ -1375,7 +1375,7 @@ const SLOT: u64 = 512;
 /// Records copies of a grid of pixels of `texture` (8-bit color, in the
 /// copy-source state) into a readback buffer, to tell black frames.
 pub(crate) fn probe(
-    device: &ID3D12Device,
+    device: &crate::gpu::Device,
     list: &crate::cmd::List,
     texture: &crate::res::Res,
 ) -> Option<crate::res::Res> {
