@@ -1913,8 +1913,7 @@ impl Shadow {
     /// [`Shadow::owned_copy`]'s, with no page of it noted and not counted
     /// with the copies.
     pub(crate) fn pieces(buffer: ID3D12Resource, start: u64, len: u64) -> Shadow {
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let gpu = buffer.native().address;
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, 0);
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         shadow.len = len;
@@ -1975,8 +1974,7 @@ impl Shadow {
             },
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let gpu = buffer.native().address;
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
@@ -2032,8 +2030,7 @@ impl Shadow {
         let size = len.next_multiple_of(1 << 16);
         let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let gpu = buffer.native().address;
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
@@ -2163,8 +2160,7 @@ impl Shadow {
             }
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let gpu = buffer.native().address;
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
@@ -4132,8 +4128,7 @@ pub(crate) fn zeros() -> Option<u64> {
             // A committed resource starts zeroed.
             let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
             crate::host::name(&buffer, || "zeros for views at a null address".into());
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let gpu = buffer.native().address;
             Some((buffer, gpu))
         })
         .as_ref()
@@ -4792,8 +4787,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
         }
         None => (buffer, None),
     };
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let gpu = buffer.native().address;
     if len >= 16 << 20 {
         tracing::debug!(start = format_args!("{start:#x}"), len, "host copy: a large buffer's made");
     } else {
@@ -4818,8 +4812,7 @@ fn slab_copy(start: u64, len: u64, size: u64, slab: crate::copyslab::Slab) -> Sh
     let buffer = slab.resource().clone();
     let data = slab.data();
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x} (slab)"));
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let gpu = buffer.native().address;
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     if slab.card() {
         shadow.mapped = true;
@@ -4981,8 +4974,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         None => host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?,
     };
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let gpu = buffer.native().address;
     tracing::trace!(
         start = format_args!("{start:#x}"),
         len,

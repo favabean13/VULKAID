@@ -363,8 +363,7 @@ pub(crate) fn probe_heap(device: &ID3D12Device, start: usize, end: usize) {
                     let window = size.min(w + WINDOW) - w;
                     let placed = match place(device, &heap, w, window) {
                         Ok(buffer) => {
-                            // SAFETY: a buffer of the host's.
-                            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                            let gpu = buffer.native().address;
                             format!("a buffer of {} KiB placed at {w:#x} (card address {gpu:#x})", window >> 10)
                         }
                         Err(error) => format!("CreatePlacedResource of {} KiB at {w:#x} refused: {error}", window >> 10),
@@ -540,13 +539,12 @@ mod tests {
             run(&second, 2);
 
             let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
-            back.Map(0, None, Some(&mut p)).unwrap();
+            crate::rec::map(&back, &mut p).unwrap();
             let got = std::slice::from_raw_parts(p as *const u8, (2 * N) as usize);
             let want_a = &bytes[a as usize..(a + N) as usize];
             let want_b = &bytes[(WINDOW + b) as usize..(WINDOW + b + N) as usize];
             assert!(got[..N as usize] == *want_a, "window 0's bytes differ");
             assert!(got[N as usize..] == *want_b, "window 1's bytes differ");
-            back.Unmap(0, None);
 
             // A second round, timed, as the feed would: 64 copies of 64 KiB scattered over both windows.
             let (_k3, many) = list_of(&|l| {

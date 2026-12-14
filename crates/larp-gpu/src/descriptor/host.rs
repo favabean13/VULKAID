@@ -584,7 +584,7 @@ impl HostHeap {
                     // SAFETY: the buffer's whole mapping; a live buffer.
                     let gpu = unsafe {
                         std::ptr::write_bytes(data, 0, bytes as usize);
-                        buffer.GetGPUVirtualAddress()
+                        buffer.native().address
                     };
                     crate::host::name(&buffer, || what.to_owned());
                     Some((buffer, gpu, data as usize))

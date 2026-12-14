@@ -164,8 +164,7 @@ impl Memory {
             crate::host::name(&buffer, || format!("title memory by address: {what}"));
             // SAFETY: a fresh mapping of at least that many bytes.
             unsafe { std::ptr::write_bytes(data, 0, (dwords * 4) as usize) };
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let gpu = buffer.native().address;
             Some((buffer, data.cast::<u32>(), gpu))
         };
         tracing::debug!("title memory by address: a shader reads or writes through raw addresses");
@@ -179,8 +178,7 @@ impl Memory {
                 crate::host::name(&buffer, || "title memory by address: directory, in the card's memory".into());
                 // SAFETY: a fresh mapping of that many bytes.
                 unsafe { std::ptr::write_bytes(data, 0, (dwords * 4) as usize) };
-                // SAFETY: a live buffer.
-                let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                let gpu = buffer.native().address;
                 tracing::debug!("title memory by address: the directory is in the card's memory");
                 (buffer, data.cast::<u32>(), gpu)
             }

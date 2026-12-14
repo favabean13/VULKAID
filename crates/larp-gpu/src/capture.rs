@@ -416,13 +416,12 @@ pub(crate) fn save_read_back(
     // SAFETY: the copy finished (every submission is waited for); the
     // mapping spans the footprint's rows.
     unsafe {
-        if buffer.Map(0, None, Some(&mut data)).is_err() {
+        if crate::rec::map(&buffer, &mut data).is_err() {
             return;
         }
         let len = f.RowPitch as usize * f.Height as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
         save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
-        buffer.Unmap(0, None);
     }
 }
 
@@ -824,7 +823,7 @@ fn dump_bytes(frame: u64) {
     let mut data = std::ptr::null_mut();
     // SAFETY: the copies finished; the mapping spans the slots handed out.
     let host: &[u8] = unsafe {
-        if bytes.buffer.Map(0, None, Some(&mut data)).is_err() {
+        if crate::rec::map(&bytes.buffer, &mut data).is_err() {
             tracing::warn!(frame, "LARP_DUMP_DRAW_BYTES: the readback buffer could not be mapped");
             return;
         }
@@ -903,8 +902,6 @@ fn dump_bytes(frame: u64) {
             }
         }
     }
-    // SAFETY: mapped above.
-    unsafe { bytes.buffer.Unmap(0, None) };
     let draws = mine.len();
     tracing::debug!(
         frame,
@@ -1073,7 +1070,7 @@ fn dump_cells(frame: u64) {
     let mut data = std::ptr::null_mut();
     // SAFETY: the copies finished; the mapping spans the slots handed out.
     unsafe {
-        if cells.buffer.Map(0, None, Some(&mut data)).is_err() {
+        if crate::rec::map(&cells.buffer, &mut data).is_err() {
             return;
         }
         let bytes = std::slice::from_raw_parts(data.cast::<u8>(), (SLOT * used) as usize);
@@ -1098,7 +1095,6 @@ fn dump_cells(frame: u64) {
                 let _ = writeln!(file, "{op} {target:#x} {}", changed.join(" "));
             }
         }
-        cells.buffer.Unmap(0, None);
     }
 }
 
@@ -1142,7 +1138,7 @@ fn dump_one(
     let mut data = std::ptr::null_mut();
     // SAFETY: the copy finished; the mapping spans the footprint's rows.
     unsafe {
-        if buffer.Map(0, None, Some(&mut data)).is_err() {
+        if crate::rec::map(&buffer, &mut data).is_err() {
             return;
         }
         let pitch = f.RowPitch as usize;
@@ -1181,7 +1177,6 @@ fn dump_one(
         } else {
             tracing::debug!(format = f.Format.0, ?resource, "capture: a target not dumped, for its format");
         }
-        buffer.Unmap(0, None);
     }
 }
 
@@ -1201,7 +1196,7 @@ fn stencil_values(
     // SAFETY: the copy finished; the mapping spans the footprint's rows of
     // one byte a texel, the last row without its padding.
     unsafe {
-        if h == 0 || w == 0 || buffer.Map(0, None, Some(&mut data)).is_err() {
+        if h == 0 || w == 0 || crate::rec::map(&buffer, &mut data).is_err() {
             return;
         }
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * (h - 1) + w);
@@ -1243,7 +1238,6 @@ fn stencil_values(
             bit3_box = ?inside,
             "capture: a stencil plane's values (value, texels)"
         );
-        buffer.Unmap(0, None);
     }
 }
 
@@ -1532,7 +1526,7 @@ pub(crate) fn black(buffer: &ID3D12Resource) -> bool {
     let mut data = std::ptr::null_mut();
     // SAFETY: the copies finished (every submission is waited for).
     unsafe {
-        if buffer.Map(0, None, Some(&mut data)).is_err() {
+        if crate::rec::map(&buffer, &mut data).is_err() {
             return false;
         }
         let bytes =
@@ -1542,7 +1536,6 @@ pub(crate) fn black(buffer: &ID3D12Resource) -> bool {
             .flat_map(|pixel| pixel[..3].iter().copied())
             .max()
             .unwrap_or(0);
-        buffer.Unmap(0, None);
         let mut levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
         if levels.len() == 12 {
             levels.pop_front();

@@ -1943,8 +1943,7 @@ fn view_bias(
         return (address & 15) as u32;
     }
     find(address).map_or(0, |s| {
-        // SAFETY: a live buffer.
-        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+        let base = s.buffer.native().address;
         ((s.gpu(address) - base) & 15) as u32
     })
 }
@@ -4025,8 +4024,7 @@ impl State {
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
                 self.dynamic.push((key.0, index, 1));
                 if let Some((a, s)) = &shadow {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                    let base = s.buffer.native().address;
                     let offset = s.gpu(*a) - base;
                     // Raw views start on 16 bytes: from the 16 bytes
                     // below, and the shader adds the rest to its offsets
@@ -4104,8 +4102,7 @@ impl State {
                 return None;
             };
             refresh_root_srv(list, &s, address, size, s.left(address));
-            // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+            let base = s.buffer.native().address;
             (s.gpu(address), s.gpu(address) - base)
         };
         match (biased, offset & 15) {
@@ -5022,8 +5019,7 @@ impl State {
         // A host copy at a title address: its buffer and the address's
         // offset there.
         let copy_at = |s: &crate::shadow::Shadow, address: u64| -> (ID3D12Resource, u64, String, u64) {
-            // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+            let base = s.buffer.native().address;
             let what = format!("copy {} {}", s.id(), s.placement());
             (s.buffer.clone(), s.gpu(address) - base, what, s.left(address))
         };

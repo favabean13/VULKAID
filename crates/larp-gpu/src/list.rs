@@ -1801,8 +1801,7 @@ extern "system" fn copy_texture_region(
         from.footprint.offset = offset;
         #[cfg(feature = "diagnostics")]
         {
-            // SAFETY: a live buffer.
-            read = Some((unsafe { buffer.GetGPUVirtualAddress() } + offset, bytes));
+            read = Some((buffer.native().address + offset, bytes));
         }
         upload = buffer;
         source = &upload;

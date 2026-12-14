@@ -457,8 +457,7 @@ fn make_heap(s: &Slabs, i: usize) -> bool {
         let placed = unsafe { host.device.CreatePlacedResource(&heap, k * piece, &rd, D3D12_RESOURCE_STATE_COMMON, None, &mut r) };
         let Some(r) = placed.ok().and(r) else { break };
         let mut data = std::ptr::null_mut();
-        // SAFETY: a live buffer in memory the CPU maps, mapped whole, for the run.
-        if unsafe { r.Map(0, None, Some(&mut data)) }.is_err() {
+        if crate::rec::map(&r, &mut data).is_err() {
             break;
         }
         let id = s.next_id.fetch_add(1, Relaxed) as u32;

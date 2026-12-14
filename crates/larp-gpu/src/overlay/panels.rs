@@ -386,7 +386,7 @@ fn draw(which: Which, panel: &Panel, extras: &Extras, look: Look, output: (u32, 
             return;
         }
         let Some(b) = buffer.as_ref() else { return };
-        if b.Map(0, None, Some(&mut data)).is_err() {
+        if crate::rec::map(&b, &mut data).is_err() {
             return;
         }
         super::encode(&picture, texel, data.cast(), pitch as usize);

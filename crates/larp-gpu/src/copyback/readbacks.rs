@@ -480,10 +480,9 @@ pub(crate) fn land(backs: Vec<Back>) {
         }
         let len = back.to - back.from;
         let mut data = std::ptr::null_mut();
-        let read = D3D12_RANGE { Begin: back.from, End: back.to };
         // SAFETY: our read-back buffer, written by the submission that has
         // run; the range lies inside it.
-        if unsafe { back.buffer.Map(0, Some(&read), Some(&mut data)) }.is_err() || data.is_null() {
+        if crate::rec::map(&back.buffer, &mut data).is_err() || data.is_null() {
             add(NOT_MAPPED, 1);
             once!("a readback object's read-back buffer could not be mapped: not written");
             continue;
@@ -494,8 +493,6 @@ pub(crate) fn land(backs: Vec<Back>) {
             // SAFETY: the mapped range read above.
             crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(back.from) }, len);
         });
-        // SAFETY: mapped above; nothing written.
-        unsafe { back.buffer.Unmap(0, None) };
         // The whole object as the layer leaves it: what a lock's close and
         // the check compare title memory with.
         *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = title_hash(rb);
@@ -643,17 +640,14 @@ fn verify(back: &Back, (hash, seq, sent): ([u8; 32], u64, u64)) {
         return;
     }
     let mut data = std::ptr::null_mut();
-    let read = D3D12_RANGE { Begin: 0, End: rb.len };
     // SAFETY: our read-back buffer of the object's size, written by the
     // submission that has run.
-    if unsafe { back.buffer.Map(0, Some(&read), Some(&mut data)) }.is_err() || data.is_null() {
+    if crate::rec::map(&back.buffer, &mut data).is_err() || data.is_null() {
         add(VERIFY_SKIPPED, 1);
         return;
     }
     // SAFETY: mapped above, `len` bytes.
     let card = *blake3::hash(unsafe { std::slice::from_raw_parts(data.cast::<u8>().cast_const(), rb.len) }).as_bytes();
-    // SAFETY: mapped above; nothing written.
-    unsafe { back.buffer.Unmap(0, None) };
     if card == hash {
         add(VERIFY_EQUAL, 1);
     } else {

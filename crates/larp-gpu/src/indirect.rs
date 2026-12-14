@@ -352,8 +352,7 @@ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
 pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource, u64), tag: u32) -> bool {
     let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else { return false };
     let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return false };
-    // SAFETY: a live D3D12 buffer resource.
-    let base = unsafe { src.GetGPUVirtualAddress() };
+    let base = src.native().address;
     let (src_gpu, args_offset) = match src_offset.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
         Some(_) => (base, src_offset as u32),
         None => ((base + src_offset) & !255, ((base + src_offset) & 255) as u32),
@@ -435,8 +434,7 @@ fn record_clamp_at(
     ) else {
         return false;
     };
-    // SAFETY: live D3D12 buffer resources.
-    let (src_base, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress() + dst_at) };
+    let (src_base, dst_gpu) = (src.native().address, dst.native().address + dst_at);
     if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
         return false;
     }
@@ -455,8 +453,7 @@ fn record_clamp_at(
     };
     let (count_gpu, has_count, count_offset) = match count {
         Some((buf, off)) => {
-            // SAFETY: a live D3D12 buffer resource.
-            let base = unsafe { buf.GetGPUVirtualAddress() };
+            let base = buf.native().address;
             if !base.is_multiple_of(4) {
                 return false;
             }

@@ -300,8 +300,7 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
         }
     };
     crate::host::name(&pool, || "host ray tracing: the positions' pool".into());
-    // SAFETY: a live buffer.
-    let gpu = unsafe { pool.GetGPUVirtualAddress() };
+    let gpu = pool.native().address;
     *ranges() = Some(Pool::new(size, sparse));
     Some(Copies { _pool: pool, gpu, triangles, copy, instances })
 }
@@ -552,14 +551,11 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
         buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
     let list = host.new_list().ok()?;
-    // SAFETY: live buffers.
-    let desc = unsafe {
-        D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
-            DestAccelerationStructureData: structure.GetGPUVirtualAddress(),
-            Inputs: inputs,
-            SourceAccelerationStructureData: 0,
-            ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
-        }
+    let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+        DestAccelerationStructureData: structure.native().address,
+        Inputs: inputs,
+        SourceAccelerationStructureData: 0,
+        ScratchAccelerationStructureData: scratch.native().address,
     };
     crate::rec::build_structure(&list.list, &desc, 0);
     list.keep(&scratch);
@@ -1202,8 +1198,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     }
     list.keep(&ready.empty);
     count(hash, P_BOUND_EMPTY);
-    // SAFETY: a live buffer.
-    Some((unsafe { ready.empty.GetGPUVirtualAddress() }, pool))
+    Some((ready.empty.native().address, pool))
 }
 
 // ---- the prebuilt structures' buffers ----
@@ -1301,8 +1296,7 @@ impl Lease {
                 let whole = if len > SLAB_OWN { len } else { SLAB };
                 let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", false)?;
                 crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
-                // SAFETY: a live buffer.
-                let gpu = unsafe { resource.GetGPUVirtualAddress() };
+                let gpu = resource.native().address;
                 let mut free = Runs::new(whole);
                 let at = free.take(len)?;
                 let id = s.next;
@@ -1434,7 +1428,7 @@ fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID
             }
         };
         // SAFETY: a live buffer.
-        let (gpu, width) = unsafe { (made.0.GetGPUVirtualAddress(), made.0.GetDesc().Width) };
+        let (gpu, width) = unsafe { (made.0.native().address, made.0.GetDesc().Width) };
         if !crate::pager::meets_window(gpu, width) {
             return Some(made);
         }
@@ -1479,7 +1473,7 @@ pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
     };
     crate::host::name(&resource, || format!("host ray tracing: structure memory, {size} bytes"));
     // SAFETY: a live buffer.
-    let (gpu, width) = unsafe { (resource.GetGPUVirtualAddress(), resource.GetDesc().Width) };
+    let (gpu, width) = unsafe { (resource.native().address, resource.GetDesc().Width) };
     blocks().by_gpu.insert(gpu, Block { resource, sparse, len: size, width, arena: false });
     C[C_BLOCKS_MADE].fetch_add(1, Ordering::Relaxed);
     tracing::trace!(at = format_args!("{gpu:#x}"), size, "host ray tracing: a block of the title's structure memory made");
@@ -1701,8 +1695,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     let shown = s.built.get(&title).cloned().or_else(|| {
         made().map(|r| Shown {
             resource: r.empty.clone(),
-            // SAFETY: a live buffer.
-            gpu: unsafe { r.empty.GetGPUVirtualAddress() },
+            gpu: r.empty.native().address,
             span: None,
             holds: None,
         })
@@ -1888,8 +1881,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
 fn heap_counts() -> [u64; 7] {
     let (mut host, mut empty) = (0u64, 0u64);
     let empty_gpu = made().map(|r| {
-        // SAFETY: a live buffer.
-        unsafe { r.empty.GetGPUVirtualAddress() }
+        r.empty.native().address
     });
     if let Some(s) = heap_slots().as_ref() {
         for (_, now) in s.by_handle.values() {
@@ -1911,8 +1903,7 @@ pub(crate) fn pool() -> Option<u64> {
 
 /// The host address of the sites' counters (`larp_shader::emit::sites::SLOT_RT_COUNTS`).
 pub(crate) fn counters() -> Option<u64> {
-    // SAFETY: a live buffer.
-    made().map(|r| unsafe { r.counts.GetGPUVirtualAddress() })
+    made().map(|r| r.counts.native().address)
 }
 
 /// A listed program bound with its walks (its translation without queries).
@@ -2467,8 +2458,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
 /// build sets later (transforms, decoded indices and positions, the instances) present.
 fn size_job(ready: &Ready, job: &mut Job) {
-    // SAFETY: a live buffer of ours; its address is only compared with null by the prebuild.
-    let stand_in = unsafe { ready.empty.GetGPUVirtualAddress() };
+    let stand_in = ready.empty.native().address;
     let mut geometries = job.geometries.clone();
     for g in job.transforms.iter().map(|t| t.0) {
         geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
@@ -2709,8 +2699,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             );
         });
     }
-    // SAFETY: a live buffer of ours; its address is only compared with null by the prebuild.
-    let stand_in = unsafe { ready.empty.GetGPUVirtualAddress() };
+    let stand_in = ready.empty.native().address;
     let sized = header(inputs).and_then(|h| {
         let mut geometries = Vec::new();
         if !h.top {
@@ -2997,8 +2986,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if decoded > 0
         && let Some(out) = buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
     {
-        // SAFETY: a live buffer.
-        let base = unsafe { out.GetGPUVirtualAddress() };
+        let base = out.native().address;
         let mut at = 0u64;
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
             ready.decode.bind(l);
@@ -3090,10 +3078,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
             l.list.SetComputeRootShaderResourceView(2, table_gpu);
             l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
-            l.list.SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
+            l.list.SetComputeRootUnorderedAccessView(4, out.native().address);
             l.list.SetComputeRootUnorderedAccessView(
                 5,
-                ready.counts.GetGPUVirtualAddress() + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
+                ready.counts.native().address + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
             );
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
             // The array may be written again in place: after any dispatch on this list that
@@ -3163,8 +3151,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
             }
-            // SAFETY: a live buffer.
-            let instance_descs = instances.map_or(0, |t| unsafe { t.1.GetGPUVirtualAddress() });
+            let instance_descs = instances.map_or(0, |t| t.1.native().address);
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             if fast_trace_flags(fast_trace(), job.top, flags) != flags {
                 C[C_FAST_TRACE].fetch_add(1, Ordering::Relaxed);
@@ -3387,8 +3374,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         };
         Some(scratch)
     };
-    // SAFETY: a live buffer.
-    let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
+    let base = scratch.as_ref().map_or(0, |s| s.native().address);
     // One barrier for the builds and the copies of the positions: both read what shaders
     // wrote earlier on this list (skinned vertices), and a copy written again in place may
     // have been read by a dispatch before it.
@@ -3404,20 +3390,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         passes = true;
     }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
-    // SAFETY: an open list; the structures, scratch and inputs live while the list holds
-    // them; the geometry descriptions live through the calls.
-    unsafe {
-        // (the post-build buffer's GPU address: a live buffer)
-        let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        for ((desc, _, slot), at) in descs.iter_mut().zip(&scratch_at) {
-            desc.ScratchAccelerationStructureData = match *at {
-                Ok(title) => title,
-                Err(offset) => base + offset,
-            };
-            crate::rec::build_structure(&l.list, desc, slot.map_or(0, |s| post_gpu + 8 * u64::from(s)));
-        }
-        crate::rec::barrier(&l4, &[crate::rec::Bar::Uav]);
+    // (the post-build buffer's GPU address: a live buffer)
+    let post_gpu = post.as_ref().map_or(0, |p| p.resource.native().address);
+    for ((desc, _, slot), at) in descs.iter_mut().zip(&scratch_at) {
+        desc.ScratchAccelerationStructureData = match *at {
+            Ok(title) => title,
+            Err(offset) => base + offset,
+        };
+        crate::rec::build_structure(&l.list, desc, slot.map_or(0, |s| post_gpu + 8 * u64::from(s)));
     }
+    crate::rec::barrier(&l4, &[crate::rec::Bar::Uav]);
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
     }

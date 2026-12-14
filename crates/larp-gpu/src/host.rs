@@ -955,8 +955,7 @@ pub(crate) fn note_buffer(what: &'static str, buffer: &ID3D12Resource, size: u64
     if size < (1 << 20) || !notes_on() {
         return;
     }
-    // SAFETY: a plain query of a buffer.
-    let at = unsafe { buffer.GetGPUVirtualAddress() };
+    let at = buffer.native().address;
     tracing::debug!(what, size, at = format_args!("{at:#x}"), "noted host objects: a buffer made");
     Gone::attach(buffer, what, format!("size={size} at={at:#x}"));
 }
@@ -3129,8 +3128,7 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     }
     let (buffer, data) = scratch_buffer(host, size)?;
     name(&buffer, || "list scratch".into());
-    // SAFETY: a live buffer.
-    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let gpu = buffer.native().address;
     // SAFETY: as above; a plain query.
     let card = unsafe {
         let mut heap = D3D12_HEAP_PROPERTIES::default();
@@ -6341,12 +6339,11 @@ fn read_backs(list: &HostList) {
         // run; the title's destination holds every row (checked when the
         // copy was recorded).
         unsafe {
-            if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
+            if crate::rec::map(&buffer, &mut data).is_ok() && !data.is_null() {
                 let from = data.cast::<u8>().cast_const();
                 for line in 0..*rows {
                     std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
                 }
-                buffer.Unmap(0, None);
             }
         }
     }
@@ -7844,9 +7841,9 @@ impl Host {
                         // pieces and flags those whose hash is another.
                         list.SetComputeRootSignature(&work.root);
                         list.SetPipelineState(&work.pso);
-                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                        list.SetComputeRootShaderResourceView(1, shadow.buffer.native().address);
+                        list.SetComputeRootUnorderedAccessView(2, before.native().address);
+                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.native().address);
                         let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                             vec![shadow.card_run(0, usize::MAX)]
                         } else {
@@ -7974,7 +7971,7 @@ impl Host {
                     crate::rec::barrier(&list, &[crate::rec::Bar::Uav]);
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.native().address);
                     for r in plan.ranges.iter().filter(|r| r.compared) {
                         let Some((_, Some(before), size)) = r.shadow.card_sides() else {
                             continue;
@@ -7982,8 +7979,8 @@ impl Host {
                         let store = flown;
                         let constants = [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if store { 2 } else { 1 }];
                         list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.native().address);
+                        list.SetComputeRootUnorderedAccessView(2, before.native().address);
                         list.Dispatch(r.span.pieces, 1, 1);
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
@@ -7994,9 +7991,9 @@ impl Host {
                         crate::rec::barrier(&list, &[crate::rec::Bar::Uav]);
                         list.SetComputeRootSignature(&inflight.root);
                         list.SetPipelineState(&inflight.pso);
-                        list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(3, inflight.table.0.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(4, inflight.fetched.0.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(2, work.differs.0.native().address);
+                        list.SetComputeRootUnorderedAccessView(3, inflight.table.0.native().address);
+                        list.SetComputeRootUnorderedAccessView(4, inflight.fetched.0.native().address);
                         let mut every = true;
                         for r in plan.ranges.iter().filter(|r| r.compared) {
                             let Some((_, Some(_), size)) = r.shadow.card_sides() else {
@@ -8007,7 +8004,7 @@ impl Host {
                             let constants =
                                 [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, inflight.landed, inflight.fetched.2, groups];
                             list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
-                            list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                            list.SetComputeRootShaderResourceView(1, r.shadow.buffer.native().address);
                             list.Dispatch(groups, 1, 1);
                         }
                         plan.inflight = every;
@@ -8142,15 +8139,11 @@ impl Host {
             return None;
         }
         let mut data = std::ptr::null_mut();
-        let read = D3D12_RANGE { Begin: 0, End: total as usize };
-        let written = D3D12_RANGE::default();
         // SAFETY: a read-back buffer of `total` bytes the card has written
-        // and finished with; mapped for reading, copied, unmapped with
-        // nothing written.
+        // and finished with: copied out of its mapping.
         unsafe {
-            buffer.Map(0, Some(&raw const read), Some(&mut data)).ok()?;
+            crate::rec::map(&buffer, &mut data).ok()?;
             let bytes = std::slice::from_raw_parts(data.cast::<u8>(), total as usize).to_vec();
-            buffer.Unmap(0, Some(&raw const written));
             Some(bytes)
         }
     }
@@ -10309,14 +10302,12 @@ impl HostList {
             return Vec::new();
         };
         let mut data = std::ptr::null_mut();
-        let range = D3D12_RANGE { Begin: 0, End: (count + 1) * 8 };
         // SAFETY: a read-back buffer the finished list resolved into.
         let stamps: Vec<u64> = unsafe {
-            if back.Map(0, Some(&range), Some(&mut data)).is_err() {
+            if crate::rec::map(&back, &mut data).is_err() {
                 return Vec::new();
             }
             let s = std::slice::from_raw_parts(data.cast::<u64>(), count + 1).to_vec();
-            back.Unmap(0, None);
             s
         };
         let mut times: Vec<(f64, String)> = (0..count)
@@ -10957,8 +10948,7 @@ impl HostList {
     /// first, through its refresh.
     pub(crate) fn card_constants(&self, shadow: &crate::shadow::Shadow, address: u64, len: u64) -> Option<u64> {
         let (buffer, at) = self.card_constants_at(shadow, address, len)?;
-        // SAFETY: a live buffer.
-        Some(unsafe { buffer.GetGPUVirtualAddress() } + at)
+        Some(buffer.native().address + at)
     }
 
     /// [`Self::card_constants`], as the buffer and the byte in it (on 256
@@ -11281,8 +11271,7 @@ impl HostList {
         if len > SCRATCH_CHUNK {
             let (buffer, data) = scratch_buffer(host, len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let gpu = buffer.native().address;
             let place = place.then(|| (lent(&buffer), 0));
             self.deferred().hold_upload(buffer, len);
             return Some((place, gpu, data));
@@ -11369,8 +11358,7 @@ impl HostList {
                 self.zero_card_budget(card);
             }
         }
-        // SAFETY: a live buffer.
-        Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
+        Some(card.unwrap_or(buffer).native().address)
     }
 
     /// The budget's words in the card's own memory, if the list can zero
@@ -11388,8 +11376,7 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        // SAFETY: a live buffer.
-        let at = unsafe { card.GetGPUVirtualAddress() };
+        let at = card.native().address;
         let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| (at + offset, 0));
         crate::rec::barrier(&self.list, &[transition(
             card,
@@ -12613,8 +12600,7 @@ impl Host {
             D3D12_RESOURCE_FLAG_NONE,
         ) {
             let mut data = std::ptr::null_mut();
-            // SAFETY: a live upload buffer, mapped whole.
-            if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_ok() {
+            if crate::rec::map(&buffer, &mut data).is_ok() {
                 note_buffer("upload", &buffer, size);
                 return Some((buffer, data.cast()));
             }
@@ -12652,7 +12638,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    b.Map(0, None, Some(&mut data))
+                    crate::rec::map(&b, &mut data)
                 })
         };
         match made {
@@ -13848,8 +13834,7 @@ impl Host {
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         ) {
             let mut data = std::ptr::null_mut();
-            // SAFETY: a live buffer in memory the CPU maps, mapped whole.
-            if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_ok() {
+            if crate::rec::map(&buffer, &mut data).is_ok() {
                 return Some((buffer, data.cast()));
             }
         }
@@ -13898,7 +13883,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    b.Map(0, None, Some(&mut data))
+                    crate::rec::map(&b, &mut data)
                 })
         };
         match made {
@@ -13978,7 +13963,7 @@ impl Host {
                     None,
                     &mut buffer,
                 )
-                .and_then(|()| buffer.as_ref().ok_or_else(windows::core::Error::empty)?.Map(0, None, Some(&mut data)))
+                .and_then(|()| crate::rec::map(buffer.as_ref().ok_or_else(windows::core::Error::empty)?, &mut data))
         };
         match made {
             Ok(()) => Some((

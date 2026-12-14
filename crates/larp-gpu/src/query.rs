@@ -386,7 +386,7 @@ fn chunk() -> Option<Chunk> {
                     &mut back,
                 )
             })
-            .and_then(|()| back.as_ref().ok_or_else(windows::core::Error::empty)?.Map(0, None, Some(&mut data)))
+            .and_then(|()| crate::rec::map(back.as_ref().ok_or_else(windows::core::Error::empty)?, &mut data))
     };
     if let Err(e) = made {
         static ONCE: std::sync::Once = std::sync::Once::new();

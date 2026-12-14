@@ -510,3 +510,16 @@ pub(crate) fn clear_depth(
         Ok(())
     });
 }
+
+/// `Map`: where the processor sees `buffer`'s bytes, into `data` (an error for a texture or
+/// a buffer in memory the processor cannot reach). Mapping is persistent: nothing unmaps.
+pub(crate) fn map(buffer: &ID3D12Resource, data: &mut *mut std::ffi::c_void) -> windows::core::Result<()> {
+    // SAFETY: the mapping lives as long as the buffer; the caller uses it as D3D12's.
+    match buffer.native().buffer().and_then(|b| unsafe { b.mapped() }) {
+        Some(bytes) => {
+            *data = bytes.as_mut_ptr().cast();
+            Ok(())
+        }
+        None => Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_0057_u32 as i32))),
+    }
+}

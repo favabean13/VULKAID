@@ -364,7 +364,7 @@ fn stamps(count: u32) -> Option<Stamps> {
         device
             .par_made(2).CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back)
             .ok()?;
-        back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
+        crate::rec::map(back.as_ref()?, &mut at).ok()?;
     }
     crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
     Some(Stamps { heap: heap?, back: back?, at: at.cast(), count })

@@ -158,7 +158,7 @@ impl Block {
         // SAFETY: our read-back buffer; mapped for its life, so the whole
         // range may be read at any time.
         unsafe {
-            if buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
+            if crate::rec::map(&buffer, &mut data).is_err() || data.is_null() {
                 return None;
             }
             std::ptr::write_bytes(data.cast::<u8>(), 0, size as usize);

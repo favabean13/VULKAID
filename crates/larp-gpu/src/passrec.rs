@@ -1343,9 +1343,7 @@ fn write_chunks() {
     });
     for (i, buffer, used, entries) in ready {
         let mut data = std::ptr::null_mut();
-        let range = D3D12_RANGE { Begin: 0, End: used as usize };
-        // SAFETY: a read-back buffer whose copies have run.
-        let mapped = unsafe { buffer.Map(0, Some(&range), Some(&mut data)) }.is_ok() && !data.is_null();
+        let mapped = crate::rec::map(&buffer, &mut data).is_ok() && !data.is_null();
         let pack = format!("pack-{}.bin", PACKS.fetch_add(1, Relaxed));
         let mut lines = String::new();
         let mut folder = None;
@@ -1371,8 +1369,6 @@ fn write_chunks() {
             }
         }
         if mapped {
-            // SAFETY: mapped above; nothing written.
-            unsafe { buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
         }
         with_alloc(|a| {
             let ch = &mut a.chunks[i];
@@ -1514,17 +1510,13 @@ fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]
         s.list.close();
         host.execute(&[&s.list]);
         let mut data = std::ptr::null_mut();
-        let range = D3D12_RANGE { Begin: 0, End: offset as usize };
-        // SAFETY: the list was waited for; the mapping spans its copies.
-        if unsafe { into.Map(0, Some(&range), Some(&mut data)) }.is_ok() && !data.is_null() {
+        if crate::rec::map(&into, &mut data).is_ok() && !data.is_null() {
             for (r, &o) in reads[i..end].iter().zip(&at) {
                 // SAFETY: inside the mapped range.
                 let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(o as usize), r.1 as usize) }.to_vec();
                 send(Job::Write(r.2.clone(), r.3, bytes));
                 done += 1;
             }
-            // SAFETY: mapped above; nothing written.
-            unsafe { into.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
         }
         i = end;
     }
@@ -1932,9 +1924,7 @@ fn flash_poll() -> Option<(u64, u32, f32)> {
         let Some(bpp) = bytes_per_texel(s.format) else { continue };
         let mut data = std::ptr::null_mut();
         let len = s.stride * u64::from(FLASH_ROWS);
-        let range = D3D12_RANGE { Begin: 0, End: len as usize };
-        // SAFETY: the copy has run; the mapping spans the rows.
-        if unsafe { s.buffer.Map(0, Some(&range), Some(&mut data)) }.is_err() || data.is_null() {
+        if crate::rec::map(&s.buffer, &mut data).is_err() || data.is_null() {
             continue;
         }
         // SAFETY: mapped above.
@@ -1951,8 +1941,6 @@ fn flash_poll() -> Option<(u64, u32, f32)> {
                 counts[b] += 1;
             }
         }
-        // SAFETY: mapped above; nothing written.
-        unsafe { s.buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
         read.push((s.frame, sums.iter().zip(&counts).map(|(s, &n)| s / n.max(1) as f32).collect()));
     }
     read.sort_by_key(|r| r.0);
