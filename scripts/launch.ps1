@@ -5,18 +5,25 @@
 # series-s-validate.cmd passes -Validation as well: the Khronos validation layer (the Vulkan SDK's)
 # checks every Vulkan call, and what it finds goes to the log. -TextMenu (given to any of them, as
 # `series-s-debug.cmd -TextMenu`) draws the F9 panel and the F10 menu as text panels, not with ImGui.
+# series-s-capture.cmd passes -Capture: bandaid-capture.exe (built with diagnostics) runs instead, and
+# saves pictures of the frames to logs\capture; F5 in the world saves every target of one frame.
 #
 # The game's program is read from game-dir.txt (configure.cmd writes it), the rest from options.ini,
 # both in this folder, at each launch. The log is logs\play.log here (written anew at each launch).
 # The shader cache and the game's saves and settings go where options.ini says: by default larp's
 # own folders (%LOCALAPPDATA%\larp\cache and \data), so a cache larp made is used as it is.
-param([switch]$Intro, [switch]$SeriesS, [switch]$Diagnostics, [switch]$Validation, [switch]$TextMenu, [switch]$Profile)
+param([switch]$Intro, [switch]$SeriesS, [switch]$Diagnostics, [switch]$Validation, [switch]$TextMenu, [switch]$Profile, [switch]$Capture)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $PSScriptRoot
 # A release keeps bandaid.exe beside this script (bin\); a source tree builds it into target\release.
 $exe = Join-Path $PSScriptRoot 'bandaid.exe'
 if (-not (Test-Path $exe)) { $exe = Join-Path $here 'target\release\bandaid.exe' }
 if (-not (Test-Path $exe)) { throw "no $exe`: build it first (cargo build --release -p larp)" }
+# -Capture: the build with diagnostics beside it (cargo build --release -p larp --features diagnostics).
+if ($Capture) {
+    $exe = Join-Path (Split-Path -Parent $exe) 'bandaid-capture.exe'
+    if (-not (Test-Path $exe)) { throw "no ${exe}: the capture build is not in this package" }
+}
 # bandaid draws with Vulkan: its loader comes with the graphics driver.
 $vulkan = Join-Path $env:SystemRoot 'System32\vulkan-1.dll'
 if (-not (Test-Path $vulkan)) { throw "no ${vulkan}: install the graphics card's driver (NVIDIA, AMD or Intel)" }
@@ -151,6 +158,16 @@ if ($Validation) {
     } else {
         Write-Host 'validation: asked for, but no Vulkan SDK found (https://vulkan.lunarg.com): the layer may not load'
     }
+}
+# -Capture: pictures of the frames in logs\capture (each 8th in the world, every 16th before it), and
+# on F5 every target the next frame draws to, with its operations.
+if ($Capture) {
+    $capture = Join-Path $here 'logs\capture'
+    if (Test-Path $capture) { Remove-Item -Recurse -Force $capture }
+    New-Item -ItemType Directory -Force $capture | Out-Null
+    $env:LARP_CAPTURE = $capture
+    $env:LARP_CAPTURE_WORLD = '1'
+    Write-Host "capture: on, to $capture; press F5 in the world to save every target of a frame"
 }
 # -TextMenu: the F9 panel and the F10 menu drawn as the layer's text panels, not with Dear ImGui.
 if ($TextMenu) {
