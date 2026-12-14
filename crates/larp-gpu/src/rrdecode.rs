@@ -13,6 +13,7 @@
 //! it against the title's encoding as its pixel shaders do it. Keep the two
 //! alike.
 
+use crate::res::D3d as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -117,9 +118,9 @@ fn make() -> Option<Pass> {
 /// Every list that names them holds a share until it has run.
 pub(crate) struct Outputs {
     size: [u32; 2],
-    pub albedo: ID3D12Resource,
-    pub normal_roughness: ID3D12Resource,
-    pub specular: ID3D12Resource,
+    pub albedo: crate::res::Res,
+    pub normal_roughness: crate::res::Res,
+    pub specular: crate::res::Res,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Outputs {}
@@ -133,7 +134,7 @@ unsafe impl Send for Heaps {}
 static HEAP_LIST: Mutex<Heaps> = Mutex::new(Heaps(Vec::new()));
 static NEXT_HEAP: AtomicUsize = AtomicUsize::new(0);
 
-fn output(device: &ID3D12Device, size: [u32; 2]) -> Result<ID3D12Resource, &'static str> {
+fn output(device: &ID3D12Device, size: [u32; 2]) -> Result<crate::res::Res, &'static str> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Width: u64::from(size[0]),
@@ -148,19 +149,7 @@ fn output(device: &ID3D12Device, size: [u32; 2]) -> Result<ID3D12Resource, &'sta
         Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         ..Default::default()
     };
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_DEFAULT,
-        ..Default::default()
-    };
-    let mut made: Option<ID3D12Resource> = None;
-    // SAFETY: plain creation into our own out value.
-    unsafe {
-        device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, READ, None, &mut made)
-    }
-    .map_err(|_| "no texture for the decoded guides")?;
-    let made = made.ok_or("no texture for the decoded guides")?;
-    crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
-    Ok(made)
+    crate::res::committed(device.vk(), crate::hostmem::Pool::Sharpen, larp_vk::HeapKind::Default, &desc).map_err(|_| "no texture for the decoded guides")
 }
 
 /// A G-buffer target's format as the pass views it: its bytes as they are,
@@ -185,7 +174,7 @@ fn view_format(format: DXGI_FORMAT, srgb: bool) -> DXGI_FORMAT {
 /// [`READ`] and held by `list`.
 pub(crate) fn record(
     list: &crate::host::HostList,
-    inputs: [&ID3D12Resource; 3],
+    inputs: [&crate::res::Res; 3],
     albedo_srgb: bool,
     size: [u32; 2],
 ) -> Result<Arc<Outputs>, &'static str> {
@@ -246,7 +235,7 @@ pub(crate) fn record(
         };
         use larp_vk::{ViewUse, vk::ImageViewType};
         for (i, input) in inputs.iter().enumerate() {
-            let format = view_format(input.GetDesc().Format, i == 0 && albedo_srgb).0 as u32;
+            let format = view_format(input.d3d().Format, i == 0 && albedo_srgb).0 as u32;
             let view = crate::views::tex(format, ImageViewType::TYPE_2D, (0, 1), (0, 1), ViewUse::Sampled);
             crate::views::texture(at(i), input, &view);
         }

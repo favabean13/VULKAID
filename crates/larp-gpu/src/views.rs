@@ -3,7 +3,7 @@
 //! or read. A step of moving `larp-gpu` off `larp-d3d` (`docs/vulkan-port.md`); the slots are
 //! still `larp-d3d`'s heaps'.
 
-use larp_d3d::{D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource};
+use larp_d3d::{D3D12_CPU_DESCRIPTOR_HANDLE};
 use larp_vk::{Desc, TexView, ViewUse, vk};
 
 /// Writes `desc` into the slot `at`.
@@ -42,13 +42,13 @@ fn put_made(
 /// The texture view `v` of `texture` (sampled or storage).
 pub(crate) fn texture(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-    texture: &ID3D12Resource,
+    texture: &crate::res::Res,
     v: &TexView,
 ) -> bool {
     let uav = v.used == ViewUse::Storage;
     put_made(
         at,
-        texture.native().texture_desc(v, described(at)),
+        texture.texture_desc(v, described(at)),
         uav,
         "a texture view",
     )
@@ -57,10 +57,10 @@ pub(crate) fn texture(
 /// All of `texture` for `used` (sampled: every mip; storage: the first).
 pub(crate) fn whole(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-    texture: &ID3D12Resource,
+    texture: &crate::res::Res,
     used: ViewUse,
 ) -> bool {
-    let native = texture.native();
+    let native = texture;
     let made = native
         .whole(used)
         .ok_or_else(|| larp_vk::Error::Other("a texture view of a buffer".to_owned()))
@@ -95,14 +95,14 @@ pub(crate) fn tex(
 /// (`None`); read, or written (`storage`).
 pub(crate) fn buffer(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-    buffer: &ID3D12Resource,
+    buffer: &crate::res::Res,
     format: Option<vk::Format>,
     offset: u64,
     range: u64,
     storage: bool,
 ) -> bool {
     let made = buffer
-        .native()
+        
         .buffer_desc(format, offset, range, storage, described(at));
     put_made(at, made, storage, "a buffer view")
 }
@@ -161,12 +161,12 @@ pub(crate) fn sampler(
 /// with `None`: its first mip).
 pub(crate) fn target(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-    texture: &ID3D12Resource,
+    texture: &crate::res::Res,
     v: Option<TexView>,
     used: ViewUse,
     read_only: bool,
 ) -> bool {
-    let native = texture.native();
+    let native = texture;
     let v = v.or_else(|| native.whole(used));
     let made = v
         .ok_or_else(|| larp_vk::Error::Other("a target view of a buffer".to_owned()))

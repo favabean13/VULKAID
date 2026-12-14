@@ -24,7 +24,6 @@
 //! in one section of the user's lock, the cut included, so that a later
 //! copy holds later bytes whichever threads make them.
 
-use larp_d3d::ID3D12Resource;
 
 use crate::host::host;
 
@@ -36,7 +35,7 @@ const ARENA_PIECE_MOST: u64 = 4 << 20;
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
 pub(crate) struct Piece {
-    pub(crate) buffer: ID3D12Resource,
+    pub(crate) buffer: crate::res::Res,
     /// Where the piece begins in `buffer`.
     pub(crate) offset: u64,
     /// Where the CPU writes it (`buffer`'s mapping at `offset`).
@@ -47,7 +46,7 @@ pub(crate) struct Piece {
 
 /// One arena of upload memory.
 struct Arena {
-    buffer: ID3D12Resource,
+    buffer: crate::res::Res,
     data: *mut u8,
     /// Bytes cut since it was last (re)started.
     used: u64,
@@ -191,7 +190,7 @@ impl Want {
         let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
         if !self.own {
             let name = self.name;
-            crate::host::name(&buffer, || name.into());
+            crate::host::name_res(&buffer, || name.into());
         }
         (self.made)(!self.own, bytes);
         Some(Made { buffer, data, own: self.own, len: bytes })
@@ -200,7 +199,7 @@ impl Want {
 
 /// Upload memory made for a [`Want`], for [`Staging::cut_with`].
 pub(crate) struct Made {
-    buffer: ID3D12Resource,
+    buffer: crate::res::Res,
     data: *mut u8,
     own: bool,
     len: u64,

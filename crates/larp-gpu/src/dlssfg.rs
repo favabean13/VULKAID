@@ -77,13 +77,14 @@
 //! of it again for the same picture, render size and flags; it steps aside
 //! meanwhile, and the other does not take over.
 
+use crate::res::D3d as _;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
-use larp_d3d::{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource};
+use larp_d3d::{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence, ID3D12GraphicsCommandList};
 use larp_d3d::{DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use larp_d3d::IDXGISwapChain3;
 
@@ -562,8 +563,8 @@ pub(crate) struct Dispatched {
 /// Our copies of a frame's depth and motion vectors. Whoever names them in
 /// a list holds a share until the list has run.
 struct InputCopies {
-    depth: ID3D12Resource,
-    vectors: ID3D12Resource,
+    depth: crate::res::Res,
+    vectors: crate::res::Res,
     /// Width, height and format of the title's two textures.
     made_for: [(u64, u32, i32); 2],
 }
@@ -654,20 +655,16 @@ static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 static FEATURES: AtomicU64 = AtomicU64::new(0);
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
 
-fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
-    // SAFETY: a live resource.
-    let desc = unsafe { texture.GetDesc() };
-    (desc, (desc.Width, desc.Height, desc.Format.0))
+fn describe(texture: &crate::res::Res) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
+    let desc = texture.d3d();
+    (*desc, (desc.Width, desc.Height, desc.Format.0))
 }
 
-/// A texture of ours like `desc`, in `state`.
-pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
-    let host = crate::host::host()?;
-    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-    let mut made: Option<ID3D12Resource> = None;
-    // SAFETY: plain creation of a texture.
-    match unsafe { host.device.par_made(2).CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) } {
-        Ok(()) => made.inspect(|t| crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, t)),
+/// A texture of ours like `desc`.
+pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC) -> Option<crate::res::Res> {
+    let device = crate::host::host()?.device.vk();
+    match crate::res::committed(device, crate::hostmem::Pool::FrameGen, larp_vk::HeapKind::Default, desc) {
+        Ok(t) => Some(t),
         Err(e) => {
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -686,7 +683,7 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
 
 /// Our copies for a depth and a motion vector texture of the title: the
 /// ones there are if they fit, else new ones.
-fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
+fn input_copies(depth: &crate::res::Res, vectors: &crate::res::Res) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
     let mut slot = held(&COPIES);
@@ -709,8 +706,8 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         desc
     };
     let made = Arc::new(InputCopies {
-        depth: texture(&like(depth_desc), INPUT_REST)?,
-        vectors: texture(&like(vectors_desc), INPUT_REST)?,
+        depth: texture(&like(depth_desc))?,
+        vectors: texture(&like(vectors_desc))?,
         made_for: [depth_key, vectors_key],
     });
     COPIES_MADE.fetch_add(1, Relaxed);
@@ -948,9 +945,9 @@ struct OwnList {
 /// it is shown, and the generated ones; and our copies of the planes the
 /// title lays over its picture, each with the format it is read in.
 struct Pictures {
-    kept: ID3D12Resource,
-    generated: Vec<ID3D12Resource>,
-    over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
+    kept: crate::res::Res,
+    generated: Vec<crate::res::Res>,
+    over: Vec<(crate::res::Res, DXGI_FORMAT)>,
     made_for: (u32, u32, i32),
     /// Width, height and format of each of the title's planes over it.
     over_for: Vec<(u64, u32, i32)>,
@@ -1229,7 +1226,7 @@ impl Presenting {
         // SAFETY: our swap chain.
         let back = unsafe {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
-            self.swap_chain.GetBuffer::<ID3D12Resource>(index)
+            self.swap_chain.GetBuffer::<larp_d3d::ID3D12Resource>(index).map(|b| b.native().clone())
         };
         let Ok(back) = back else { return };
         let (size, format) = self.window;
@@ -1349,8 +1346,8 @@ impl Presenting {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let kept = texture(&desc, PICTURE_REST)?;
-        let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
+        let kept = texture(&desc)?;
+        let generated = (0..count).map(|_| texture(&desc)).collect::<Option<Vec<_>>>()?;
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
         let over = over_descs
@@ -1359,7 +1356,7 @@ impl Presenting {
             .map(|(mut desc, plane)| {
                 desc.Alignment = 0;
                 desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-                Some((texture(&desc, OVER_REST)?, plane.1))
+                Some((texture(&desc)?, plane.1))
             })
             .collect::<Option<Vec<_>>>()?;
         let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
@@ -1506,7 +1503,7 @@ struct Evaluation<'a> {
     count: u32,
     /// The colour without the interface (`crate::hudless`), read as
     /// `DLSSG.HUDLess`; none: the input stays empty.
-    hudless: Option<&'a ID3D12Resource>,
+    hudless: Option<&'a crate::res::Res>,
 }
 
 /// Evaluates NGX's generated frame `index` (from 1 to the count: with more
@@ -1821,146 +1818,140 @@ pub(crate) fn present(
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
         }
-        // SAFETY: an open list of ours; the title's textures, read where
-        // the layouts they have hold a copy's read or bracketed to where
-        // one does (`crate::barriers::bracket`); our pictures and copies in
-        // their states of rest, which they are left in.
-        unsafe {
-            let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
-            for plane in over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
-                read.extend(there);
-                unread.extend(from);
-            }
-            crate::barriers::record_textures(list, &read);
-            crate::rec::barrier(&list, &[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            crate::rec::copy_resource(&list, &pictures.kept, &shown.texture);
-            for ((ours, _), plane) in pictures.over.iter().zip(over) {
-                crate::rec::barrier(&list, &[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                crate::rec::copy_resource(&list, ours, &plane.0.texture);
-                crate::rec::barrier(&list, &[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
-            }
-            crate::barriers::record_textures(list, &unread);
-            crate::rec::barrier(&list, &[transition(
-                &pictures.kept,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            )]);
-            if let Some(feature) = &feature {
-                let to_write: Vec<_> = pictures
-                    .generated
-                    .iter()
-                    .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
-                    .collect();
-                crate::rec::barrier(&list, &to_write);
-                // The colour without the interface, read by the evaluation
-                // (ours, a copy's destination at rest).
-                if let Some(hudless) = &hudless {
-                    crate::rec::barrier(&list, &[transition(
-                        hudless,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    )]);
-                }
-                match &feature.of {
-                    Of::Ngx(ngx) => {
-                        let evaluation = Evaluation {
-                            feature: ngx,
-                            pictures: &pictures,
-                            inputs: &inputs,
-                            view: &view,
-                            clip_to_earlier: single(&view.clip_to_clip_of(&earlier)),
-                            earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
-                            reset,
-                            count: each,
-                            hudless: hudless.as_ref(),
-                        };
-                        // One evaluation for each generated frame: 2x one,
-                        // 4x three (`DLSSG.MultiFrameIndex` 1 to 3).
-                        for index in 1..=each {
-                            let result = evaluate(list, &evaluation, index, &mut named);
-                            if !succeeded(result) {
-                                failure = Some(format!("evaluation {index} of {each} returned {result:#x}"));
-                                break;
-                            }
-                        }
-                    }
-                    Of::Fsr(context) => {
-                        // DittoSR's generation ignores the picture without the
-                        // interface its configuration names, and moves all it is
-                        // given: it is given that picture, and the interface is
-                        // put back over its frame, unmoved ([`crate::mvfg::interface`]).
-                        let bare = hudless.as_ref().filter(|h| {
-                            context.library() == crate::ffx::Library::Ditto && crate::mvfg::interface_ready() && {
-                                let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
-                                (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
-                            }
-                        });
-                        let [right, up, forward, position] = view.axes();
-                        let frame = crate::fsrfg::Frame {
-                            depth: &inputs.copies.depth,
-                            vectors: &inputs.copies.vectors,
-                            picture: bare.unwrap_or(&pictures.kept),
-                            output: &pictures.generated[0],
-                            size,
-                            format,
-                            render: inputs.render,
-                            jitter: inputs.jitter,
-                            vectors_scale: inputs.vectors_scale,
-                            planes: inputs.planes,
-                            fov: inputs.fov,
-                            frame_ms,
-                            reset,
-                            position,
-                            up,
-                            right,
-                            forward,
-                            hudless: hudless.as_ref(),
-                        };
-                        failure = context.generate(list, &frame).err();
-                        if let (None, Some(bare)) = (&failure, bare) {
-                            let generated = &pictures.generated[..1];
-                            if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
-                                static SAID: AtomicBool = AtomicBool::new(false);
-                                if !SAID.swap(true, Relaxed) {
-                                    tracing::warn!("DittoSR frame generation: the interface not put back ({why})");
-                                }
-                            }
-                        }
-                    }
-                    Of::Mvfg(context) => {
-                        let frame = crate::mvfg::Frame {
-                            depth: &inputs.copies.depth,
-                            vectors: &inputs.copies.vectors,
-                            picture: &pictures.kept,
-                            outputs: &pictures.generated,
-                            size,
-                            format,
-                            render: inputs.vectors_size,
-                            vectors_scale: inputs.vectors_scale,
-                            planes: inputs.planes,
-                            depth_inverted: inputs.depth_inverted,
-                            reset,
-                        };
-                        failure = context.generate(list, &frame).err();
-                    }
-                }
-                let to_show: Vec<_> = pictures
-                    .generated
-                    .iter()
-                    .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
-                    .collect();
-                crate::rec::barrier(&list, &to_show);
-                if let Some(hudless) = &hudless {
-                    crate::rec::barrier(&list, &[transition(
-                        hudless,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                    )]);
-                }
-            }
-            crate::rec::barrier(&list, &[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
+        let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+        for plane in over {
+            let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
+            read.extend(there);
+            unread.extend(from);
         }
+        crate::barriers::record_textures(list, &read);
+        crate::rec::barrier(&list, &[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        crate::rec::copy_resource(&list, &pictures.kept, &shown.texture);
+        for ((ours, _), plane) in pictures.over.iter().zip(over) {
+            crate::rec::barrier(&list, &[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            crate::rec::copy_resource(&list, ours, &plane.0.texture);
+            crate::rec::barrier(&list, &[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
+        }
+        crate::barriers::record_textures(list, &unread);
+        crate::rec::barrier(&list, &[transition(
+            &pictures.kept,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        )]);
+        if let Some(feature) = &feature {
+            let to_write: Vec<_> = pictures
+                .generated
+                .iter()
+                .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+                .collect();
+            crate::rec::barrier(&list, &to_write);
+            // The colour without the interface, read by the evaluation
+            // (ours, a copy's destination at rest).
+            if let Some(hudless) = &hudless {
+                crate::rec::barrier(&list, &[transition(
+                    hudless,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
+            }
+            match &feature.of {
+                Of::Ngx(ngx) => {
+                    let evaluation = Evaluation {
+                        feature: ngx,
+                        pictures: &pictures,
+                        inputs: &inputs,
+                        view: &view,
+                        clip_to_earlier: single(&view.clip_to_clip_of(&earlier)),
+                        earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
+                        reset,
+                        count: each,
+                        hudless: hudless.as_ref(),
+                    };
+                    // One evaluation for each generated frame: 2x one,
+                    // 4x three (`DLSSG.MultiFrameIndex` 1 to 3).
+                    for index in 1..=each {
+                        let result = evaluate(list, &evaluation, index, &mut named);
+                        if !succeeded(result) {
+                            failure = Some(format!("evaluation {index} of {each} returned {result:#x}"));
+                            break;
+                        }
+                    }
+                }
+                Of::Fsr(context) => {
+                    // DittoSR's generation ignores the picture without the
+                    // interface its configuration names, and moves all it is
+                    // given: it is given that picture, and the interface is
+                    // put back over its frame, unmoved ([`crate::mvfg::interface`]).
+                    let bare = hudless.as_ref().filter(|h| {
+                        context.library() == crate::ffx::Library::Ditto && crate::mvfg::interface_ready() && {
+                            let (a, b) = (h.d3d(), pictures.kept.d3d());
+                            (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
+                        }
+                    });
+                    let [right, up, forward, position] = view.axes();
+                    let frame = crate::fsrfg::Frame {
+                        depth: &inputs.copies.depth,
+                        vectors: &inputs.copies.vectors,
+                        picture: bare.unwrap_or(&pictures.kept),
+                        output: &pictures.generated[0],
+                        size,
+                        format,
+                        render: inputs.render,
+                        jitter: inputs.jitter,
+                        vectors_scale: inputs.vectors_scale,
+                        planes: inputs.planes,
+                        fov: inputs.fov,
+                        frame_ms,
+                        reset,
+                        position,
+                        up,
+                        right,
+                        forward,
+                        hudless: hudless.as_ref(),
+                    };
+                    failure = context.generate(list, &frame).err();
+                    if let (None, Some(bare)) = (&failure, bare) {
+                        let generated = &pictures.generated[..1];
+                        if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
+                            static SAID: AtomicBool = AtomicBool::new(false);
+                            if !SAID.swap(true, Relaxed) {
+                                tracing::warn!("DittoSR frame generation: the interface not put back ({why})");
+                            }
+                        }
+                    }
+                }
+                Of::Mvfg(context) => {
+                    let frame = crate::mvfg::Frame {
+                        depth: &inputs.copies.depth,
+                        vectors: &inputs.copies.vectors,
+                        picture: &pictures.kept,
+                        outputs: &pictures.generated,
+                        size,
+                        format,
+                        render: inputs.vectors_size,
+                        vectors_scale: inputs.vectors_scale,
+                        planes: inputs.planes,
+                        depth_inverted: inputs.depth_inverted,
+                        reset,
+                    };
+                    failure = context.generate(list, &frame).err();
+                }
+            }
+            let to_show: Vec<_> = pictures
+                .generated
+                .iter()
+                .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
+                .collect();
+            crate::rec::barrier(&list, &to_show);
+            if let Some(hudless) = &hudless {
+                crate::rec::barrier(&list, &[transition(
+                    hudless,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+            }
+        }
+        crate::rec::barrier(&list, &[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
     });
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), named)));
@@ -2075,13 +2066,13 @@ fn say_running(generator: Generator, each: u32) {
 /// they were made for.
 static SKODAR_EARLIER: Mutex<Option<View>> = Mutex::new(None);
 static SKODAR_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
-static SKODAR_HUDLESS: Mutex<Option<(Vec<ID3D12Resource>, usize, [u32; 2], i32)>> = Mutex::new(None);
+static SKODAR_HUDLESS: Mutex<Option<(Vec<crate::res::Res>, usize, [u32; 2], i32)>> = Mutex::new(None);
 
 /// The next of Skodar's textures for the colour without the interface, of
 /// `window`'s size and `format`, render targets in [`PICTURE_REST`] between
 /// uses. Made again when either changes; the ones before stay held where
 /// they were given ([`SKODAR_KEPT`]).
-fn skodar_hudless_texture(window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+fn skodar_hudless_texture(window: [u32; 2], format: DXGI_FORMAT) -> Option<crate::res::Res> {
     let mut slot = held(&SKODAR_HUDLESS);
     if slot.as_ref().is_none_or(|(_, _, w, f)| *w != window || *f != format.0) {
         let desc = D3D12_RESOURCE_DESC {
@@ -2095,7 +2086,7 @@ fn skodar_hudless_texture(window: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D1
             Flags: larp_d3d::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
             ..Default::default()
         };
-        let made = (0..COPY_SETS).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
+        let made = (0..COPY_SETS).map(|_| texture(&desc)).collect::<Option<Vec<_>>>()?;
         *slot = Some((made, 0, window, format.0));
     }
     let (textures, next, _, _) = slot.as_mut()?;
@@ -2115,10 +2106,10 @@ fn skodar_hudless(
     swap_chain: &IDXGISwapChain3,
     shown: &crate::resource::HostTexture,
     over: &[Over],
-    copy: Option<&ID3D12Resource>,
+    copy: Option<&crate::res::Res>,
     window: [u32; 2],
     format: DXGI_FORMAT,
-) -> Option<ID3D12Resource> {
+) -> Option<crate::res::Res> {
     if over.is_empty() && copy.is_none() {
         return None;
     }
@@ -2130,25 +2121,19 @@ fn skodar_hudless(
     let p = side.as_mut()?;
     let mut drawn = false;
     let ran = p.run(host, |list| {
-        // SAFETY: an open list of ours; the title's picture read where its
-        // layout holds a shader's read or bracketed to where one does; the
-        // layer's copy read from its state of rest and put back; our texture
-        // from its state of rest, left in it.
-        unsafe {
-            crate::rec::barrier(&list, &[transition(&target, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-            if !over.is_empty() {
-                let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
-                crate::barriers::record_textures(list, &read);
-                drawn = crate::planes::record(host, list, &target, window, format, &shown.texture, format, false);
-                crate::barriers::record_textures(list, &unread);
-            } else if let Some(copy) = copy {
-                let viewed = copy.GetDesc().Format;
-                crate::rec::barrier(&list, &[transition(copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
-                drawn = crate::planes::record(host, list, &target, window, format, copy, viewed, false);
-                crate::rec::barrier(&list, &[transition(copy, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            }
-            crate::rec::barrier(&list, &[transition(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
+        crate::rec::barrier(&list, &[transition(&target, PICTURE_REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+        if !over.is_empty() {
+            let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
+            crate::barriers::record_textures(list, &read);
+            drawn = crate::planes::record(host, list, &target, window, format, &shown.texture, format, false);
+            crate::barriers::record_textures(list, &unread);
+        } else if let Some(copy) = copy {
+            let viewed = copy.d3d().Format;
+            crate::rec::barrier(&list, &[transition(copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
+            drawn = crate::planes::record(host, list, &target, window, format, copy, viewed, false);
+            crate::rec::barrier(&list, &[transition(copy, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
         }
+        crate::rec::barrier(&list, &[transition(&target, D3D12_RESOURCE_STATE_RENDER_TARGET, PICTURE_REST)]);
     });
     p.retire(Box::new((target.clone(), copy.cloned())));
     (ran && drawn).then_some(target)
@@ -2183,7 +2168,7 @@ fn skodar_camera(view: &View, before: &View) -> crate::skodar::Camera {
 fn present_skodar(
     host: &Host,
     swap_chain: &IDXGISwapChain3,
-    (shown, over, hudless_copy): (&crate::resource::HostTexture, &[Over], Option<ID3D12Resource>),
+    (shown, over, hudless_copy): (&crate::resource::HostTexture, &[Over], Option<crate::res::Res>),
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,

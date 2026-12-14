@@ -8,6 +8,7 @@
 //! in the title's order, made again when a draw reads one through a table
 //! and finds the slot changed.
 
+use crate::res::D3d as _;
 use std::sync::Mutex;
 
 use larp_d3d::*;
@@ -93,7 +94,7 @@ pub(crate) struct HostHeap {
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
-    kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    kept: Vec<Mutex<Option<crate::res::Res>>>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -111,7 +112,7 @@ pub(crate) struct HostHeap {
     /// slot, for shaders that pick a buffer by an index they compute
     /// (`larp_shader::emit::SLOT_STRIDES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
-    strides: Option<(ID3D12Resource, u64, usize)>,
+    strides: Option<(crate::res::Res, u64, usize)>,
     /// bandaid (`LARP_OPT_VIEW_MIRROR=1`; Kirk Sweeney, larp-homie b65a2f4): `strides` as last written, in RAM;
     /// empty when off.
     strides_held: Box<[std::sync::atomic::AtomicU32]>,
@@ -121,7 +122,7 @@ pub(crate) struct HostHeap {
     /// with the slot's descriptor ([`HostHeap::set_shift`]): as the
     /// stride table, `SLOT_STRIDES_COUNT` dwords, its GPU address and its
     /// mapping ([`Shifts`]). Every slot of the heap lies below that count.
-    shifts: Option<(ID3D12Resource, u64, std::sync::Arc<Shifts>)>,
+    shifts: Option<(crate::res::Res, u64, std::sync::Arc<Shifts>)>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -366,7 +367,7 @@ pub(crate) struct Slots {
     /// The map shaders read (`larp_shader::emit::SLOT_SLOTS`): its buffer,
     /// GPU address and mapping, [`larp_shader::emit::SLOT_STRIDES_COUNT`]
     /// dwords, each the host slot of the title's (`end` where none).
-    table: (ID3D12Resource, u64, usize),
+    table: (crate::res::Res, u64, usize),
 }
 // SAFETY: D3D12 objects are free-threaded; the mapping is written a dword at a time.
 unsafe impl Send for Slots {}
@@ -584,9 +585,9 @@ impl HostHeap {
                     // SAFETY: the buffer's whole mapping; a live buffer.
                     let gpu = unsafe {
                         std::ptr::write_bytes(data, 0, bytes as usize);
-                        buffer.native().address
+                        buffer.address
                     };
-                    crate::host::name(&buffer, || what.to_owned());
+                    crate::host::name_res(&buffer, || what.to_owned());
                     Some((buffer, gpu, data as usize))
                 })
                 .flatten()
@@ -1284,7 +1285,7 @@ impl HostHeap {
     }
 
     /// The table of raw view shifts by host slot (see the field).
-    pub(crate) fn shifts_buffer(&self) -> Option<&ID3D12Resource> {
+    pub(crate) fn shifts_buffer(&self) -> Option<&crate::res::Res> {
         self.shifts.as_ref().map(|s| &s.0)
     }
 
@@ -1299,7 +1300,7 @@ impl HostHeap {
     }
 
     /// The table's buffer, for a list to hold.
-    pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
+    pub(crate) fn strides_buffer(&self) -> Option<&crate::res::Res> {
         self.strides.as_ref().map(|s| &s.0)
     }
 
@@ -1317,13 +1318,13 @@ impl HostHeap {
     /// again under it whether the linger is still over
     /// (`crate::texevents::linger_over`), and the slot is made null only
     /// then: the decision and the null are one step to every making.
-    pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &ID3D12Resource) -> bool {
-        use larp_d3d::Interface;
+    pub(crate) fn unmake_shown(&self, index: u32, handle: u64, texture: &crate::res::Res) -> bool {
+        
         // bandaid: counted by taker and holder (`larp_tracy::locks::made_lock`; off: the plain lock).
         let (made, _hold) = larp_tracy::locks::made_lock(self.made.stripe(index));
         let mut made = self.made.guard(made);
         let shows = self.kept.get(index as usize).is_some_and(|k| {
-            k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
+            k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| std::sync::Arc::as_ptr(&kept) == std::sync::Arc::as_ptr(&texture))
         });
         if !shows {
             return false;
@@ -1577,7 +1578,7 @@ impl HostHeap {
 
     /// Makes slot `index` (a single slot of a list) from `view`, a null view if the host cannot: the host resource it
     /// shows, for the list to hold.
-    pub(crate) fn make_held(&self, index: u32, view: &View) -> Option<ID3D12Resource> {
+    pub(crate) fn make_held(&self, index: u32, view: &View) -> Option<crate::res::Res> {
         #[cfg(feature = "diagnostics")]
         {
             crate::nullviews::clear();
@@ -1606,7 +1607,7 @@ impl HostHeap {
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's).
-    fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+    fn keep(&self, index: u32, resource: Option<crate::res::Res>) {
         #[cfg(feature = "diagnostics")]
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
@@ -1626,13 +1627,13 @@ impl HostHeap {
     /// (the fed heap's), and a reference taken and the old one
     /// retired for each is a count all recording threads write, and with a
     /// submission running a lock they share and an allocation.
-    fn keep_shown(&self, index: u32, resource: &ID3D12Resource) {
-        use larp_d3d::Interface;
+    fn keep_shown(&self, index: u32, resource: &crate::res::Res) {
+        
         #[cfg(feature = "diagnostics")]
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
         if let Some(slot) = self.kept.get(index as usize) {
             let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
+            if kept.as_ref().is_some_and(|k| std::sync::Arc::as_ptr(&k) == std::sync::Arc::as_ptr(&resource)) {
                 return;
             }
             let old = kept.replace(resource.clone());
@@ -1648,7 +1649,7 @@ impl HostHeap {
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
-    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+    pub(crate) fn raw_at(&self, index: u32, buffer: &crate::res::Res, offset: u64, len: u64) {
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -1680,7 +1681,7 @@ impl HostHeap {
     /// `len` bytes of `buffer` from byte `offset` (a multiple of 16): a
     /// root UAV with a size, whose accesses past it do nothing instead of
     /// reaching whatever the host placed after the buffer.
-    pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+    pub(crate) fn raw_uav_at(&self, index: u32, buffer: &crate::res::Res, offset: u64, len: u64) {
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -1817,7 +1818,7 @@ impl HostHeap {
 
     /// The map of the title's slots onto the host's shaders read
     /// (`larp_shader::emit::SLOT_SLOTS`): its GPU address and buffer.
-    pub(crate) fn slots_table(&self) -> Option<(u64, &ID3D12Resource)> {
+    pub(crate) fn slots_table(&self) -> Option<(u64, &crate::res::Res)> {
         self.slots.as_ref().map(|s| (s.table.1, &s.table.0))
     }
 
@@ -1999,12 +2000,11 @@ impl HostHeap {
                         .and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).clone());
                     if let (Some(showed), Some(texture)) = (showed, kept) {
                         crate::host::let_go_at_null(&texture, index, handle, &showed, || {
-                            use larp_d3d::Interface;
                             let mut first = Vec::new();
                             let mut n = 0;
                             for (i, k) in self.kept.iter().enumerate() {
                                 if i != index as usize
-                                    && k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|k| k.as_raw() == texture.as_raw())
+                                    && k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|k| std::sync::Arc::as_ptr(&k) == std::sync::Arc::as_ptr(&texture))
                                 {
                                     n += 1;
                                     if first.len() < 8 {
@@ -2217,10 +2217,10 @@ impl HostHeap {
     /// resource (diagnostics: a buffer view's slot must show the host copy
     /// that is brought up to date for it).
     #[cfg(feature = "diagnostics")]
-    pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
+    pub(crate) fn shows(&self, index: u32, buffer: &crate::res::Res) -> Option<bool> {
         let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
         let shown = kept.as_ref()?;
-        Some(larp_d3d::Interface::as_raw(shown) == larp_d3d::Interface::as_raw(buffer))
+        Some(std::sync::Arc::as_ptr(shown) == std::sync::Arc::as_ptr(buffer))
     }
 
     /// The view host slot `index` was made from, in a few words, with the
@@ -2268,7 +2268,7 @@ impl HostHeap {
         let kept = self
             .kept
             .get(index as usize)
-            .and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| larp_d3d::Interface::as_raw(r) as usize))
+            .and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| std::sync::Arc::as_ptr(r) as usize))
             .unwrap_or(0);
         let title = handle.filter(|&h| h != 0).map_or(0, |h| {
             let [tag, i, generation] = super::read_record::<3>(h);
@@ -2313,8 +2313,7 @@ impl HostHeap {
         match &kept {
             None => text.push_str("NULL (holds no resource: reads zeros)"),
             Some(resource) => {
-                // SAFETY: a live resource the slot holds.
-                let d = unsafe { resource.GetDesc() };
+                let d = resource.d3d();
                 let _ = write!(
                     text,
                     "holds {:?} {}x{}x{} levels {} format {}",
@@ -2540,7 +2539,7 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
 }
 
 /// The host resource a slot made by [`make`] views, if any.
-pub(super) type Kept = Option<ID3D12Resource>;
+pub(super) type Kept = Option<crate::res::Res>;
 
 /// An untyped buffer view (`first`, `count` elements of `element` bytes,
 /// `offset` bytes into its host copy: a structured view and its stride, or
@@ -2923,7 +2922,7 @@ fn buffer_srv_on(
     len: u64,
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) -> Option<(Option<ID3D12Resource>, u32)> {
+) -> Option<(Option<crate::res::Res>, u32)> {
     use buffer_null as w;
     let offset = shadow.offset(address);
     #[cfg(feature = "diagnostics")]
@@ -2968,7 +2967,7 @@ fn buffer_srv_on(
     // not on an element of it, a buffer of the same bytes on the element's
     // grid where the copy has one (`Shadow::on_element`: title memory in
     // place, the fed heap), with its bytes.
-    let mut on_grid: Option<(ID3D12Resource, u64)> = None;
+    let mut on_grid: Option<(crate::res::Res, u64)> = None;
     if window.is_none() {
         let mut start = offset;
         if element == 0 || offset % element != 0 {
@@ -3163,9 +3162,8 @@ fn buffer_uav(
 /// stops the card (under vkd3d-proton an MMU fault and a submission that
 /// never ends; breadcrumbs named a dispatch of CS_MinMaxDilate5x5 with
 /// seven unordered access views of two 128x512 textures).
-pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize, unordered: bool) -> bool {
-    // SAFETY: a live resource.
-    let d = unsafe { texture.GetDesc() };
+pub(crate) fn in_texture(texture: &crate::res::Res, words: &[u32; 10], at: usize, unordered: bool) -> bool {
+    let d = texture.d3d();
     let mips = u32::from(d.MipLevels).max(1);
     let depth = u32::from(d.DepthOrArraySize).max(1);
     let within = |first: u32, count: u32, of: u32| first < of && (count == u32::MAX || (count > 0 && count <= of - first));
@@ -3254,7 +3252,7 @@ fn tex_view(words: &[u32; 10], unordered: bool) -> Option<larp_vk::TexView> {
 /// into the slot `at`, as larp-vk takes it: in the host's view heap, encoded from the
 /// description with no Vulkan view made ([`crate::views::texture`]). A null
 /// description is the whole texture. False: refused (a null view made).
-fn texture_view(texture: &ID3D12Resource, words: Option<&[u32; 10]>, unordered: bool, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+fn texture_view(texture: &crate::res::Res, words: Option<&[u32; 10]>, unordered: bool, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
     let used = if unordered { larp_vk::ViewUse::Storage } else { larp_vk::ViewUse::Sampled };
     let Some(view) = words.and_then(|w| tex_view(w, unordered)) else {
         // A null description: the whole texture; else a view the host does not make.
@@ -3287,10 +3285,9 @@ pub(crate) fn view_words<T>(desc: &T) -> [u32; 10] {
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong
 /// (counted by pair in the format views' line).
-fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
+fn fits(texture: &crate::res::Res, mut format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
-    // SAFETY: a live resource.
-    let d = unsafe { texture.GetDesc() };
+    let d = texture.d3d();
     let allowed = if unordered {
         d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
     } else {
@@ -3403,11 +3400,10 @@ fn stores(format: u32, unordered: bool) -> bool {
 /// in the format of the depth plane of a depth-stencil format (21, 46)
 /// takes the twin's colour format too.
 fn twin_uav(
-    twin: &ID3D12Resource,
+    twin: &crate::res::Res,
     desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>,
 ) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
-    // SAFETY: a live resource.
-    let d = unsafe { twin.GetDesc() };
+    let d = twin.d3d();
     let mut desc = desc.cloned().unwrap_or_else(|| {
         let mut all = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
@@ -3534,8 +3530,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 // "inside a room" bit from it).
                 #[cfg(feature = "diagnostics")]
                 {
-                    // SAFETY: a live resource.
-                    let own = unsafe { texture.GetDesc() }.Format.0;
+                    let own = texture.d3d().Format.0;
                     if matches!(own, 19..=22 | 44..=47) {
                         static SEEN: Mutex<Vec<(i32, Option<[u32; 10]>)>> = Mutex::new(Vec::new());
                         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());

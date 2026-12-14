@@ -43,14 +43,9 @@
 //! nothing else. The counts are atomics, read without a lock of the
 //! layer's by the panel four times a second ([`now`]).
 
-use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-
-use larp_d3d::*;
-use larp_d3d::{GUID, IUnknown, Interface};
-use windows::core::HRESULT;
 
 /// What memory is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,15 +144,6 @@ pub(crate) enum Place {
     Pc = 1,
 }
 
-/// Where a heap of `heap`'s properties lies.
-pub(crate) fn place_of(heap: &D3D12_HEAP_PROPERTIES) -> Place {
-    match heap.Type {
-        D3D12_HEAP_TYPE_DEFAULT | D3D12_HEAP_TYPE_GPU_UPLOAD => Place::Card,
-        D3D12_HEAP_TYPE_CUSTOM if heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L1 => Place::Card,
-        _ => Place::Pc,
-    }
-}
-
 /// Bytes alive by pool and place: committed resources, heaps used whole,
 /// pieces of `crate::heaps`' heaps (not `crate::texheap`'s, read at
 /// [`now`]).
@@ -165,8 +151,6 @@ static BYTES: [[AtomicU64; 2]; N] = [const { [const { AtomicU64::new(0) }; 2] };
 /// `crate::heaps`' heaps by place, and the bytes of their pieces taken.
 static HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static IN_HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-/// Objects that took no private data, so are not counted (said once).
-static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 
 fn add(pool: Pool, place: Place, bytes: u64) {
     BYTES[pool as usize][place as usize].fetch_add(bytes, Ordering::Relaxed);
@@ -176,27 +160,41 @@ fn sub(pool: usize, place: usize, bytes: u64) {
     BYTES[pool][place].fetch_sub(bytes, Ordering::Relaxed);
 }
 
-/// `resource`, made committed in a heap of `heap`'s properties, is counted
-/// into `pool` until the host destroys it.
-pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3D12Resource) {
-    // SAFETY: a plain query of a live resource.
-    let desc = unsafe { resource.GetDesc() };
-    let bytes = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-        desc.Width.next_multiple_of(64 << 10)
-    } else {
-        let Some(host) = crate::host::host() else { return };
-        // SAFETY: a plain query on a live device.
-        unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
-    };
-    tag(resource, pool, place_of(heap), bytes);
+/// `r`, made committed in a heap of `kind`, is counted into `pool` until it goes.
+pub(crate) fn committed(pool: Pool, kind: larp_vk::HeapKind, r: &crate::res::Res) {
+    let place = place_of_kind(kind);
+    let bytes = r.allocation().0;
+    add(pool, place, bytes);
+    r.keep("account", Box::new(Counted { pool, place, bytes }));
 }
 
-/// `heap`, made for `pool` and used whole by it, is counted into it until
-/// the host destroys it.
-pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
-    // SAFETY: a plain query of a live heap.
-    let desc = unsafe { heap.GetDesc() };
-    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
+/// A resource's bytes, counted into its pool while it lives.
+struct Counted {
+    pool: Pool,
+    place: Place,
+    bytes: u64,
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        sub(self.pool as usize, self.place as usize, self.bytes);
+    }
+}
+
+/// A heap of `kind` and `bytes` made for `pool` and used whole by it: counted into it while the
+/// account lives.
+pub(crate) fn heap(pool: Pool, kind: larp_vk::HeapKind, bytes: u64) -> impl Send + Sync + 'static {
+    let place = place_of_kind(kind);
+    add(pool, place, bytes);
+    Counted { pool, place, bytes }
+}
+
+fn place_of_kind(kind: larp_vk::HeapKind) -> Place {
+    use larp_vk::HeapKind as K;
+    match kind {
+        K::Default | K::CardUpload => Place::Card,
+        K::Upload | K::Readback => Place::Pc,
+    }
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
@@ -221,84 +219,6 @@ pub(crate) fn piece(pool: Pool, place: Place, bytes: u64) {
 pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
     sub(pool as usize, place as usize, bytes);
     IN_HEAPS[place as usize].fetch_sub(bytes, Ordering::Relaxed);
-}
-
-/// Counts `bytes` at `place` into `pool` until the host destroys `object`.
-fn tag(object: &impl Interface, pool: Pool, place: Place, bytes: u64) {
-    // Every object of the facade is an `ID3D12Object`.
-    let Ok(object) = object.cast::<ID3D12Object>() else { return };
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
-    // SAFETY: a COM object of ours, its first field its method table; the
-    // `IUnknown` made here owns the reference it was made with.
-    let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
-    // Counted first: the host may release the tag at once on a refusal.
-    add(pool, place, bytes);
-    // SAFETY: a plain call on a live object; the host takes a reference of
-    // its own and releases it when it destroys the object.
-    if let Err(e) = unsafe { object.SetPrivateDataInterface(&KEY, &unknown) } {
-        // `unknown` goes here and takes the bytes out again.
-        if UNTAGGED.fetch_add(1, Ordering::Relaxed) == 0 {
-            tracing::warn!(error = %e, pool = pool.name(), bytes, "memory account: a host object takes no private data and is not counted (said once; counted)");
-        }
-    }
-}
-
-/// A counted object's pool, place and bytes: private data of the object, a
-/// minimal COM object (its first field the table of `IUnknown`'s three
-/// methods) whose last release takes the bytes out.
-#[repr(C)]
-struct Tag {
-    methods: &'static Methods,
-    refs: AtomicU32,
-    pool: Pool,
-    place: Place,
-    bytes: u64,
-}
-
-#[repr(C)]
-struct Methods {
-    query: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
-    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
-    release: unsafe extern "system" fn(*mut c_void) -> u32,
-}
-
-static METHODS: Methods = Methods { query: Tag::query, add_ref: Tag::add_ref, release: Tag::release };
-
-/// The key of a [`Tag`] in an object's private data.
-const KEY: GUID = GUID::from_u128(0x2b7e_41c9_d305_4a86_b1f2_6c0e_93a5_d71b);
-
-impl Tag {
-    unsafe extern "system" fn query(this: *mut c_void, iid: *const GUID, out: *mut *mut c_void) -> HRESULT {
-        if out.is_null() {
-            return windows::Win32::Foundation::E_POINTER;
-        }
-        // SAFETY: the caller's pointers; `this` is a live `Tag`.
-        unsafe {
-            if !iid.is_null() && *iid == IUnknown::IID {
-                Tag::add_ref(this);
-                *out = this;
-                return windows::Win32::Foundation::S_OK;
-            }
-            *out = std::ptr::null_mut();
-        }
-        windows::Win32::Foundation::E_NOINTERFACE
-    }
-
-    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
-        // SAFETY: a live `Tag`.
-        unsafe { &*this.cast::<Tag>() }.refs.fetch_add(1, Ordering::Relaxed) + 1
-    }
-
-    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
-        // SAFETY: a live `Tag`.
-        let left = unsafe { &*this.cast::<Tag>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
-        if left == 0 {
-            // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
-            let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
-            sub(tag.pool as usize, tag.place as usize, tag.bytes);
-        }
-        left
-    }
 }
 
 /// The account as it stands.
@@ -432,7 +352,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     );
     tracing::debug!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
-         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
+         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
         mb(card),
         list(Place::Card),
@@ -460,10 +380,6 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
                 }
             ),
             _ => String::new(),
-        },
-        match UNTAGGED.load(Ordering::Relaxed) {
-            0 => String::new(),
-            n => format!("; {n} objects not counted (they took no private data)"),
         },
         crate::cardmem::line(&a, kept)
     );

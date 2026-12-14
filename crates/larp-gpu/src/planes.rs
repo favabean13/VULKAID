@@ -25,6 +25,7 @@
 //! Not read in the title: the blend its own one-plane path uses for the
 //! same picture.
 
+use crate::res::D3d as _;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -320,10 +321,10 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
-    back: &ID3D12Resource,
+    back: &crate::res::Res,
     size: [u32; 2],
     format: DXGI_FORMAT,
-    plane: &ID3D12Resource,
+    plane: &crate::res::Res,
     viewed: DXGI_FORMAT,
     blend: bool,
 ) -> bool {
@@ -331,7 +332,7 @@ pub(crate) fn record(
     record_draw(host, list, back, size, format, (plane, viewed), None, paint)
 }
 
-type Surface<'a> = (&'a ID3D12Resource, DXGI_FORMAT);
+type Surface<'a> = (&'a crate::res::Res, DXGI_FORMAT);
 
 /// `LARP_PLANE_COMPOSITE=1` (off by default): the present's two planes, the scene (`video`, not the
 /// window's whole picture) and the interface (`ui`) over it, drawn in one draw, in place of a draw of
@@ -343,7 +344,7 @@ type Surface<'a> = (&'a ID3D12Resource, DXGI_FORMAT);
 pub(crate) fn record_composite(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
-    back: &ID3D12Resource,
+    back: &crate::res::Res,
     size: [u32; 2],
     format: DXGI_FORMAT,
     video: Surface<'_>,
@@ -371,12 +372,11 @@ fn plane_composite() -> bool {
 
 /// Whether an interface plane drawn over a target of `size` is fitted to 16:9 (a 16:9 plane on the
 /// native output, without the HUD layout; it narrows it where the output is not 16:9).
-fn fit_ui_aspect(size: [u32; 2], ui: &ID3D12Resource) -> bool {
+fn fit_ui_aspect(size: [u32; 2], ui: &crate::res::Res) -> bool {
     if crate::hud_layout::active() || larp_core::NATIVE_OUTPUT.get() != Some(&(size[0], size[1])) {
         return false;
     }
-    // SAFETY: `ui` is a live resource.
-    let source = unsafe { ui.GetDesc() };
+    let source = ui.d3d();
     source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16
 }
 
@@ -384,7 +384,7 @@ fn fit_ui_aspect(size: [u32; 2], ui: &ID3D12Resource) -> bool {
 fn record_draw(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
-    back: &ID3D12Resource,
+    back: &crate::res::Res,
     size: [u32; 2],
     format: DXGI_FORMAT,
     video: Surface<'_>,

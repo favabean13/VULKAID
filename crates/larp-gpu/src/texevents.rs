@@ -93,6 +93,7 @@
 //! held and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
 
+use crate::res::D3d as _;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -432,7 +433,7 @@ pub(crate) struct Hosted {
     title: [u32; 14],
     /// The texture and its bytes on the card, once made; `None` inside:
     /// the host had no memory for it.
-    made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    made: OnceLock<Option<(crate::res::Res, u64)>>,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -598,7 +599,7 @@ impl Hosted {
     /// The texture, made now if none needed it before (`by`: who asks; one
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
-    pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
+    pub(crate) fn texture(&self, by: Maker) -> Option<&crate::res::Res> {
         self.made
             .get_or_init(|| {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
@@ -610,8 +611,8 @@ impl Hosted {
                 };
                 // SAFETY: plain queries on a live resource and device.
                 let (made, bytes) = unsafe {
-                    let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+                    let made = texture.d3d();
+                    (made, host.device.GetResourceAllocationInfo(0, &[*made]).SizeInBytes)
                 };
                 // What the footprints go by ([`footprints`]).
                 let d = &self.desc;
@@ -644,7 +645,7 @@ impl Hosted {
     }
 
     /// The texture if it was made.
-    pub(crate) fn made(&self) -> Option<&ID3D12Resource> {
+    pub(crate) fn made(&self) -> Option<&crate::res::Res> {
         self.made.get()?.as_ref().map(|(texture, _)| texture)
     }
 
@@ -861,7 +862,7 @@ enum Bytes {
     Reading,
     /// In upload memory (the buffer and the offset in it; none: they could
     /// not be detiled, no copy), with the bytes counted against [`BOUND`].
-    Read(Option<(ID3D12Resource, u64)>, u64),
+    Read(Option<(crate::res::Res, u64)>, u64),
     /// Their memory was released first: no copy, only the move to the
     /// shader-read state.
     Dropped,
@@ -1015,7 +1016,7 @@ fn send_late(late: &Arc<Late>) {
 }
 
 struct Arena {
-    buffer: ID3D12Resource,
+    buffer: crate::res::Res,
     data: *mut u8,
     used: u64,
 }
@@ -1048,13 +1049,13 @@ enum Want {
 
 /// Upload memory made for a [`Want`], with no lock held ([`make_upload`]).
 enum Made {
-    Own(ID3D12Resource, *mut u8),
+    Own(crate::res::Res, *mut u8),
     Arena(Arena),
 }
 
 /// A cut of upload memory: the buffer, the offset in it, where the CPU
 /// writes the bytes.
-type Cut = (ID3D12Resource, u64, *mut u8);
+type Cut = (crate::res::Res, u64, *mut u8);
 
 /// The upload memory `want` asks for. Called with no lock held: a creation
 /// is a driver call.
@@ -1067,7 +1068,7 @@ fn make_upload(want: Want) -> Option<Made> {
         }
         Want::Arena => {
             let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, ARENA)?;
-            crate::host::name(&buffer, || "texture events' upload memory".into());
+            crate::host::name_res(&buffer, || "texture events' upload memory".into());
             Made::Arena(Arena { buffer, data, used: 0 })
         }
     })
@@ -1275,7 +1276,7 @@ fn drawn(view: &View, e: &Entry) {
         crate::texlevels::NOT_DRAINED
     };
     let tex = || {
-        let (width, height, slices, levels, format) = crate::resource::ResourceDesc::brief_of(&e.key);
+        let (width, height, slices, levels, format) = crate::resource::brief_of(&e.key);
         crate::texlevels::Tex {
             address: address(desc),
             bytes: e.shape.len,
@@ -1306,7 +1307,7 @@ pub(crate) fn drawn_object(resource: crate::object::This) {
         Some(true) => crate::texlevels::OBJ_FED,
         _ => return,
     };
-    let (width, height, slices, mips, format) = desc.brief();
+    let (width, height, slices, mips, format) = crate::resource::brief(&desc);
     let tex = || crate::texlevels::Tex {
         address: memory as u64,
         bytes: crate::resource::texture_layout(&desc).and_then(|t| t.planes.first().map(|p| p.layout.size)).unwrap_or(0),
@@ -1873,7 +1874,7 @@ pub(crate) fn slot_made(m: Making) {
         let d = m.diag;
         let in_flight = crate::texlevels::in_flight(d.handle, d.before_sub);
         let name = || {
-            let (width, height, slices, mips, format) = crate::resource::ResourceDesc::brief_of(&d.key);
+            let (width, height, slices, mips, format) = crate::resource::brief_of(&d.key);
             format!(
                 "{:#x} first level {} of {width}x{height}x{slices} format {format} levels {mips}; the slot showed {}",
                 d.address,
@@ -2630,7 +2631,7 @@ pub(crate) fn slots_showing(address: u64) -> Vec<u64> {
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the
 /// buffer, the offset in it, where the CPU writes them (`crate::mips`).
-pub(crate) fn upload_memory(len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+pub(crate) fn upload_memory(len: u64) -> Option<(crate::res::Res, u64, *mut u8)> {
     upload_then(len, |_| true, |_, cut| cut)
 }
 
@@ -2760,7 +2761,7 @@ pub(crate) struct ObjectUpload {
     pub(crate) host: Arc<crate::resource::HostTexture>,
     /// The upload memory, and per subresource the footprint of its bytes
     /// in it.
-    pub(crate) buffer: ID3D12Resource,
+    pub(crate) buffer: crate::res::Res,
     pub(crate) copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -3307,8 +3308,7 @@ fn feed_made(
             o.fed.get(&key).and_then(|f| f.footprints.iter().find(|(at, _)| *at == first).map(|(_, f)| f.clone()))
         });
         let footprints = cached.or_else(|| {
-            // SAFETY: a live resource.
-            let f = Arc::new(footprints(&unsafe { host.texture.GetDesc() }, first, 0)?);
+            let f = Arc::new(footprints(&*host.texture.d3d(), first, 0)?);
             with_objects(|o| {
                 if let Some(fed) = o.fed.get_mut(&key) {
                     fed.footprints.push((first, f.clone()));
@@ -3605,7 +3605,7 @@ pub(crate) struct Upload {
     pub(crate) hosted: Arc<Hosted>,
     /// The upload memory and the offset of its bytes, with the shape that
     /// lays them out; none: no copy.
-    from: Option<(ID3D12Resource, u64, Arc<Shape>)>,
+    from: Option<(crate::res::Res, u64, Arc<Shape>)>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Upload {}
@@ -3613,13 +3613,13 @@ unsafe impl Send for Upload {}
 impl Upload {
     /// The upload memory it copies from, to hold until its submission
     /// finished.
-    pub(crate) fn buffer(&self) -> Option<ID3D12Resource> {
+    pub(crate) fn buffer(&self) -> Option<crate::res::Res> {
         self.from.as_ref().map(|(buffer, _, _)| buffer.clone())
     }
 
     /// The upload buffer, and per subresource of the host texture the
     /// footprint of its bytes in it.
-    pub(crate) fn copies(&self) -> Option<(&ID3D12Resource, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>)> {
+    pub(crate) fn copies(&self) -> Option<(&crate::res::Res, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>)> {
         let (buffer, offset, shape) = self.from.as_ref()?;
         let f = shape.footprints.get()?.as_ref()?;
         let copies = f

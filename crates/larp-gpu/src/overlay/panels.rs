@@ -311,14 +311,14 @@ pub(super) struct Extras {
 /// and where it goes there.
 struct Ready {
     output: (u32, u32, i32),
-    buffer: ID3D12Resource,
+    buffer: crate::res::Res,
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     at: (u32, u32),
     /// A texture in the card's own memory the buffer is copied into once
     /// (at the first present that copies it), so that each present copies
     /// the panel from the card's memory and not over the bus; none if it
     /// could not be made (the buffer is copied from then).
-    texture: Option<ID3D12Resource>,
+    texture: Option<crate::res::Res>,
     in_card: bool,
 }
 
@@ -362,36 +362,18 @@ fn draw(which: Which, panel: &Panel, extras: &Extras, look: Look, output: (u32, 
     let pitch =
         (u64::from(picture.width) * texel.bytes() as u64).next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
     let size = pitch * u64::from(picture.height);
-    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: size,
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        ..Default::default()
+    let Ok(buffer) = crate::res::buffer(host.device.vk(), crate::hostmem::Pool::Upload, larp_vk::HeapKind::Upload, size, D3D12_RESOURCE_FLAG_NONE) else {
+        return;
     };
-    let mut buffer: Option<ID3D12Resource> = None;
     let mut data = std::ptr::null_mut();
     // SAFETY: a new upload buffer of our own, mapped whole; nothing reads it
     // until it is handed to the present below.
     unsafe {
-        if host
-            .device
-            .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buffer)
-            .is_err()
-        {
-            return;
-        }
-        let Some(b) = buffer.as_ref() else { return };
-        if crate::rec::map(&b, &mut data).is_err() {
+        if crate::rec::map(&buffer, &mut data).is_err() {
             return;
         }
         super::encode(&picture, texel, data.cast(), pitch as usize);
     }
-    let Some(buffer) = buffer else { return };
     let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
         Offset: 0,
         Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -403,7 +385,6 @@ fn draw(which: Which, panel: &Panel, extras: &Extras, look: Look, output: (u32, 
         },
     };
     let texture = {
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: u64::from(picture.width),
@@ -415,14 +396,7 @@ fn draw(which: Which, panel: &Panel, extras: &Extras, look: Look, output: (u32, 
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
             ..Default::default()
         };
-        let mut texture: Option<ID3D12Resource> = None;
-        // SAFETY: plain object creation.
-        unsafe {
-            host.device
-                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture)
-                .ok()
-                .and(texture)
-        }
+        crate::res::committed(host.device.vk(), crate::hostmem::Pool::Diagnostics, larp_vk::HeapKind::Default, &desc).ok()
     };
     // The buffer before lives on with the lists that copy from it.
     *READY[which as usize].lock().unwrap_or_else(|e| e.into_inner()) =
@@ -498,11 +472,11 @@ fn hatches(picture: &mut Picture, panel: &Panel, hatches: &[(usize, u16, u16)], 
 /// from, which the caller keeps until the list has run.
 pub(crate) fn record(
     list: &ID3D12GraphicsCommandList,
-    back: &ID3D12Resource,
+    back: &crate::res::Res,
     format: DXGI_FORMAT,
     width: u32,
     height: u32,
-) -> Vec<ID3D12Resource> {
+) -> Vec<crate::res::Res> {
     let mask = SHOWN.load(Relaxed);
     if mask == 0 {
         return Vec::new();

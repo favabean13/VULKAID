@@ -37,6 +37,7 @@ mod texheap;
 mod barriers;
 mod byteviews;
 mod made;
+mod res;
 mod heaps;
 mod sparse;
 pub mod cardmem;

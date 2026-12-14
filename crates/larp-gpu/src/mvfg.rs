@@ -20,6 +20,7 @@
 //! [`interface`] is a pass of the same shader for any generator given the title's picture without its interface
 //! ([`crate::hudless`]): it puts the interface back, unmoved, over the frames generated from such pictures.
 
+use crate::res::D3d as _;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
@@ -136,12 +137,12 @@ const _: () = assert!(size_of::<Constants>() == CONSTANTS as usize * 4);
 /// What one generation is given.
 pub(crate) struct Frame<'a> {
     /// Our copies of the frame's depth and motion vectors, in the state of a shader's read outside the pixel stage.
-    pub depth: &'a ID3D12Resource,
-    pub vectors: &'a ID3D12Resource,
+    pub depth: &'a crate::res::Res,
+    pub vectors: &'a crate::res::Res,
     /// The title's picture, in the same state; and the generated ones' textures, in the state of unordered access.
     /// Each is left as it was.
-    pub picture: &'a ID3D12Resource,
-    pub outputs: &'a [ID3D12Resource],
+    pub picture: &'a crate::res::Res,
+    pub outputs: &'a [crate::res::Res],
     pub size: [u32; 2],
     pub format: DXGI_FORMAT,
     /// The part of the depth and motion vectors in use, and the vectors' scale to its pixels.
@@ -275,9 +276,9 @@ impl Shared {
 /// The frame before: our copies of its picture, depth and motion vectors, the part of the latter in use and their
 /// scale; `valid` once a generation has copied them.
 struct History {
-    picture: ID3D12Resource,
-    depth: Option<ID3D12Resource>,
-    vectors: Option<ID3D12Resource>,
+    picture: crate::res::Res,
+    depth: Option<crate::res::Res>,
+    vectors: Option<crate::res::Res>,
     render: [u32; 2],
     vectors_scale: [f32; 2],
     valid: bool,
@@ -288,9 +289,9 @@ pub(crate) struct Context {
     size: [u32; 2],
     format: DXGI_FORMAT,
     render: [u32; 2],
-    dilated: ID3D12Resource,
-    keys: ID3D12Resource,
-    levels: Vec<ID3D12Resource>,
+    dilated: crate::res::Res,
+    keys: crate::res::Res,
+    levels: Vec<crate::res::Res>,
     level_size: Vec<[u32; 2]>,
     history: Mutex<History>,
     /// The card memory it took, in bytes.
@@ -302,20 +303,10 @@ unsafe impl Send for Context {}
 // SAFETY: as above.
 unsafe impl Sync for Context {}
 
-fn heap_default() -> D3D12_HEAP_PROPERTIES {
-    D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
-}
-
-fn make_resource(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES, what: &str) -> Result<ID3D12Resource, String> {
-    let host = crate::host::host().ok_or("no host device")?;
-    let heap = heap_default();
-    let mut made: Option<ID3D12Resource> = None;
-    // SAFETY: plain creation of a resource.
-    unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) }
-        .map_err(|e| format!("{what} could not be made ({e})"))?;
-    let made = made.ok_or_else(|| format!("{what} could not be made"))?;
-    crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &made);
-    Ok(made)
+fn make_resource(desc: &D3D12_RESOURCE_DESC, what: &str) -> Result<crate::res::Res, String> {
+    let device = crate::host::host().ok_or("no host device")?.device.vk();
+    crate::res::committed(device, crate::hostmem::Pool::FrameGen, larp_vk::HeapKind::Default, desc)
+        .map_err(|e| format!("{what} could not be made ({e})"))
 }
 
 fn texture_desc(size: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
@@ -367,8 +358,7 @@ impl Context {
         let host = crate::host::host().ok_or("no host device")?;
         shared(&host.device)?;
         let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        let state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        let dilated = make_resource(&texture_desc(render, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "the dilated motion")?;
+        let dilated = make_resource(&texture_desc(render, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), "the dilated motion")?;
         let elements = u64::from(render[0].max(1)) * u64::from(render[1].max(1));
         let keys_desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -382,7 +372,7 @@ impl Context {
             Flags: uav,
             ..Default::default()
         };
-        let keys = make_resource(&keys_desc, state, "the scatter keys")?;
+        let keys = make_resource(&keys_desc, "the scatter keys")?;
         let mut levels = Vec::with_capacity(LEVELS + 1);
         let mut level_size = Vec::with_capacity(LEVELS + 1);
         let mut s = render;
@@ -390,10 +380,10 @@ impl Context {
             if l > 0 {
                 s = [s[0].div_ceil(2).max(1), s[1].div_ceil(2).max(1)];
             }
-            levels.push(make_resource(&texture_desc(s, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "a motion level")?);
+            levels.push(make_resource(&texture_desc(s, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), "a motion level")?);
             level_size.push(s);
         }
-        let picture = make_resource(&texture_desc(size, format, D3D12_RESOURCE_FLAG_NONE), HISTORY_REST, "the picture before")?;
+        let picture = make_resource(&texture_desc(size, format, D3D12_RESOURCE_FLAG_NONE), "the picture before")?;
         let memory = 8 * u64::from(render[0]) * u64::from(render[1]) * 2 + elements * 4 + 4 * u64::from(size[0]) * u64::from(size[1]);
         Ok(Context {
             size,
@@ -434,23 +424,22 @@ impl Context {
         let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
         // Our copies of the frame's depth and motion vectors for the next generation: like the inputs, made again
         // when theirs change.
-        let like = |r: &ID3D12Resource| {
+        let like = |r: &crate::res::Res| {
             // SAFETY: a live resource.
-            let mut d = unsafe { r.GetDesc() };
+            let mut d = *r.d3d();
             d.Alignment = 0;
             d.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
             d
         };
-        let fits = |ours: &Option<ID3D12Resource>, theirs: &ID3D12Resource| {
+        let fits = |ours: &Option<crate::res::Res>, theirs: &crate::res::Res| {
             ours.as_ref().is_some_and(|o| {
-                // SAFETY: live resources.
-                let (a, b) = unsafe { (o.GetDesc(), theirs.GetDesc()) };
+                let (a, b) = (o.d3d(), theirs.d3d());
                 (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
             })
         };
         if !fits(&history.depth, f.depth) || !fits(&history.vectors, f.vectors) {
-            history.depth = Some(make_resource(&like(f.depth), HISTORY_REST, "the depth before")?);
-            history.vectors = Some(make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?);
+            history.depth = Some(make_resource(&like(f.depth), "the depth before")?);
+            history.vectors = Some(make_resource(&like(f.vectors), "the motion vectors before")?);
             history.valid = false;
         }
         let (Some(depth_a), Some(vectors_a)) = (history.depth.clone(), history.vectors.clone()) else {
@@ -490,15 +479,14 @@ impl Context {
         let view = |format: DXGI_FORMAT, used| {
             crate::views::tex(format.0 as u32, larp_vk::vk::ImageViewType::TYPE_2D, (0, 1), (0, 1), used)
         };
-        let srv = |resource: &ID3D12Resource, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE| {
+        let srv = |resource: &crate::res::Res, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE| {
             crate::views::texture(at, resource, &view(read_format(format), larp_vk::ViewUse::Sampled));
         };
-        let uav_tex = |resource: &ID3D12Resource, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE| {
+        let uav_tex = |resource: &crate::res::Res, format: DXGI_FORMAT, at: D3D12_CPU_DESCRIPTOR_HANDLE| {
             crate::views::texture(at, resource, &view(format, larp_vk::ViewUse::Storage));
         };
-        let format_of = |r: &ID3D12Resource| {
-            // SAFETY: a live resource.
-            unsafe { r.GetDesc() }.Format
+        let format_of = |r: &crate::res::Res| {
+            r.d3d().Format
         };
         let mut tables = Vec::with_capacity(count);
         for k in 0..count {
@@ -559,7 +547,7 @@ impl Context {
                 dispatch(RESOLVE, table, &c, f.size);
             }
             // This frame becomes the frame before.
-            let copy = |from: &ID3D12Resource, to: &ID3D12Resource| {
+            let copy = |from: &crate::res::Res, to: &crate::res::Res| {
                 crate::rec::barrier(&list, &[
                     transition(from, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
                     transition(to, HISTORY_REST, D3D12_RESOURCE_STATE_COPY_DEST),
@@ -593,17 +581,16 @@ pub(crate) fn interface_ready() -> bool {
 /// left as it was. Err: what failed.
 pub(crate) fn interface(
     list: &ID3D12GraphicsCommandList,
-    picture: &ID3D12Resource,
-    hudless: &ID3D12Resource,
-    outputs: &[ID3D12Resource],
+    picture: &crate::res::Res,
+    hudless: &crate::res::Res,
+    outputs: &[crate::res::Res],
     size: [u32; 2],
     format: DXGI_FORMAT,
 ) -> Result<(), String> {
     let host = crate::host::host().ok_or("no host device")?;
     let device = &host.device;
     let shared = shared(device)?;
-    // SAFETY: live resources.
-    let (a, b) = unsafe { (picture.GetDesc(), hudless.GetDesc()) };
+    let (a, b) = (picture.d3d(), hudless.d3d());
     if (a.Width, a.Height) != (b.Width, b.Height) || read_format(a.Format) != read_format(b.Format) {
         return Err(format!(
             "the picture ({}x{} format {}) and the one without the interface ({}x{} format {}) differ",

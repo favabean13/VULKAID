@@ -148,7 +148,7 @@ pub(crate) fn made_in_order(heap: &crate::descriptor::Heap, host: &crate::descri
     let made = crate::list::spare_list().map(|list| {
         list.reset();
         if let Some(buffer) = host.strides_buffer() {
-            list.keep(buffer);
+            list.keep_res(buffer);
         }
         crate::draw::State::heap_pass(heap, host, &list);
         list.close();
@@ -234,7 +234,7 @@ fn make(heap: This) -> Option<Detached> {
     list.reset();
     list.first_use(ASKED);
     if let Some(buffer) = host.strides_buffer() {
-        list.keep(buffer);
+        list.keep_res(buffer);
     }
     crate::draw::State::heap_pass(heap, host, &list);
     list.close();

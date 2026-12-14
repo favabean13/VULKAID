@@ -53,6 +53,7 @@
 //! read or draw) is said once and gives the pass up for the run: the
 //! picture stays as the title made it.
 
+use crate::res::D3d as _;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
@@ -223,7 +224,7 @@ struct Pass {
     next: AtomicU32,
     root: ID3D12RootSignature,
     made: Mutex<Vec<(i32, Option<ID3D12PipelineState>)>>,
-    copy: Mutex<Option<ID3D12Resource>>,
+    copy: Mutex<Option<crate::res::Res>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -336,11 +337,10 @@ impl Pass {
 
     /// Our texture for a target of `desc`: the one there is if it has the
     /// target's size and format, else a new one in the common layout.
-    fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<ID3D12Resource> {
+    fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<crate::res::Res> {
         let mut copy = self.copy.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = copy.as_ref() {
-            // SAFETY: a live resource.
-            let d = unsafe { c.GetDesc() };
+            let d = c.d3d();
             if (d.Width, d.Height, d.Format) == (desc.Width, desc.Height, desc.Format) {
                 return Some(c.clone());
             }
@@ -353,21 +353,13 @@ impl Pass {
             Flags: D3D12_RESOURCE_FLAG_NONE,
             ..*desc
         };
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-        let mut made: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a texture; the common state is the
-        // common layout.
-        let result = unsafe {
-            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &made_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made)
-        };
-        let made = match (result, made) {
-            (Ok(()), Some(t)) => t,
-            (result, _) => {
-                give_up(format!("a copy of the target ({}x{}, format {}: {result:?})", desc.Width, desc.Height, desc.Format.0));
+        let made = match crate::res::committed(device.vk(), crate::hostmem::Pool::Sharpen, larp_vk::HeapKind::Default, &made_desc) {
+            Ok(t) => t,
+            Err(e) => {
+                give_up(format!("a copy of the target ({}x{}, format {}: {e:?})", desc.Width, desc.Height, desc.Format.0));
                 return None;
             }
         };
-        crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
         MADE.fetch_add(1, Relaxed);
         let s = settings();
         tracing::info!(
@@ -398,14 +390,13 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
 /// first target, viewed as `view`) was recorded into `list`: the pass is
 /// recorded behind it (module comment). True if it was: the caller sets
 /// the title's state again (`crate::draw::State::after_foreign`).
-pub(crate) fn record(list: &HostList, target: &ID3D12Resource, view: Option<D3D12_RENDER_TARGET_VIEW_DESC>) -> bool {
+pub(crate) fn record(list: &HostList, target: &crate::res::Res, view: Option<D3D12_RENDER_TARGET_VIEW_DESC>) -> bool {
     if !on() {
         return false;
     }
     let Some(host) = crate::host::host() else { return false };
     let Some(pass) = pass(&host.device) else { return false };
-    // SAFETY: a live resource.
-    let desc = unsafe { target.GetDesc() };
+    let desc = target.d3d();
     if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 {
         give_up(format!("the composite's target is no plain 2D texture ({desc:?})"));
         return false;
@@ -469,7 +460,7 @@ pub(crate) fn record(list: &HostList, target: &ID3D12Resource, view: Option<D3D1
         l.IASetPrimitiveTopology(larp_d3d::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         l.DrawInstanced(3, 1, 0, 0);
     }
-    list.keep(&copy);
+    list.keep_res(&copy);
     PASSES.fetch_add(1, Relaxed);
     true
 }

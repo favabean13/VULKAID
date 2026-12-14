@@ -525,10 +525,16 @@ first moved onto unchanged, goes away in steps, each built, tested and played:
         descriptions there), and its clears read the target from the slot. A resource keeps
         its Vulkan views (`larp_vk::Resource::image_view`, `buffer_view`), and a slot holds a
         `larp_vk::Desc`. Null views of any dimension are one Vulkan null descriptor.
-     4. A resource's description, address and mapping read from the native resource and
-        `larp-gpu`'s own records of the title's descriptions.
-     5. Resources and heaps made natively: `larp-gpu` holds `Arc<larp_vk::Resource>`, no
-        `ID3D12Resource`.
+     4. *Done:* a resource's description, address and mapping read from the native resource
+        (`larp_vk::Resource::desc`, a `D3D12_RESOURCE_DESC` in layout, `address`, `rec::map`).
+     5. *Done:* resources and heaps made natively (`larp-gpu` `res.rs`): `larp-gpu` holds
+        `Arc<larp_vk::Resource>` and `Arc<larp_vk::Heap>`, made by `Resource::made` with a
+        `Place` (committed, placed, reserved, pooled), no `ID3D12Resource` or `ID3D12Heap`.
+        What D3D12 kept as private data (memory accounts, heap pieces, the heap a resource
+        lies in, the end of a texture shown) is a resource's keepsakes (`Resource::keep`),
+        dropped with it; tile mappings go to the queue as `larp_vk::TileRange`s
+        (`ID3D12CommandQueue::map_tiles`). The swap chain's buffers are still `larp-d3d`'s,
+        read through `native()`, until step 9.
      6. Command lists owned by `larp-gpu` (the Vulkan list and its root binder).
      7. Queues, fences and submission (with the first-layout batches).
      8. Root signatures, pipelines and descriptor heaps.

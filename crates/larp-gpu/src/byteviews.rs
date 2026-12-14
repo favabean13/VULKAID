@@ -12,7 +12,7 @@ use larp_d3d::*;
 /// bytes an element: written straight into the host's view heap as larp-vk takes it (bytes
 /// and, typed, a format; no Vulkan view made), or a null view if it cannot be.
 pub(crate) fn srv(
-    buffer: &ID3D12Resource,
+    buffer: &crate::res::Res,
     desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
     element: u64,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -32,7 +32,7 @@ pub(crate) fn srv(
 /// The unordered access view `desc` (dimension BUFFER) of `buffer` into the slot `at`, as
 /// [`srv`].
 pub(crate) fn uav(
-    buffer: &ID3D12Resource,
+    buffer: &crate::res::Res,
     desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC,
     element: u64,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -51,7 +51,7 @@ pub(crate) fn uav(
 /// Elements `first..first + count` of `element` bytes of `buffer` (`untyped`: raw or
 /// structured, else typed as `format`) into the slot `at`; a null view if it cannot be made.
 fn write(
-    buffer: &ID3D12Resource,
+    buffer: &crate::res::Res,
     format: DXGI_FORMAT,
     (first, count, untyped): (u64, u32, bool),
     element: u64,

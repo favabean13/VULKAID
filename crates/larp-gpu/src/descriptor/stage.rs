@@ -256,7 +256,7 @@ pub(crate) struct Staged {
     slot: u32,
     /// The slot's index in its heap.
     index: u32,
-    resource: Option<ID3D12Resource>,
+    resource: Option<crate::res::Res>,
     /// Diagnostics: what its making noted (`crate::nullviews::last`), for
     /// the stages that read it.
     #[cfg(feature = "diagnostics")]
@@ -300,7 +300,7 @@ unsafe impl Sync for FrameSet {}
 #[derive(Default)]
 struct SetInner {
     slots: Vec<u32>,
-    resources: Vec<ID3D12Resource>,
+    resources: Vec<crate::res::Res>,
     /// Its views, by their place in the set (what a record carries).
     framed: Vec<Arc<Framed>>,
 }
@@ -332,8 +332,8 @@ impl FrameSet {
     /// the set. The slot is the set's from here on ([`Heap::owner`]), and
     /// the view is found there ([`Heap::framed`], stored first: a bind
     /// that finds the owner finds the view).
-    fn add(&self, heap: &Heap, framed: Framed, resource: Option<ID3D12Resource>) -> (Arc<Framed>, u32) {
-        use larp_d3d::Interface;
+    fn add(&self, heap: &Heap, framed: Framed, resource: Option<crate::res::Res>) -> (Arc<Framed>, u32) {
+        
         let slot = framed.slot;
         // Before it is among the set's views: a change that does not find
         // it there, or that found its memory outside all the sets' views,
@@ -352,7 +352,7 @@ impl FrameSet {
         let mut inner = self.inner.lock_par(larp_tracy::locks::STAGE_SET);
         inner.slots.push(slot);
         if let Some(resource) = resource
-            && !inner.resources.iter().any(|r| r.as_raw() == resource.as_raw())
+            && !inner.resources.iter().any(|r| std::sync::Arc::as_ptr(&r) == std::sync::Arc::as_ptr(&resource))
         {
             inner.resources.push(resource);
         }
@@ -1792,11 +1792,11 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     // would find it now (after `stamp`, and after its host view made its
     // host copy): kept if it holds no host resource but the one the view's
     // own holds.
-    let shows = resource.as_ref().map(larp_d3d::Interface::as_raw);
+    let shows = resource.as_ref().map(std::sync::Arc::as_ptr);
     let texture = if buffer || null { None } else { super::host::texture_use(&view) };
     let texture = texture.filter(|t| {
         t.side.twin.is_none()
-            && t.side.copy.as_ref().is_none_or(|c| Some(larp_d3d::Interface::as_raw(&c.texture)) == shows)
+            && t.side.copy.as_ref().is_none_or(|c| Some(std::sync::Arc::as_ptr(&c.texture)) == shows)
     });
     let staged = Staged {
         slot,

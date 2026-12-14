@@ -24,6 +24,7 @@
 //! texture from the layout the list's last use of it needs to the copy
 //! source layout and back (`crate::barriers::read_first`).
 
+use crate::res::D3d as _;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -382,7 +383,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 // The card's side: the ring and the pool
 
 struct Ring {
-    buffer: ID3D12Resource,
+    buffer: crate::res::Res,
     cap: u64,
     head: u64,
 }
@@ -399,7 +400,7 @@ struct Entry {
 }
 
 struct Chunk {
-    buffer: ID3D12Resource,
+    buffer: crate::res::Res,
     used: u64,
     /// Taken from the free chunks, and not given back yet.
     busy: bool,
@@ -458,23 +459,9 @@ fn seal(a: &mut Alloc) {
     }
 }
 
-fn buffer(kind: D3D12_HEAP_TYPE, size: u64, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
-    let host = crate::host::host()?;
-    let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: size,
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        ..Default::default()
-    };
-    let mut made: Option<ID3D12Resource> = None;
-    // SAFETY: plain creation.
-    unsafe { host.device.par_made(2).CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }.ok()?;
-    made.inspect(|b| crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, b))
+fn buffer(kind: larp_vk::HeapKind, size: u64) -> Option<crate::res::Res> {
+    let device = crate::host::host()?.device.vk();
+    crate::res::buffer(device, crate::hostmem::Pool::Diagnostics, kind, size, D3D12_RESOURCE_FLAG_NONE).ok()
 }
 
 /// Room for `len` bytes of a copy recorded at `record_frame`: the
@@ -485,7 +472,7 @@ fn alloc(
     record_frame: u64,
     tail: String,
     head: Option<[u32; 5]>,
-) -> Result<(ID3D12Resource, u64, Dest), &'static str> {
+) -> Result<(crate::res::Res, u64, Dest), &'static str> {
     let c = config().ok_or("off")?;
     if a.frozen {
         return Err("the ring was being saved");
@@ -526,7 +513,7 @@ fn alloc(
         return Ok((ch.buffer.clone(), offset, Dest::Pool { chunk: i, offset }));
     }
     if a.ring.is_none() && !a.ring_failed {
-        a.ring = buffer(D3D12_HEAP_TYPE_DEFAULT, c.ring, D3D12_RESOURCE_STATE_COMMON).map(|buffer| Ring { buffer, cap: c.ring, head: 0 });
+        a.ring = buffer(larp_vk::HeapKind::Default, c.ring).map(|buffer| Ring { buffer, cap: c.ring, head: 0 });
         a.ring_failed = a.ring.is_none();
         if a.ring_failed {
             tracing::warn!("pass recorder: no ring of {} MiB on the card; nothing is recorded into it", c.ring >> 20);
@@ -810,8 +797,7 @@ fn texture(
     record_frame: u64,
 ) -> TexCopy {
     let host = Arc::as_ptr(tex) as usize;
-    // SAFETY: a live texture.
-    let d = unsafe { tex.texture.GetDesc() };
+    let d = tex.texture.d3d();
     let three = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
     let depth = if three { u32::from(d.DepthOrArraySize) } else { 1 };
     let mut copy = TexCopy {
@@ -879,7 +865,7 @@ fn texture(
         DepthOrArraySize: if three { d.DepthOrArraySize } else { 1 },
         MipLevels: 1,
         Alignment: 0,
-        ..d
+        ..*d
     };
     let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let mut rows = 0u32;
@@ -1324,7 +1310,7 @@ fn write_chunks() {
     static PACKS: AtomicU64 = AtomicU64::new(0);
     let finished = crate::host::finished();
     let now = crate::queue::presented();
-    let ready: Vec<(usize, ID3D12Resource, u64, Vec<Entry>)> = with_alloc(|a| {
+    let ready: Vec<(usize, crate::res::Res, u64, Vec<Entry>)> = with_alloc(|a| {
         let mut ready = Vec::new();
         for (i, ch) in a.chunks.iter_mut().enumerate() {
             let Some(sealed) = ch.sealed else { continue };
@@ -1383,7 +1369,7 @@ fn write_chunks() {
 /// The list a save reads the ring back with, and the read-back buffer.
 struct Saver {
     list: HostList,
-    staging: ID3D12Resource,
+    staging: crate::res::Res,
 }
 
 // SAFETY: the host's objects are free-threaded (as `crate::host::Host`'s,
@@ -1463,12 +1449,12 @@ fn save(frame: u64, named: u64, n: u32, why: &str) {
 /// Reads `reads` back from `ring` in batches through the read-back buffer,
 /// each batch a list run and waited for; hands the bytes to the writer.
 /// The copies read back.
-fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]>)]) -> usize {
+fn read_back(ring: &crate::res::Res, reads: &[(u64, u64, PathBuf, Option<[u32; 5]>)]) -> usize {
     let Some(host) = crate::host::host() else { return 0 };
     let mut saver = lock(&SAVER);
     if saver.is_none() {
         let list = host.new_closed_list().ok();
-        let staging = buffer(D3D12_HEAP_TYPE_READBACK, STAGING, D3D12_RESOURCE_STATE_COPY_DEST);
+        let staging = buffer(larp_vk::HeapKind::Readback, STAGING);
         if let (Some(list), Some(staging)) = (list, staging) {
             *saver = Some(Saver { list, staging });
         }
@@ -1488,7 +1474,7 @@ fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]
             used = used.next_multiple_of(ALIGN) + reads[end].1;
             end += 1;
         }
-        let own = (end == i).then(|| buffer(D3D12_HEAP_TYPE_READBACK, reads[i].1, D3D12_RESOURCE_STATE_COPY_DEST)).flatten();
+        let own = (end == i).then(|| buffer(larp_vk::HeapKind::Readback, reads[i].1)).flatten();
         if end == i {
             end = i + 1;
             if own.is_none() {
@@ -1700,7 +1686,7 @@ fn toggle_on(c: &Config, frame: u64) {
     let made = with_alloc(|a| {
         let want = (c.pool / c.chunk).max(2) as usize;
         while a.chunks.len() < want {
-            match buffer(D3D12_HEAP_TYPE_READBACK, c.chunk, D3D12_RESOURCE_STATE_COPY_DEST) {
+            match buffer(larp_vk::HeapKind::Readback, c.chunk) {
                 Some(buffer) => a.chunks.push(Chunk { buffer, used: 0, busy: false, sealed: None, writing: false, entries: Vec::new() }),
                 None => break,
             }
@@ -1771,7 +1757,7 @@ fn close_toggle_frames(upto: u64) {
 // The flash detector
 
 struct Slot {
-    buffer: ID3D12Resource,
+    buffer: crate::res::Res,
     bytes: u64,
     frame: u64,
     /// The submission that copies the rows (0: not sent yet).
@@ -1808,12 +1794,11 @@ fn bytes_per_texel(format: u32) -> Option<u64> {
 /// In the host's present list, with `texture` (the presented picture)
 /// where a copy reads it: every Nth row copied into a read-back slot.
 /// Whether it was.
-pub(crate) fn rows(list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource, frame: u64) -> bool {
+pub(crate) fn rows(list: &ID3D12GraphicsCommandList, texture: &crate::res::Res, frame: u64) -> bool {
     if !config().is_some_and(|c| c.flash) {
         return false;
     }
-    // SAFETY: a live texture.
-    let d = unsafe { texture.GetDesc() };
+    let d = texture.d3d();
     let format = d.Format.0 as u32;
     let mut guard = lock(&ROWS);
     let r = guard.get_or_insert_with(Rows::default);
@@ -1841,7 +1826,7 @@ pub(crate) fn rows(list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource, f
                 add(at::ROWS_BUSY, 1);
                 return false;
             };
-            let Some(buffer) = buffer(D3D12_HEAP_TYPE_READBACK, bytes, D3D12_RESOURCE_STATE_COPY_DEST) else { return false };
+            let Some(buffer) = buffer(larp_vk::HeapKind::Readback, bytes) else { return false };
             let slot = Slot { buffer, bytes, frame, ordinal: 0, pending: false, width, format, stride };
             if room == r.slots.len() {
                 r.slots.push(slot);

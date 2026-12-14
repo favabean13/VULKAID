@@ -351,9 +351,9 @@ impl Rec {
         device: &Device,
         signature: &ID3D12CommandSignature,
         max: u32,
-        arguments: &ID3D12Resource,
+        arguments: &larp_vk::Resource,
         offset: u64,
-        count: Option<&ID3D12Resource>,
+        count: Option<&larp_vk::Resource>,
         count_offset: u64,
     ) -> Result<()> {
         let s = &signature.0;
@@ -362,10 +362,9 @@ impl Rec {
             return Ok(());
         }
         let args = arguments
-            .0
             .buffer()
             .ok_or_else(|| invalid("arguments in a texture"))?;
-        let counted = count.and_then(|c| c.0.buffer()).map(|b| (b, count_offset));
+        let counted = count.and_then(|c| c.buffer()).map(|b| (b, count_offset));
         let l = self.vk()?;
         device.check(l.execute_indirect(s.kind, s.stride, max, args, offset, counted))?;
         if compute && counted.is_some() {
@@ -1455,7 +1454,15 @@ impl ID3D12GraphicsCommandList {
                 .param()
                 .ok_or_else(|| invalid("no command signature"))?;
             let a = arguments.param().ok_or_else(|| invalid("no arguments"))?;
-            rec.indirect(device, s, max, a, offset, count.param(), count_offset)
+            rec.indirect(
+                device,
+                s,
+                max,
+                a.native(),
+                offset,
+                count.param().map(|c| &**c.native()),
+                count_offset,
+            )
         });
     }
 
@@ -1963,9 +1970,9 @@ impl Direct<'_> {
         &mut self,
         signature: &ID3D12CommandSignature,
         max: u32,
-        arguments: &ID3D12Resource,
+        arguments: &larp_vk::Resource,
         offset: u64,
-        count: Option<&ID3D12Resource>,
+        count: Option<&larp_vk::Resource>,
         count_offset: u64,
     ) {
         if let Err(e) = self.rec.indirect(

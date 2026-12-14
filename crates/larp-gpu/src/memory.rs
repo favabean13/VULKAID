@@ -37,6 +37,7 @@
 //! bytes are compared on the CPU afterwards, as for any unordered access
 //! view): a dirty-page mask written by the shader would bound both.
 
+use crate::res::D3d as _;
 use std::sync::{Arc, Mutex};
 
 use larp_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES};
@@ -61,12 +62,12 @@ const SECTION: u64 = crate::pieces::LARGE;
 
 struct Memory {
     /// Buffer, its mapping, its GPU address.
-    directory: (ID3D12Resource, *mut u32, u64),
+    directory: (crate::res::Res, *mut u32, u64),
     /// What the CPU wrote to the directory, two dwords a page: read here,
     /// not through the mapping (shaders never write the directory, and a
     /// directory in the card's memory is slow to read from the CPU).
     entries: Vec<u32>,
-    faults: (ID3D12Resource, *mut u32, u64),
+    faults: (crate::res::Res, *mut u32, u64),
     /// Copy `n` is `copies[n - 1]`; None: a number given back
     /// ([`Memory::give_back`]), free for the next copy.
     copies: Vec<Option<Numbered>>,
@@ -161,10 +162,10 @@ impl Memory {
         let host = host()?;
         let make = |dwords: u64, what: &str| {
             let (buffer, data) = host.shared_buffer(crate::hostmem::Pool::Bind, dwords * 4)?;
-            crate::host::name(&buffer, || format!("title memory by address: {what}"));
+            crate::host::name_res(&buffer, || format!("title memory by address: {what}"));
             // SAFETY: a fresh mapping of at least that many bytes.
             unsafe { std::ptr::write_bytes(data, 0, (dwords * 4) as usize) };
-            let gpu = buffer.native().address;
+            let gpu = buffer.address;
             Some((buffer, data.cast::<u32>(), gpu))
         };
         tracing::debug!("title memory by address: a shader reads or writes through raw addresses");
@@ -175,10 +176,10 @@ impl Memory {
         // PC's memory each was a trip over the bus.
         let directory = match host.card_mapped_buffer(crate::hostmem::Pool::Bind, dwords * 4) {
             Some((buffer, data)) => {
-                crate::host::name(&buffer, || "title memory by address: directory, in the card's memory".into());
+                crate::host::name_res(&buffer, || "title memory by address: directory, in the card's memory".into());
                 // SAFETY: a fresh mapping of that many bytes.
                 unsafe { std::ptr::write_bytes(data, 0, (dwords * 4) as usize) };
-                let gpu = buffer.native().address;
+                let gpu = buffer.address;
                 tracing::debug!("title memory by address: the directory is in the card's memory");
                 (buffer, data.cast::<u32>(), gpu)
             }
@@ -251,8 +252,7 @@ impl Memory {
         else {
             return Err("no copy holds the page");
         };
-        // SAFETY: a live buffer.
-        let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
+        let flags = shadow.buffer.d3d().Flags;
         if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
             return Err("its copy cannot be written by shaders");
         }
@@ -692,8 +692,8 @@ pub(crate) fn ready(
         }
     }
     if first_read {
-        list.keep(&m.directory.0);
-        list.keep(&m.faults.0);
+        list.keep_res(&m.directory.0);
+        list.keep_res(&m.faults.0);
     }
     Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
 }

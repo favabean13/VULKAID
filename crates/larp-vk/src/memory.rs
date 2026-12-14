@@ -141,6 +141,10 @@ pub(crate) fn buffer_usage(device: &Device) -> vk::BufferUsageFlags {
 }
 
 impl Heap {
+    pub fn device(&self) -> &Arc<Device> {
+        &self.device
+    }
+
     /// `CreateHeap`: `size` bytes of `kind`.
     pub fn new(device: &Arc<Device>, kind: HeapKind, size: u64) -> Result<Arc<Self>> {
         // The memory types a buffer and a sampled, stored, rendered 2D image can both use.

@@ -49,8 +49,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use larp_d3d::{ID3D12GraphicsCommandList, ID3D12Resource};
-use larp_d3d::Interface;
+use larp_d3d::{ID3D12GraphicsCommandList};
 
 use crate::object::This;
 
@@ -459,7 +458,7 @@ impl Map {
 
     /// A resource as NGX names it on Vulkan: an `NVSDK_NGX_Resource_VK` of `named`, set as a
     /// `void*` (null for none).
-    pub(crate) fn set_resource(&self, name: &std::ffi::CStr, named: &mut Named, resource: Option<&ID3D12Resource>, write: bool) {
+    pub(crate) fn set_resource(&self, name: &std::ffi::CStr, named: &mut Named, resource: Option<&crate::res::Res>, write: bool) {
         let value = resource.map_or(std::ptr::null_mut(), |r| named.name(r, write));
         self.set_pointer(name, value);
     }
@@ -509,9 +508,9 @@ unsafe impl Send for Named {}
 impl Named {
     /// `resource` (a texture or a buffer) as NGX takes it: read, or with `write` written (a
     /// storage view). Null where it has no Vulkan form or no view can be made.
-    pub(crate) fn name(&mut self, resource: &ID3D12Resource, write: bool) -> *mut c_void {
+    pub(crate) fn name(&mut self, resource: &crate::res::Res, write: bool) -> *mut c_void {
         use larp_vk::sdk::ngx::Resource;
-        let named = if let Some(texture) = resource.vk_texture() {
+        let named = if let Some(texture) = resource.texture() {
             let used = if write { larp_vk::ViewUse::Storage } else { larp_vk::ViewUse::Sampled };
             match larp_vk::ImageView::whole(texture, 0, used) {
                 Ok(view) => {
@@ -527,7 +526,7 @@ impl Named {
                     return std::ptr::null_mut();
                 }
             }
-        } else if let Some(buffer) = resource.vk_buffer() {
+        } else if let Some(buffer) = resource.buffer() {
             Resource::buffer(buffer, write)
         } else {
             return std::ptr::null_mut();
@@ -1442,12 +1441,12 @@ fn make_feature(
 /// A title resource's host copy, made readable as a draw's shader view is
 /// (`draw.rs` `readable`): the title hands its upscaler inputs in a layout
 /// shaders read them in.
-fn input<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
+fn input<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a crate::res::Res> {
     input_resource(list, resource)
 }
 
 /// As [`input`], the host copy itself (for [`crate::fsr`]).
-pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
+pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a crate::res::Res> {
     const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
     if resource.is_null() {
         return None;
@@ -1468,12 +1467,12 @@ pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -
 
 /// The output's host copy: the title hands its upscaler an output in the
 /// unordered access layout.
-fn output<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
+fn output<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a crate::res::Res> {
     output_resource(list, resource)
 }
 
 /// As [`output`], the host copy itself (for [`crate::fsr`]).
-pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
+pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a crate::res::Res> {
     const UNORDERED_ACCESS: u32 = 0x8;
     if resource.is_null() {
         return None;
@@ -1718,7 +1717,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             RECONSTRUCTED.fetch_add(u64::from(rr), Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
-            crate::sharpen::record(list, state, out.as_raw(), ctx.flags & FFX_HDR != 0);
+            crate::sharpen::record(list, state, &out, ctx.flags & FFX_HDR != 0);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(

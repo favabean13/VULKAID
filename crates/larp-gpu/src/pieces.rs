@@ -114,7 +114,6 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
-use larp_d3d::ID3D12Resource;
 
 use crate::shadow::Shadow;
 
@@ -245,7 +244,7 @@ impl Piece {
 
 /// A buffer of pieces: a large one (its free units) or one of its own.
 struct Buffer {
-    resource: ID3D12Resource,
+    resource: crate::res::Res,
     /// The slots it takes.
     slots: u32,
     /// A large buffer's free units: first unit → units, apart.
@@ -265,7 +264,7 @@ enum Rest {
 }
 
 struct Upload {
-    buffer: ID3D12Resource,
+    buffer: crate::res::Res,
     data: *mut u8,
     used: u64,
 }
@@ -533,7 +532,6 @@ impl State {
             let sparse = crate::sparse::Sparse::new(
                 size,
                 CHUNK,
-                larp_d3d::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );
             if sparse.is_none() {
@@ -556,7 +554,7 @@ impl State {
             return None;
         };
         let start = slot_address(slot);
-        crate::host::name(&resource, || {
+        crate::host::name_res(&resource, || {
             format!("pieces {start:#x}+{size:#x}, {}", if large { "large" } else { "a piece's own" })
         });
         let shadow = Arc::new(Shadow::pieces(resource.clone(), start, size));
@@ -683,13 +681,13 @@ enum Want {
 
 /// Upload memory made for a [`Want`], with no lock held ([`make_upload`]).
 enum Made {
-    Own(ID3D12Resource, *mut u8),
+    Own(crate::res::Res, *mut u8),
     Upload(Upload),
 }
 
 /// A cut of upload memory: the buffer, the offset in it, where the CPU
 /// writes the bytes.
-type Cut = (ID3D12Resource, u64, *mut u8);
+type Cut = (crate::res::Res, u64, *mut u8);
 
 /// The upload memory `want` asks for. Called with no lock held: a creation
 /// is a driver call.
@@ -702,7 +700,7 @@ fn make_upload(want: Want) -> Option<Made> {
         }
         Want::Upload => {
             let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, UPLOAD)?;
-            crate::host::name(&buffer, || "the pieces' upload memory".into());
+            crate::host::name_res(&buffer, || "the pieces' upload memory".into());
             Made::Upload(Upload { buffer, data, used: 0 })
         }
     })

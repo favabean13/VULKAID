@@ -3,7 +3,7 @@
 //! ray-tracing structures. What `larp-d3d`'s list did with them, without its D3D12 types: a
 //! step of moving `larp-gpu` off `larp-d3d` (`docs/vulkan-port.md`).
 
-use larp_d3d::{ID3D12GraphicsCommandList, ID3D12Resource};
+use larp_d3d::{ID3D12GraphicsCommandList};
 
 /// Runs `f` on the open Vulkan list of `list`; what fails (`what` names the command) is left
 /// out with a warning, as a closed list's commands are.
@@ -25,14 +25,14 @@ pub(crate) fn on<R>(
     }
 }
 
-fn buffer<'a>(r: &'a ID3D12Resource, what: &str) -> larp_vk::Result<&'a larp_vk::Buffer> {
-    r.native()
+fn buffer<'a>(r: &'a crate::res::Res, what: &str) -> larp_vk::Result<&'a larp_vk::Buffer> {
+    r
         .buffer()
         .ok_or_else(|| larp_vk::Error::Other(format!("{what}: not a buffer")))
 }
 
-fn texture<'a>(r: &'a ID3D12Resource, what: &str) -> larp_vk::Result<&'a dyn larp_vk::Texture> {
-    r.native()
+fn texture<'a>(r: &'a crate::res::Res, what: &str) -> larp_vk::Result<&'a dyn larp_vk::Texture> {
+    r
         .texture()
         .ok_or_else(|| larp_vk::Error::Other(format!("{what}: not a texture")))
 }
@@ -40,9 +40,9 @@ fn texture<'a>(r: &'a ID3D12Resource, what: &str) -> larp_vk::Result<&'a dyn lar
 /// `bytes` of `from` at `from_offset` to `to` at `to_offset` (`CopyBufferRegion`).
 pub(crate) fn copy_buffer(
     list: &ID3D12GraphicsCommandList,
-    to: &ID3D12Resource,
+    to: &crate::res::Res,
     to_offset: u64,
-    from: &ID3D12Resource,
+    from: &crate::res::Res,
     from_offset: u64,
     bytes: u64,
 ) {
@@ -62,11 +62,11 @@ pub(crate) fn copy_buffer(
 /// shape.
 pub(crate) fn copy_resource(
     list: &ID3D12GraphicsCommandList,
-    to: &ID3D12Resource,
-    from: &ID3D12Resource,
+    to: &crate::res::Res,
+    from: &crate::res::Res,
 ) {
     on(list, "a resource copy", |l| {
-        match (to.native().buffer(), from.native().buffer()) {
+        match (to.buffer(), from.buffer()) {
             (Some(t), Some(f)) => {
                 l.copy_buffer(t, 0, f, 0, t.size.min(f.size));
                 Ok(())
@@ -83,8 +83,8 @@ pub(crate) fn copy_resource(
 /// number, or bytes placed in a buffer.
 #[derive(Clone, Copy)]
 pub(crate) enum Loc<'a> {
-    Sub(&'a ID3D12Resource, u32),
-    Placed(&'a ID3D12Resource, larp_vk::Placed),
+    Sub(&'a crate::res::Res, u32),
+    Placed(&'a crate::res::Res, larp_vk::Placed),
 }
 
 /// `CopyTextureRegion`: `region` of `from` (all of it with `None`) to `to` at texel `at`.
@@ -154,9 +154,9 @@ pub(crate) fn placed(f: &larp_d3d::D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> larp_v
 /// of `to`, read as DXGI `format`; `region` (from the corner) or all of it.
 pub(crate) fn resolve(
     list: &ID3D12GraphicsCommandList,
-    to: &ID3D12Resource,
+    to: &crate::res::Res,
     to_sub: u32,
-    from: &ID3D12Resource,
+    from: &crate::res::Res,
     from_sub: u32,
     format: u32,
     region: Option<[u32; 2]>,
@@ -202,7 +202,7 @@ pub(crate) fn resolve_queries(
     heap: &larp_d3d::ID3D12QueryHeap,
     first: u32,
     count: u32,
-    to: &ID3D12Resource,
+    to: &crate::res::Res,
     offset: u64,
 ) {
     on(list, "a query resolve", |l| {
@@ -382,7 +382,7 @@ unsafe fn build_inputs<'a>(
 pub(crate) enum Bar<'a> {
     /// All of a resource from one D3D12 state to another.
     Move(
-        &'a ID3D12Resource,
+        &'a crate::res::Res,
         larp_d3d::D3D12_RESOURCE_STATES,
         larp_d3d::D3D12_RESOURCE_STATES,
     ),
@@ -409,7 +409,7 @@ pub(crate) fn barrier(list: &ID3D12GraphicsCommandList, bars: &[Bar<'_>]) {
                 out[n] = match *b {
                     Bar::Move(r, before, after) => {
                         let (before, after) = (state(before), state(after));
-                        let native = r.native();
+                        let native = r;
                         if let Some(buffer) = native.buffer() {
                             larp_vk::Barrier::Buffer {
                                 buffer,
@@ -513,9 +513,9 @@ pub(crate) fn clear_depth(
 
 /// `Map`: where the processor sees `buffer`'s bytes, into `data` (an error for a texture or
 /// a buffer in memory the processor cannot reach). Mapping is persistent: nothing unmaps.
-pub(crate) fn map(buffer: &ID3D12Resource, data: &mut *mut std::ffi::c_void) -> windows::core::Result<()> {
+pub(crate) fn map(buffer: &crate::res::Res, data: &mut *mut std::ffi::c_void) -> windows::core::Result<()> {
     // SAFETY: the mapping lives as long as the buffer; the caller uses it as D3D12's.
-    match buffer.native().buffer().and_then(|b| unsafe { b.mapped() }) {
+    match buffer.buffer().and_then(|b| unsafe { b.mapped() }) {
         Some(bytes) => {
             *data = bytes.as_mut_ptr().cast();
             Ok(())

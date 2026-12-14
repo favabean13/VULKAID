@@ -331,6 +331,37 @@ impl ID3D12CommandQueue {
         unsafe { crate::device::give_device(&self.0.device, out) }
     }
 
+    /// Not D3D12's: `UpdateTileMappings` of reserved `buffer` in `larp-vk`'s terms, after the
+    /// queue's work so far and the waits queued on it.
+    pub fn map_tiles(
+        &self,
+        buffer: &larp_vk::Buffer,
+        ranges: &[larp_vk::TileRange<'_>],
+    ) -> Result<()> {
+        let q = &self.0;
+        let mut s = q.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waits: Vec<(&larp_vk::Fence, u64)> =
+            s.waits.iter().map(|(f, v)| (&f.0.vk, *v)).collect();
+        if s.value > 0 {
+            waits.push((&q.timeline, s.value));
+        }
+        let value = s.value + 1;
+        let r = q.vk.map_tiles(
+            &q.device.vk,
+            buffer,
+            ranges,
+            &waits,
+            &[(&q.timeline, value)],
+        );
+        drop(waits);
+        q.device.check(r)?;
+        let s = &mut *s;
+        std::mem::swap(&mut s.waits, &mut s.last_waits);
+        s.waits.clear();
+        s.value = value;
+        Ok(())
+    }
+
     /// `UpdateTileMappings` of a reserved buffer.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn UpdateTileMappings<P0: Param<ID3D12Resource>, P4: Param<ID3D12Heap>>(
@@ -435,28 +466,7 @@ impl ID3D12CommandQueue {
                     memory: m.as_ref().map(|(h, t)| (&**h, *t)),
                 })
                 .collect();
-            let q = &self.0;
-            let mut s = q.state.lock().unwrap_or_else(|e| e.into_inner());
-            let mut waits: Vec<(&larp_vk::Fence, u64)> =
-                s.waits.iter().map(|(f, v)| (&f.0.vk, *v)).collect();
-            if s.value > 0 {
-                waits.push((&q.timeline, s.value));
-            }
-            let value = s.value + 1;
-            let r = q.vk.map_tiles(
-                &q.device.vk,
-                buffer,
-                &ranges,
-                &waits,
-                &[(&q.timeline, value)],
-            );
-            drop(waits);
-            q.device.check(r)?;
-            let s = &mut *s;
-            std::mem::swap(&mut s.waits, &mut s.last_waits);
-            s.waits.clear();
-            s.value = value;
-            Ok(())
+            self.map_tiles(buffer, &ranges)
         })();
         if let Err(e) = r {
             tracing::warn!(error = %e, "UpdateTileMappings: left out");

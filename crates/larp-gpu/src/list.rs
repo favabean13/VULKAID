@@ -10,6 +10,7 @@
 //! written yet log once with their caller, so a run lists what to do next.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use crate::res::D3d as _;
 use std::mem::offset_of;
 
 use crate::object::{
@@ -1593,7 +1594,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         )]);
         crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
         crate::rec::copy_buffer(&list.list, &to.buffer, into, &through, 0, len);
-        list.keep(&through);
+        list.keep_res(&through);
     } else {
         crate::rec::copy_buffer(&list.list, &to.buffer, into, &from.buffer, at, len);
     }
@@ -1697,7 +1698,7 @@ pub(crate) struct CopyLocation {
 impl CopyLocation {
     /// This location's place in host resource `r`: a placed footprint, or
     /// a subresource by number (in the footprint's first word).
-    fn on(self, r: &larp_d3d::ID3D12Resource) -> crate::rec::Loc<'_> {
+    fn on(self, r: &crate::res::Res) -> crate::rec::Loc<'_> {
         if self.kind == 1 {
             crate::rec::Loc::Placed(r, self.footprint.vk())
         } else {
@@ -1751,8 +1752,7 @@ extern "system" fn copy_texture_region(
                 return;
             }
             let source = crate::resource::host_resource(src.resource).map(|r| {
-                // SAFETY: a live resource.
-                let d = unsafe { r.GetDesc() };
+                let d = r.d3d();
                 format!("{}x{} f{} mips {}", d.Width, d.Height, d.Format.0, d.MipLevels)
             });
             tracing::debug!(
@@ -1773,7 +1773,7 @@ extern "system" fn copy_texture_region(
     }
     let mut from = src;
     let upload;
-    let source: &larp_d3d::ID3D12Resource;
+    let source: &crate::res::Res;
     #[cfg(feature = "diagnostics")]
     let mut read = None;
     if src.kind == FOOTPRINT {
@@ -1801,7 +1801,7 @@ extern "system" fn copy_texture_region(
         from.footprint.offset = offset;
         #[cfg(feature = "diagnostics")]
         {
-            read = Some((buffer.native().address + offset, bytes));
+            read = Some((buffer.address + offset, bytes));
         }
         upload = buffer;
         source = &upload;
@@ -1822,8 +1822,7 @@ extern "system" fn copy_texture_region(
     #[cfg(feature = "diagnostics")]
     {
         let text = || {
-            // SAFETY: a live texture; the box is the title's or null.
-            let (d, b) = (unsafe { to.GetDesc() }, region);
+            let (d, b) = (to.d3d(), region);
             format!(
                 "copy to {:?} {}x{} f{} sub/kind {} at {x},{y},{z} from {:?} kind {} footprint {:?} box {b:?}",
                 dst.resource,
@@ -1854,7 +1853,7 @@ fn owned_footprint_source(
     host: &crate::host::Host,
     data: u64,
     bytes: u64,
-) -> Option<(larp_d3d::ID3D12Resource, u64)> {
+) -> Option<(crate::res::Res, u64)> {
     use larp_d3d::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT};
     let Some(shadow) = crate::shadow::find(data, bytes).filter(|s| s.left(data) >= bytes) else {
         crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
@@ -1878,7 +1877,7 @@ fn owned_footprint_source(
         D3D12_RESOURCE_STATE_COPY_DEST,
         D3D12_RESOURCE_STATE_COPY_SOURCE,
     )]);
-    list.keep(&through);
+    list.keep_res(&through);
     Some((through, 0))
 }
 
@@ -1977,7 +1976,7 @@ pub(crate) fn copy_into_block(
     this: This,
     resource: This,
     subresource: u32,
-    buffer: &larp_d3d::ID3D12Resource,
+    buffer: &crate::res::Res,
     footprint: larp_d3d::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
     let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
@@ -1994,7 +1993,7 @@ pub(crate) fn copy_into_block(
     // lies in it.
     let to = crate::rec::Loc::Placed(buffer, crate::rec::placed(&footprint));
     crate::rec::copy_texture_region(&list.list, to, [0; 3], crate::rec::Loc::Sub(texture, subresource), None);
-    list.keep(buffer);
+    list.keep_res(buffer);
     true
 }
 
@@ -2039,8 +2038,7 @@ extern "system" fn resolve(
         crate::texture::host_written(dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
-        // SAFETY: live textures.
-        let (a, b) = unsafe { (to.GetDesc(), from.GetDesc()) };
+        let (a, b) = (to.d3d(), from.d3d());
         let format = if crate::resource::stands_in(dst) { a.Format.0 as u32 } else { format };
         // The console clips a larger source to the destination.
         let region = ((a.Width, a.Height) != (b.Width, b.Height)).then(|| [a.Width.min(b.Width) as u32, a.Height.min(b.Height)]);
@@ -2098,8 +2096,7 @@ fn clear_rtv_now(this: This, record: Option<crate::descriptor::RtvRecord>, color
     });
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
-        // SAFETY: a live resource.
-        let d = unsafe { texture.GetDesc() };
+        let d = texture.d3d();
         format!(
             "clear colour of {:#x} {}x{} f{} to {color:?}, {count} rectangles",
             record.resource as usize, d.Width, d.Height, d.Format.0
@@ -2161,8 +2158,7 @@ fn clear_dsv_now(
     });
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
-        // SAFETY: a live resource.
-        let d = unsafe { texture.GetDesc() };
+        let d = texture.d3d();
         format!(
             "clear depth of {:#x} {}x{} f{} flags {flags:#x} to {depth} stencil {stencil}, {count} rectangles",
             record.resource as usize, d.Width, d.Height, d.Format.0

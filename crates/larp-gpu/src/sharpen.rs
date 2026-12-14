@@ -46,7 +46,7 @@
 //! sample or store) is said once and gives the pass up for the run: the
 //! picture stays as DLSS made it.
 
-use std::ffi::c_void;
+use crate::res::D3d as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
@@ -189,7 +189,7 @@ struct Pass {
     next: AtomicU32,
     root: ID3D12RootSignature,
     pipelines: [OnceLock<Option<ID3D12PipelineState>>; 2],
-    copy: Mutex<Option<ID3D12Resource>>,
+    copy: Mutex<Option<crate::res::Res>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -301,11 +301,10 @@ impl Pass {
 
     /// Our texture for an output of `desc`: the one there is if it has the
     /// output's size and format, else a new one in the common layout.
-    fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, hdr: bool) -> Option<ID3D12Resource> {
+    fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, hdr: bool) -> Option<crate::res::Res> {
         let mut copy = self.copy.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = copy.as_ref() {
-            // SAFETY: a live resource.
-            let d = unsafe { c.GetDesc() };
+            let d = c.d3d();
             if (d.Width, d.Height, d.Format) == (desc.Width, desc.Height, desc.Format) {
                 return Some(c.clone());
             }
@@ -325,28 +324,13 @@ impl Pass {
             Flags: D3D12_RESOURCE_FLAG_NONE,
             ..*desc
         };
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-        let mut made: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a texture; the common state is the
-        // common layout.
-        let result = unsafe {
-            device.par_made(2).CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &made_desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut made,
-            )
-        };
-        let made = match (result, made) {
-            (Ok(()), Some(t)) => t,
-            (result, _) => {
-                give_up(format!("a copy of the output ({}x{}, format {}: {result:?})", desc.Width, desc.Height, desc.Format.0));
+        let made = match crate::res::committed(device.vk(), crate::hostmem::Pool::Sharpen, larp_vk::HeapKind::Default, &made_desc) {
+            Ok(t) => t,
+            Err(e) => {
+                give_up(format!("a copy of the output ({}x{}, format {}: {e:?})", desc.Width, desc.Height, desc.Format.0));
                 return None;
             }
         };
-        crate::hostmem::committed(crate::hostmem::Pool::Sharpen, &heap, &made);
         MADE.fetch_add(1, Relaxed);
         tracing::info!(
             size = format_args!("{}x{}", desc.Width, desc.Height),
@@ -379,22 +363,17 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
 /// (`hdr`, the context's FFX_HDR) or not: where a strength is asked, the
 /// pass is recorded behind it (module comment), and the title's state is
 /// set again by its next draw or dispatch.
-pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) {
+pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: &crate::res::Res, hdr: bool) {
     LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
     HDR.store(hdr, Relaxed);
     let strength = strength();
     if strength <= 0.0 || GIVEN_UP.get().is_some() {
         return;
     }
-    // SAFETY: the host texture of the title's output, alive while the
-    // title's resource is, through this call.
-    let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
-    let output: &ID3D12Resource = &output;
     let Some(host) = crate::host::host() else { return };
     let Some(pass) = pass(&host.device) else { return };
     let Some(pipeline) = pass.pipeline(&host.device, hdr) else { return };
-    // SAFETY: a live resource.
-    let desc = unsafe { output.GetDesc() };
+    let desc = output.d3d();
     let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
     let (width, height) = (desc.Width as u32, desc.Height);
     let constants = config(strength, width, height, hdr);
@@ -427,7 +406,7 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
         l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
     }
-    list.keep(&copy);
+    list.keep_res(&copy);
     state.after_foreign(list);
     PASSES.fetch_add(1, Relaxed);
 }

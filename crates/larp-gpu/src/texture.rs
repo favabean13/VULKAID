@@ -10,6 +10,7 @@
 //! zeros. Nothing reads title memory at a use. Diagnostics count a use of
 //! such a texture that neither has reached ([`used`]).
 
+use crate::res::D3d as _;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -31,7 +32,7 @@ macro_rules! once {
 /// it out for a copy (the same bytes: the texels are as wide), the written
 /// texture's layout first.
 struct Through {
-    buffer: ID3D12Resource,
+    buffer: crate::res::Res,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -75,8 +76,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         match map.get(&(placed as usize)) {
             Some(through) => through.clone(),
             None => {
-                // SAFETY: live textures.
-                let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+                let (of_from, of_to) = (from.d3d(), to.d3d());
                 // Levels times layers (a volume's slices are one part).
                 let count = |d: &D3D12_RESOURCE_DESC| {
                     let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
@@ -97,7 +97,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 // hold `parts` layouts each.
                 unsafe {
                     host.device.GetCopyableFootprints(
-                        &of_from,
+                        of_from,
                         0,
                         parts,
                         0,
@@ -107,7 +107,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         Some(&mut bytes[0]),
                     );
                     host.device.GetCopyableFootprints(
-                        &of_to,
+                        of_to,
                         0,
                         parts,
                         0,
@@ -129,7 +129,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0]) else {
                     return false;
                 };
-                crate::host::name(&buffer, || {
+                crate::host::name_res(&buffer, || {
                     format!(
                         "alias copy {}x{} f{} to f{}",
                         of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
@@ -182,9 +182,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if crate::host::timing_run()
         && let Some(key) = crate::copystat::where_wanted("alias copy")
     {
-        let side = |t: &ID3D12Resource| {
-            // SAFETY: a live resource.
-            let d = unsafe { t.GetDesc() };
+        let side = |t: &crate::res::Res| {
+            let d = t.d3d();
             format!(
                 "{}x{}x{} mips {} f{} {}",
                 d.Width,
@@ -195,8 +194,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 crate::host::heap_kind(t)
             )
         };
-        // SAFETY: a live buffer.
-        let bytes = unsafe { through.buffer.GetDesc() }.Width;
+        let bytes = through.buffer.d3d().Width;
         crate::copystat::where_note(
             key,
             format!(
@@ -219,7 +217,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         crate::rec::copy_texture_region(&list.list, part(to, index), [0; 3], rows(of_read), None);
     }
     crate::rec::barrier(&list.list, &[crate::host::transition(&through.buffer, read, common)]);
-    list.keep(&through.buffer);
+    list.keep_res(&through.buffer);
     true
 }
 
@@ -328,7 +326,7 @@ pub(crate) fn used(resource: This) {
     }
     static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let Some((memory, desc)) = crate::resource::texture_memory(resource) else { return };
-    let (width, height, slices, levels, format) = desc.brief();
+    let (width, height, slices, levels, format) = crate::resource::brief(&desc);
     let shape = format!("{width}x{height}x{slices}, {levels} levels, format {format}");
     {
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -361,10 +359,9 @@ pub(crate) fn unfed_line(frames: f64) {
 /// Whether a host texture's contents are the title's to state (it fills
 /// them itself): a texture the host GPU does not render to or write.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn title_written(texture: &ID3D12Resource) -> bool {
+pub(crate) fn title_written(texture: &crate::res::Res) -> bool {
     const TARGET_DEPTH_UNORDERED: i32 = 0x7;
-    // SAFETY: a live resource.
-    unsafe { texture.GetDesc() }.Flags.0 & TARGET_DEPTH_UNORDERED == 0
+    texture.d3d().Flags.0 & TARGET_DEPTH_UNORDERED == 0
 }
 
 /// One subresource to detile into upload memory: the title's level and

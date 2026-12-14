@@ -13,7 +13,6 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 
-use larp_d3d::ID3D12Resource;
 
 use crate::host::host;
 use crate::hostmem::Pool;
@@ -22,7 +21,7 @@ use crate::hostmem::Pool;
 const DWORDS: usize = larp_shader::emit::LOOP_REPORT_ENTRIES as usize * 4;
 
 struct Made {
-    buffer: ID3D12Resource,
+    buffer: crate::res::Res,
     data: usize,
 }
 
@@ -36,7 +35,7 @@ static MADE: OnceLock<Option<Made>> = OnceLock::new();
 fn made() -> Option<&'static Made> {
     MADE.get_or_init(|| {
         let (buffer, data) = host()?.shared_buffer(Pool::Diagnostics, DWORDS as u64 * 4)?;
-        crate::host::name(&buffer, || "loop report".into());
+        crate::host::name_res(&buffer, || "loop report".into());
         tracing::debug!(
             slot = larp_shader::emit::loop_report_slot(),
             "loop report: translated loops stopped by the iteration limit are named (LARP_LOOP_REPORT)"

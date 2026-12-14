@@ -89,8 +89,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use larp_d3d::{D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12GraphicsCommandList, ID3D12QueryHeap, ID3D12Resource};
-use larp_d3d::DXGI_SAMPLE_DESC;
+use larp_d3d::{D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, ID3D12GraphicsCommandList, ID3D12QueryHeap};
 use larp_d3d::Interface;
 
 /// The mark at the start of a list ([`own`]): what the title records before
@@ -194,7 +193,7 @@ struct Stamps {
     /// Room for the heap's timestamps twice: a close reads them back into
     /// the first half, and a close that measures the read-back
     /// ([`PROBE_EVERY`]) into the second half first.
-    back: ID3D12Resource,
+    back: crate::res::Res,
     /// `back`, mapped for as long as it lives.
     at: *const u64,
     /// The heap's timestamps: the bytes of half of `back`, over 8.
@@ -340,18 +339,6 @@ impl OnList {
 fn stamps(count: u32) -> Option<Stamps> {
     let device = &crate::host::host()?.device;
     let mut heap: Option<ID3D12QueryHeap> = None;
-    let mut back: Option<ID3D12Resource> = None;
-    let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: u64::from(count) * 8 * 2,
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        ..Default::default()
-    };
     let mut at = std::ptr::null_mut();
     // SAFETY: plain object creation; a read-back buffer may stay mapped.
     unsafe {
@@ -361,13 +348,10 @@ fn stamps(count: u32) -> Option<Stamps> {
                 &mut heap,
             )
             .ok()?;
-        device
-            .par_made(2).CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back)
-            .ok()?;
-        crate::rec::map(back.as_ref()?, &mut at).ok()?;
     }
-    crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
-    Some(Stamps { heap: heap?, back: back?, at: at.cast(), count })
+    let back = crate::res::buffer(device.vk(), crate::hostmem::Pool::Diagnostics, larp_vk::HeapKind::Readback, u64::from(count) * 8 * 2, larp_d3d::D3D12_RESOURCE_FLAG_NONE).ok()?;
+    crate::rec::map(&back, &mut at).ok()?;
+    Some(Stamps { heap: heap?, back, at: at.cast(), count })
 }
 
 /// Before work of kind `what` (not 0) is recorded into `list`: a mark

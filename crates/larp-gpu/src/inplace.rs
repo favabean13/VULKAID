@@ -30,12 +30,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Foundation::HANDLE;
 use larp_d3d::*;
-use larp_d3d::DXGI_SAMPLE_DESC;
-use larp_d3d::Interface;
 
 /// What `LARP_INPLACE` asks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,9 +70,9 @@ struct Section {
     /// Made with `SEC_COMMIT`: every page committed, the kind the host opens.
     whole: bool,
     /// Not yet asked (`None`), opened, or turned down by the host (`Some(None)`, not asked again).
-    heap: Option<Option<ID3D12Heap>>,
+    heap: Option<Option<crate::res::Heap>>,
     /// By window number: the buffer placed there, or `None` if the host turned it down.
-    windows: HashMap<u64, Option<ID3D12Resource>>,
+    windows: HashMap<u64, Option<crate::res::Res>>,
 }
 
 /// The sections the runtime made while this module is on, by handle. The lock is never held while
@@ -112,7 +109,7 @@ pub fn section_gone(handle: usize) {
 }
 
 fn let_go(section: Section) {
-    let buffers: Vec<ID3D12Resource> = section.windows.into_values().flatten().collect();
+    let buffers: Vec<crate::res::Res> = section.windows.into_values().flatten().collect();
     let heap = section.heap.flatten();
     if heap.is_some() || !buffers.is_empty() {
         crate::host::retire((buffers, heap));
@@ -120,29 +117,14 @@ fn let_go(section: Section) {
 }
 
 /// Opens section `handle` as a heap of the host's (jaxe `inplace::open`, `From::Section`).
-pub(crate) fn open(device: &ID3D12Device, handle: usize) -> windows::core::Result<ID3D12Heap> {
-    // SAFETY: `handle` is a live section handle of this process (the caller's lock keeps it so).
-    unsafe { device.cast::<ID3D12Device3>()?.OpenExistingHeapFromFileMapping(HANDLE(handle as *mut std::ffi::c_void)) }
+pub(crate) fn open(device: &Arc<larp_vk::Device>, handle: usize) -> windows::core::Result<crate::res::Heap> {
+    crate::res::open_mapping(device, handle)
 }
 
 /// A buffer of `size` bytes placed at `offset` of `heap`, readable by the copy queue from the common
-/// state (jaxe `inplace::place`; a heap opened from a section takes only cross-adapter resources).
-pub(crate) fn place(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size: u64) -> windows::core::Result<ID3D12Resource> {
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: size.max(1),
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
-        ..Default::default()
-    };
-    let mut placed: Option<ID3D12Resource> = None;
-    // SAFETY: a buffer description; `heap` is the host's.
-    unsafe { device.CreatePlacedResource(heap, offset, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut placed)? };
-    placed.ok_or_else(windows::core::Error::empty)
+/// state (jaxe `inplace::place`).
+pub(crate) fn place(heap: &crate::res::Heap, offset: u64, size: u64) -> windows::core::Result<crate::res::Res> {
+    crate::res::placed_buffer(heap, offset, size, D3D12_RESOURCE_FLAG_NONE)
 }
 
 /// Section bytes `[offset, offset + len)` of a section of `size` bytes, cut at [`WINDOW`]s: (window,
@@ -168,7 +150,7 @@ pub(crate) fn windows_of(offset: u64, len: u64, size: u64) -> impl Iterator<Item
 pub(crate) struct Source {
     pub(crate) at: usize,
     pub(crate) len: u64,
-    pub(crate) buffer: ID3D12Resource,
+    pub(crate) buffer: crate::res::Res,
     pub(crate) offset: u64,
 }
 
@@ -230,7 +212,7 @@ pub(crate) fn sources(at: usize, len: usize, out: &mut Vec<Source>) -> bool {
                 out.clear();
                 return fallback(NOT_WHOLE, len);
             };
-            let heap = section.heap.get_or_insert_with(|| match open(&host.device, handle) {
+            let heap = section.heap.get_or_insert_with(|| match open(host.device.vk(), handle) {
                 Ok(heap) => {
                     STATS[HEAPS].fetch_add(1, Ordering::Relaxed);
                     Some(heap)
@@ -246,7 +228,7 @@ pub(crate) fn sources(at: usize, len: usize, out: &mut Vec<Source>) -> bool {
             };
             let mut title = a;
             for (w, off, bytes, window) in windows_of(offset, n as u64, section.size) {
-                let buffer = section.windows.entry(w).or_insert_with(|| match place(&host.device, &heap, w * WINDOW, window) {
+                let buffer = section.windows.entry(w).or_insert_with(|| match place(&heap, w * WINDOW, window) {
                     Ok(buffer) => {
                         STATS[PLACED].fetch_add(1, Ordering::Relaxed);
                         Some(buffer)
@@ -354,28 +336,19 @@ pub(crate) fn probe_heap(device: &ID3D12Device, start: usize, end: usize) {
         let answer = if !whole {
             "not committed whole: not opened".to_string()
         } else {
-            match open(device, handle) {
+            match open(device.vk(), handle) {
                 Err(error) => format!("OpenExistingHeapFromFileMapping refused: {error}"),
                 Ok(heap) => {
-                    // SAFETY: a heap of the host's.
-                    let d = unsafe { heap.GetDesc() };
                     let w = (low / WINDOW) * WINDOW;
                     let window = size.min(w + WINDOW) - w;
-                    let placed = match place(device, &heap, w, window) {
+                    let placed = match place(&heap, w, window) {
                         Ok(buffer) => {
-                            let gpu = buffer.native().address;
+                            let gpu = buffer.address;
                             format!("a buffer of {} KiB placed at {w:#x} (card address {gpu:#x})", window >> 10)
                         }
                         Err(error) => format!("CreatePlacedResource of {} KiB at {w:#x} refused: {error}", window >> 10),
                     };
-                    format!(
-                        "opened (heap of {} KiB, type {}, page property {}, pool {}, flags {:#x}); {placed}",
-                        d.SizeInBytes >> 10,
-                        d.Properties.Type.0,
-                        d.Properties.CPUPageProperty.0,
-                        d.Properties.MemoryPoolPreference.0,
-                        d.Flags.0
-                    )
+                    format!("opened (heap of {} KiB, {:?}); {placed}", heap.vk().size >> 10, heap.vk().kind)
                 }
             }
         };
@@ -466,7 +439,7 @@ mod tests {
             larp_d3d::D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
             let device = device.unwrap();
             let opened = std::time::Instant::now();
-            let heap = open(&device, handle as usize).expect("OpenExistingHeapFromFileMapping");
+            let heap = open(device.vk(), handle as usize).expect("OpenExistingHeapFromFileMapping");
             let d = heap.GetDesc();
             println!(
                 "heap opened in {:?}: {} KiB, type {}, page property {}, pool {}, flags {:#x}",
@@ -477,8 +450,8 @@ mod tests {
                 d.Properties.MemoryPoolPreference.0,
                 d.Flags.0
             );
-            let w0 = place(&device, &heap, 0, WINDOW).expect("placed at window 0");
-            let w1 = place(&device, &heap, WINDOW, size - WINDOW).expect("placed at window 1");
+            let w0 = place(&heap, 0, WINDOW).expect("placed at window 0");
+            let w1 = place(&heap, WINDOW, size - WINDOW).expect("placed at window 1");
 
             // The card's buffer and a readback buffer.
             let buffer = |kind: D3D12_HEAP_TYPE, len: u64, state: D3D12_RESOURCE_STATES| {
@@ -493,7 +466,7 @@ mod tests {
                     ..Default::default()
                 };
                 let props = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
-                let mut r: Option<ID3D12Resource> = None;
+                let mut r: Option<crate::res::Res> = None;
                 device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r).unwrap();
                 r.unwrap()
             };

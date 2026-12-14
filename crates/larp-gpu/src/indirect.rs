@@ -166,10 +166,10 @@ pub(crate) fn guarded() -> bool {
 /// ([`clamp_into_at`]): where they are then, for an execution with the same count.
 pub(crate) fn bound(
     list: &HostList,
-    src: (&ID3D12Resource, u64),
-    count: Option<(&ID3D12Resource, u64)>,
+    src: (&crate::res::Res, u64),
+    count: Option<(&crate::res::Res, u64)>,
     spec: (u32, u32, u32),
-) -> Option<(ID3D12Resource, u64)> {
+) -> Option<(crate::res::Res, u64)> {
     let bytes = validate_layout(spec, src.1, count.map(|c| c.1))?;
     let (c, budget) = (clamp()?, list.budget()?);
     let (dst, at) = list.indirect_slot(bytes)?;
@@ -187,7 +187,7 @@ pub(crate) fn bound(
 /// gather of indirect light: 8 for each 16x16 tile of 2560x1440); clamped
 /// to what the host runs, the tiles at the bottom of the screen kept what
 /// they showed before. The scratch buffer, and where in it the records are.
-pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
+pub(crate) fn bound_split(list: &HostList, src: (&crate::res::Res, u64)) -> Option<(crate::res::Res, u64)> {
     let spec = (2, 12, 1);
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
@@ -349,10 +349,10 @@ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
 /// (callers bind theirs after). False, with nothing recorded, if the
 /// record or the clamp is not there.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn record_check(list: &HostList, (src, src_offset): (&ID3D12Resource, u64), tag: u32) -> bool {
+pub(crate) fn record_check(list: &HostList, (src, src_offset): (&crate::res::Res, u64), tag: u32) -> bool {
     let Some(bytes) = validate_layout((2, 12, 1), src_offset, None) else { return false };
     let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return false };
-    let base = src.native().address;
+    let base = src.address;
     let (src_gpu, args_offset) = match src_offset.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
         Some(_) => (base, src_offset as u32),
         None => ((base + src_offset) & !255, ((base + src_offset) & 255) as u32),
@@ -397,10 +397,10 @@ pub(crate) static EXEMPT_ASKED: [std::sync::atomic::AtomicU64; 3] =
 fn clamp_into_at(
     list: &HostList,
     c: &Clamp,
-    (dst, at): (&ID3D12Resource, u64),
+    (dst, at): (&crate::res::Res, u64),
     budget: u64,
-    src: (&ID3D12Resource, u64),
-    count: Option<(&ID3D12Resource, u64)>,
+    src: (&crate::res::Res, u64),
+    count: Option<(&crate::res::Res, u64)>,
     spec: (u32, u32, u32),
     how: u32,
 ) -> bool {
@@ -420,10 +420,10 @@ fn clamp_into_at(
 fn record_clamp_at(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
-    (dst, dst_at): (&ID3D12Resource, u64),
+    (dst, dst_at): (&crate::res::Res, u64),
     budget: u64,
-    (src, src_offset): (&ID3D12Resource, u64),
-    count: Option<(&ID3D12Resource, u64)>,
+    (src, src_offset): (&crate::res::Res, u64),
+    count: Option<(&crate::res::Res, u64)>,
     (kind, stride, records): (u32, u32, u32),
     how: u32,
 ) -> bool {
@@ -434,7 +434,7 @@ fn record_clamp_at(
     ) else {
         return false;
     };
-    let (src_base, dst_gpu) = (src.native().address, dst.native().address + dst_at);
+    let (src_base, dst_gpu) = (src.address, dst.address + dst_at);
     if !src_base.is_multiple_of(4) || !dst_gpu.is_multiple_of(4) || !budget.is_multiple_of(4) {
         return false;
     }
@@ -453,7 +453,7 @@ fn record_clamp_at(
     };
     let (count_gpu, has_count, count_offset) = match count {
         Some((buf, off)) => {
-            let base = buf.native().address;
+            let base = buf.address;
             if !base.is_multiple_of(4) {
                 return false;
             }

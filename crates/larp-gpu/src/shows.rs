@@ -16,7 +16,7 @@
 //!
 //! In a build without diagnostics the functions are empty.
 
-use larp_d3d::{D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource};
+use larp_d3d::{D3D12_CPU_DESCRIPTOR_HANDLE};
 
 #[cfg(feature = "diagnostics")]
 pub(crate) use on::{WHAT, gone, heap, line, listed, stale_any};
@@ -24,7 +24,7 @@ pub(crate) use on::{WHAT, gone, heap, line, listed, stale_any};
 /// The descriptor at `at` was written by `by`: a view of `object`, or one
 /// of no host object (a null view, a constant view, a structure's).
 #[inline]
-pub(crate) fn wrote(at: D3D12_CPU_DESCRIPTOR_HANDLE, object: Option<&ID3D12Resource>, by: &'static str) {
+pub(crate) fn wrote(at: D3D12_CPU_DESCRIPTOR_HANDLE, object: Option<&crate::res::Res>, by: &'static str) {
     #[cfg(feature = "diagnostics")]
     on::wrote(at.ptr, object, by);
     #[cfg(not(feature = "diagnostics"))]
@@ -35,9 +35,6 @@ pub(crate) fn wrote(at: D3D12_CPU_DESCRIPTOR_HANDLE, object: Option<&ID3D12Resou
 mod on {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-
-    use larp_d3d::ID3D12Resource;
-    use larp_d3d::Interface;
 
     use crate::host::FastMap;
 
@@ -143,9 +140,9 @@ mod on {
         format!("a descriptor of another heap at {at:#x}")
     }
 
-    pub(super) fn wrote(at: usize, object: Option<&ID3D12Resource>, by: &'static str) {
+    pub(super) fn wrote(at: usize, object: Option<&crate::res::Res>, by: &'static str) {
         let frame = crate::frame::current();
-        let raw = object.map_or(0, |o| o.as_raw() as usize);
+        let raw = object.map_or(0, |o| std::sync::Arc::as_ptr(&o) as usize);
         let first = {
             let mut guard = record();
             let r = guard.get_or_insert_with(Default::default);
@@ -177,8 +174,7 @@ mod on {
         // The object's first descriptor: its end is told from here on. (The
         // caller holds the object, so it does not end before this.)
         if first && let Some(object) = object {
-            // SAFETY: a plain query of a live object.
-            let d = unsafe { object.GetDesc() };
+            let d = crate::res::D3d::d3d(&**object);
             crate::host::watch_shown(
                 object,
                 format!(

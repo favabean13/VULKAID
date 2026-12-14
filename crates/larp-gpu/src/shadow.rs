@@ -43,18 +43,18 @@
 //! descriptors, buffer views in tables); buffers read through directly
 //! indexed heaps keep what their first use copied.
 
+use crate::res::D3d as _;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use larp_d3d::ID3D12Resource;
 
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
-    pub(crate) buffer: ID3D12Resource,
+    pub(crate) buffer: crate::res::Res,
     /// `buffer`'s bytes and creation flags, asked of the host once
     /// ([`Shadow::host_shape`]).
     host_shape: std::sync::OnceLock<(u64, larp_d3d::D3D12_RESOURCE_FLAGS)>,
@@ -148,13 +148,13 @@ pub(crate) struct Shadow {
 /// and the buffers placed in it from another 64 KiB line on
 /// ([`Shadow::on_element`]).
 struct Lines {
-    heap: larp_d3d::ID3D12Heap,
+    heap: crate::res::Heap,
     /// The copy's buffer's bytes; the heap has [`LEAD`] more below them.
     bytes: u64,
     /// By the heap byte it starts at: the buffer from there to the heap's
     /// end. Made at the first view that needs it and kept while the copy
     /// stands.
-    made: Mutex<Vec<(u64, ID3D12Resource)>>,
+    made: Mutex<Vec<(u64, crate::res::Res)>>,
 }
 
 /// Bytes of a fed heap's host heap below its copy's buffer: two 64 KiB
@@ -187,12 +187,12 @@ struct Card {
     /// The CPU's side, in the PC's memory: what `data` maps. Title memory
     /// is copied into it as into any copy, and what changed in it goes to
     /// the card's side before the next submission.
-    staging: ID3D12Resource,
+    staging: crate::res::Res,
     /// The card side's bytes as they were when the submission's shaders
     /// started, in the card's memory too: made when shader writes are
     /// first declared for the copy, and compared with the card's side, on
     /// the card, after each submission that declares some.
-    before: Mutex<Option<ID3D12Resource>>,
+    before: Mutex<Option<crate::res::Res>>,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<Vec<(usize, usize)>>,
@@ -292,7 +292,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// copy, if the copy is to be there: the size is at least [`CARD_LEAST`]
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64) -> Option<ID3D12Resource> {
+fn card_for(size: u64) -> Option<crate::res::Res> {
     let (least, most) = (CARD_LEAST, CARD_MOST);
     if size < least || size >= 1 << 30 {
         return None;
@@ -406,7 +406,7 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 
 /// A buffer of `size` bytes in the card's memory that the CPU maps, for a
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
-fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+fn window_mapped_for(size: u64) -> Option<(crate::res::Res, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
     if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
@@ -1579,7 +1579,7 @@ pub(crate) fn window_use() -> [u64; 7] {
         let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
         let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
         out[0] += (pages * PAGE as u64).min(s.len);
-        if crate::host::references(&s.buffer) > 1 {
+        if crate::host::res_references(&s.buffer) > 1 {
             out[1] += 1;
             out[2] += s.len;
         }
@@ -1627,7 +1627,7 @@ pub(crate) fn let_go_idle() {
                 !s.owned
                     && Arc::strong_count(s) == 1
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
+                    && crate::host::res_references(&s.buffer) == 1
             })
             .map(|(key, _)| *key)
             .collect();
@@ -1861,13 +1861,12 @@ impl Shadow {
     /// call into it otherwise at every view.
     pub(crate) fn host_shape(&self) -> (u64, larp_d3d::D3D12_RESOURCE_FLAGS) {
         *self.host_shape.get_or_init(|| {
-            // SAFETY: a live buffer.
-            let d = unsafe { self.buffer.GetDesc() };
+            let d = self.buffer.d3d();
             (d.Width, d.Flags)
         })
     }
 
-    fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
+    fn new(buffer: crate::res::Res, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
@@ -1912,8 +1911,8 @@ impl Shadow {
     /// on 64 KiB), and the copy is memory the GPU owns, as
     /// [`Shadow::owned_copy`]'s, with no page of it noted and not counted
     /// with the copies.
-    pub(crate) fn pieces(buffer: ID3D12Resource, start: u64, len: u64) -> Shadow {
-        let gpu = buffer.native().address;
+    pub(crate) fn pieces(buffer: crate::res::Res, start: u64, len: u64) -> Shadow {
+        let gpu = buffer.address;
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, 0);
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         shadow.len = len;
@@ -1942,7 +1941,7 @@ impl Shadow {
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
-            let buffer = host()?.uav_buffer_from(&heap, offset, size).filter(|buffer| crate::poolheap::hold(buffer, &heap));
+            let buffer = host()?.uav_buffer_from(&heap, offset, size);
             if buffer.is_none() {
                 crate::poolheap::refused();
             }
@@ -1973,8 +1972,8 @@ impl Shadow {
                 }
             },
         };
-        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
-        let gpu = buffer.native().address;
+        crate::host::name_res(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
+        let gpu = buffer.address;
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
@@ -2029,8 +2028,8 @@ impl Shadow {
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
-        crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
-        let gpu = buffer.native().address;
+        crate::host::name_res(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
+        let gpu = buffer.address;
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
@@ -2077,7 +2076,7 @@ impl Shadow {
     /// copy is a buffer of its own with no heap to place in: its views off
     /// its elements are left null. Unordered views off an element are not
     /// made here at all (`crate::descriptor::host` `buffer_uav`).
-    pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(ID3D12Resource, u64, u64)> {
+    pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(crate::res::Res, u64, u64)> {
         let lines = self.lines.as_ref()?;
         let offset = address.checked_sub(self.start)?;
         let from = grid_start(offset, element, LEAD)?;
@@ -2092,7 +2091,7 @@ impl Shadow {
             return Some((buffer.1.clone(), at, bytes));
         }
         let buffer = host()?.uav_buffer_from(&lines.heap, from, bytes)?;
-        crate::host::name(&buffer, || {
+        crate::host::name_res(&buffer, || {
             format!("the title's graphics heap fed in the card's memory from {from:#x}, for typed views on an element")
         });
         tracing::debug!(
@@ -2159,8 +2158,8 @@ impl Shadow {
                 (buffer, at.map(|at| at.elapsed().as_nanos() as u64))
             }
         };
-        crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
-        let gpu = buffer.native().address;
+        crate::host::name_res(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
+        let gpu = buffer.address;
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
@@ -3167,7 +3166,7 @@ impl Shadow {
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
     /// card side's bytes from before if made yet, and their size.
-    pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, u64)> {
+    pub(crate) fn card_sides(&self) -> Option<(&crate::res::Res, Option<crate::res::Res>, u64)> {
         let card = self.card.as_ref()?;
         let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
         Some((&card.staging, before, card.size))
@@ -3178,7 +3177,7 @@ impl Shadow {
     /// Whether one was made now: the caller fills it, whole, from the
     /// card's side before the submission's lists run. Without one (no
     /// memory) every piece of a declared range is fetched.
-    pub(crate) fn card_make_before(&self, make: impl FnOnce(u64) -> Option<ID3D12Resource>) -> bool {
+    pub(crate) fn card_make_before(&self, make: impl FnOnce(u64) -> Option<crate::res::Res>) -> bool {
         let Some(card) = &self.card else {
             return false;
         };
@@ -3777,7 +3776,7 @@ pub(crate) enum Upload {
 /// submission's lists.
 pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
-    pub(crate) upload: ID3D12Resource,
+    pub(crate) upload: crate::res::Res,
     pub(crate) offset: u64,
     pub(crate) len: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
@@ -4122,13 +4121,13 @@ pub(crate) fn in_null_page(address: u64) -> bool {
 /// root view at a null address reads ([`NULL_PAGE`]). Its GPU address,
 /// or `None` if it could not be made.
 pub(crate) fn zeros() -> Option<u64> {
-    static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
+    static ZEROS: std::sync::OnceLock<Option<(crate::res::Res, u64)>> = std::sync::OnceLock::new();
     ZEROS
         .get_or_init(|| {
             // A committed resource starts zeroed.
             let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
-            crate::host::name(&buffer, || "zeros for views at a null address".into());
-            let gpu = buffer.native().address;
+            crate::host::name_res(&buffer, || "zeros for views at a null address".into());
+            let gpu = buffer.address;
             Some((buffer, gpu))
         })
         .as_ref()
@@ -4771,10 +4770,10 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
         return Some(slab_copy(start, len, size, slab));
     }
     let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
-    crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
+    crate::host::name_res(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
     let (buffer, card) = match card_for(size) {
         Some(on_card) => {
-            crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
+            crate::host::name_res(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
             tracing::debug!(start = format_args!("{start:#x}"), len, "host copy: a buffer's is in the card's memory");
             let card = Card {
                 staging: buffer,
@@ -4787,7 +4786,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
         }
         None => (buffer, None),
     };
-    let gpu = buffer.native().address;
+    let gpu = buffer.address;
     if len >= 16 << 20 {
         tracing::debug!(start = format_args!("{start:#x}"), len, "host copy: a large buffer's made");
     } else {
@@ -4811,8 +4810,8 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
 fn slab_copy(start: u64, len: u64, size: u64, slab: crate::copyslab::Slab) -> Shadow {
     let buffer = slab.resource().clone();
     let data = slab.data();
-    crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x} (slab)"));
-    let gpu = buffer.native().address;
+    crate::host::name_res(&buffer, || format!("title buffer {start:#x}+{len:#x} (slab)"));
+    let gpu = buffer.address;
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     if slab.card() {
         shadow.mapped = true;
@@ -4973,8 +4972,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         Some(made) => made,
         None => host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?,
     };
-    crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
-    let gpu = buffer.native().address;
+    crate::host::name_res(&buffer, || format!("title memory {start:#x}+{len:#x}"));
+    let gpu = buffer.address;
     tracing::trace!(
         start = format_args!("{start:#x}"),
         len,

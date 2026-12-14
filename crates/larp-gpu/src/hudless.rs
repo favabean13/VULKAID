@@ -17,11 +17,11 @@
 //! ([`presented`], from `crate::dlssfg`) takes the first copy submitted
 //! for it since the target's last present.
 
+use crate::res::D3d as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use larp_d3d::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, ID3D12Resource};
-use larp_d3d::Interface;
+use larp_d3d::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE};
 
 use crate::host::HostList;
 use crate::object::This;
@@ -66,7 +66,7 @@ struct Copied {
     id: u64,
     /// The host texture copied (its address).
     target: usize,
-    texture: ID3D12Resource,
+    texture: crate::res::Res,
 }
 
 /// The copies recorded in lists not submitted yet, and those submitted and
@@ -80,7 +80,7 @@ static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 struct HudlessTextures {
     size: [u32; 2],
     format: i32,
-    textures: [ID3D12Resource; 4],
+    textures: [crate::res::Res; 4],
 }
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
@@ -115,7 +115,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// composite's are [`INTERFACE_COMPOSITE`]'s.
 pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostPipeline, triangle: bool) {
     let Some(texture) = crate::resource::host_resource(target) else { return };
-    let shown = texture.as_raw() as usize;
+    let shown = std::sync::Arc::as_ptr(&texture) as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown) {
         return;
     }
@@ -171,7 +171,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     // family.
     crate::rec::copy_resource(&list.list, &copy, texture);
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
-    list.keep(&copy);
+    list.keep_res(&copy);
     // The host copy outlives the title's release of its resource until the
     // list has run.
     list.hold(Box::new(host_texture));
@@ -183,8 +183,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
     static ONCE: AtomicBool = AtomicBool::new(false);
     if !ONCE.swap(true, Ordering::Relaxed) {
-        // SAFETY: a live texture.
-        let desc = unsafe { texture.GetDesc() };
+        let desc = texture.d3d();
         tracing::info!(
             width = desc.Width,
             height = desc.Height,
@@ -202,9 +201,8 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
 /// still names), made like `target` in the swap chain's format; `None` if
 /// `target` is no plain 2D texture of a format that is shown, or all four
 /// are in use.
-fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
-    // SAFETY: a live texture.
-    let desc = unsafe { target.GetDesc() };
+fn hudless_texture(target: &crate::res::Res, id: u64) -> Option<crate::res::Res> {
+    let desc = target.d3d();
     let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
         && desc.DepthOrArraySize == 1
         && desc.MipLevels == 1
@@ -226,23 +224,23 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     let size = [desc.Width as u32, desc.Height];
     let mut slot = lock(&HUD_TEXTURES);
     if slot.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
-        let mut ours = desc;
+        let mut ours = *desc;
         ours.Format = format;
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
         ours.Alignment = 0;
         let textures = (0..4)
-            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
+            .map(|_| crate::dlssfg::texture(&ours))
             .collect::<Option<Vec<_>>>()?;
-        let textures: [ID3D12Resource; 4] = textures.try_into().ok()?;
+        let textures: [crate::res::Res; 4] = textures.try_into().ok()?;
         *slot = Some(HudlessTextures { size, format: format.0, textures });
     }
     let textures = &slot.as_ref()?.textures;
     // A texture a copy still to be presented names is not written over.
     let pending = lock(&HUD_PENDING);
     let submitted = lock(&HUD_SUBMITTED);
-    let busy = |t: &ID3D12Resource| {
-        let at = t.as_raw() as usize;
-        pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
+    let busy = |t: &crate::res::Res| {
+        let at = std::sync::Arc::as_ptr(&t) as usize;
+        pending.iter().chain(submitted.iter()).any(|c| std::sync::Arc::as_ptr(&c.texture) as usize == at)
     };
     for i in 0..4 {
         let pick = (id as usize + i) % 4;
@@ -280,8 +278,8 @@ pub(crate) fn submitted(id: u64) {
 /// if any, is the frame's colour without the interface. Called for every
 /// present, frame generation or not: a copy is never left for a later
 /// frame's present to take.
-pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
-    let shown_addr = shown.as_raw() as usize;
+pub(crate) fn presented(shown: &crate::res::Res) -> Option<crate::res::Res> {
+    let shown_addr = std::sync::Arc::as_ptr(&shown) as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
     }

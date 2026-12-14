@@ -80,7 +80,7 @@
 //! With diagnostics each call and each wait of the layer's own is a line of
 //! the frame dump's ops file, and the diagnostics report counts them.
 
-use larp_d3d::{D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12Resource};
+use larp_d3d::{D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList};
 
 use crate::host::HostList;
 
@@ -251,7 +251,7 @@ pub(crate) struct Texture {
     pub(crate) sync: [u32; 2],
     pub(crate) access: [u32; 2],
     pub(crate) layout: [u32; 2],
-    resource: *mut core::ffi::c_void,
+    resource: *const larp_vk::Resource,
     pub(crate) sub: [u32; 6],
     flags: u32,
 }
@@ -372,14 +372,14 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
 /// The two barriers that take the subresources `sub` of `texture` from
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
 /// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
-pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
-    use larp_d3d::Interface;
+pub(crate) fn around(texture: &crate::res::Res, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
+    
     let (to, used) = match access {
         ACCESS_COPY_DEST => (LAYOUT_COPY_DEST, SYNC_COPY),
         ACCESS_SHADER_RESOURCE => (LAYOUT_SHADER_RESOURCE, SYNC_ALL_SHADING),
         _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
     };
-    let resource = texture.as_raw();
+    let resource = std::sync::Arc::as_ptr(&texture);
     // (UNDEFINED holds no access, and is left and entered with no sync.)
     let (sync, held) = if layout == LAYOUT_UNDEFINED { (SYNC_NONE, ACCESS_NO_ACCESS) } else { (SYNC_ALL, ACCESS_COMMON) };
     [
@@ -401,7 +401,7 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
 /// layout; a depth view that writes no plane and is not sampled, whose
 /// layout, DEPTH_STENCIL_READ, does not hold the copy's read.)
 #[cfg(feature = "diagnostics")]
-pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Option<[Texture; 2]> {
+pub(crate) fn read_first(texture: &crate::res::Res, last: u32, depth: bool) -> Option<[Texture; 2]> {
     let layout = match last {
         0x4 => LAYOUT_RENDER_TARGET,
         0x8 if !depth => LAYOUT_UNORDERED_ACCESS,
@@ -424,8 +424,8 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
 /// depth plane's twin into the plane (`crate::host::HostList::twin_out`),
 /// where an entry takes the whole texture out of UNORDERED_ACCESS.
 pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture; 2] {
-    use larp_d3d::Interface;
-    let resource = texture.texture.as_raw();
+    
+    let resource = std::sync::Arc::as_ptr(&texture.texture);
     let (common, write) = (LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE);
     [
         Texture {
@@ -796,7 +796,7 @@ impl Read {
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
     fn texture(&mut self, r: &TextureRecord) {
-        use larp_d3d::Interface;
+        
         let resource = r.resource as crate::object::This;
         let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
             self.refused += 1;
@@ -833,7 +833,7 @@ impl Read {
             sync: [before.2, after.2],
             access: [before.1, after.1],
             layout: [before.0, after.0],
-            resource: copy.texture.as_raw(),
+            resource: std::sync::Arc::as_ptr(&copy.texture),
             sub: r.sub,
             flags: r.flags,
         });
@@ -1138,9 +1138,9 @@ fn record(list: &ID3D12GraphicsCommandList, globals: &[Global], textures: &[Text
         .iter()
         .filter(|t| t.layout[0] == LAYOUT_UNDEFINED)
         // SAFETY: the caller holds the texture the barrier names.
-        .filter_map(|t| unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }.map(|r| (r, t.sub)))
+        .filter_map(|t| unsafe { t.resource.as_ref() }.map(|r| (r, t.sub)))
         .collect();
-    let discards: Vec<_> = discards.iter().filter_map(|(r, sub)| r.vk_texture().map(|t| (t, discarded(t, *sub)))).map(|(t, (mips, layers))| (t, mips, layers)).collect();
+    let discards: Vec<_> = discards.iter().filter_map(|(r, sub)| r.texture().map(|t| (t, discarded(t, *sub)))).map(|(t, (mips, layers))| (t, mips, layers)).collect();
     if src.0.is_empty() {
         src = (PipelineStageFlags2::TOP_OF_PIPE, AccessFlags2::NONE);
     }

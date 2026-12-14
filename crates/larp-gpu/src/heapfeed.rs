@@ -54,7 +54,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use larp_d3d::ID3D12Resource;
 
 use crate::host::{CopyClass, CopyUp};
 use crate::shadow::Shadow;
@@ -187,7 +186,7 @@ pub struct Region {
 /// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
 /// buffer.
 struct Queued {
-    buffer: ID3D12Resource,
+    buffer: crate::res::Res,
     offset: u64,
     arena: Option<usize>,
     at: u64,
@@ -208,11 +207,11 @@ struct Queued {
 /// submissions running now) has finished, one by one as before; the buffers placed in title memory
 /// ([`Queued::inplace`]) named by them, each once, in one retirement.
 fn retire_copies(queued: impl IntoIterator<Item = Queued>, sent: Option<u64>) {
-    use larp_d3d::Interface;
-    let mut in_place: Vec<ID3D12Resource> = Vec::new();
+    
+    let mut in_place: Vec<crate::res::Res> = Vec::new();
     for q in queued {
         if q.inplace {
-            if !in_place.iter().any(|b| b.as_raw() == q.buffer.as_raw()) {
+            if !in_place.iter().any(|b| std::sync::Arc::as_ptr(&b) == std::sync::Arc::as_ptr(&q.buffer)) {
                 in_place.push(q.buffer);
             }
         } else if q.arena.is_none() {
@@ -960,7 +959,7 @@ pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static Arc<Shadow>> {
 
 /// The card buffer, with the title range it is of (start, bytes), once it
 /// is made.
-pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
+pub(crate) fn card_buffer() -> Option<(crate::res::Res, u64, u64)> {
     let feed = feed();
     let heap = feed.heap.as_ref()?;
     Some((heap.shadow.buffer.clone(), heap.start as u64, (heap.end - heap.start) as u64))
@@ -2196,7 +2195,7 @@ fn lie(queued: &[Queued], weight: u64) {
                 None => counts[2] += 1,
                 Some(0) => {
                     counts[3] += 1;
-                    counts[4] += u64::from(q.buffer == r.buffer && q.offset == r.offset + r.len);
+                    counts[4] += u64::from(std::sync::Arc::ptr_eq(&q.buffer, &r.buffer) && q.offset == r.offset + r.len);
                 }
                 Some(gap) if gap <= LIE_NEAR => (counts[5], counts[6]) = (counts[5] + 1, counts[6] + gap),
                 Some(gap) if gap <= LIE_CLOSE => (counts[7], counts[8]) = (counts[7] + 1, counts[8] + gap),
@@ -2650,7 +2649,7 @@ fn prepared_send(host: &crate::host::Host, number: u64) {
     if parts > 1 {
         let chunk = tail.len().div_ceil(parts);
         /// The host and the card buffer, read by the recording threads (both are used from any thread).
-        struct Shared<'a>(&'a crate::host::Host, &'a ID3D12Resource);
+        struct Shared<'a>(&'a crate::host::Host, &'a crate::res::Res);
         // SAFETY: as said above.
         unsafe impl Send for Shared<'_> {}
         unsafe impl Sync for Shared<'_> {}

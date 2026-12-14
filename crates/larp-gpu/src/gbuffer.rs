@@ -16,6 +16,7 @@
 //! Slots 0 to 2 go through [`crate::rrdecode`] before they are handed to
 //! ray reconstruction.
 
+use crate::res::D3d as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -104,8 +105,7 @@ pub(crate) fn targets_bound(formats: &[u32; 9], slots: &[usize; 8]) {
     let Some(first) = crate::resource::host_resource(slots[0] as This) else {
         return;
     };
-    // SAFETY: a live texture.
-    let desc = unsafe { first.GetDesc() };
+    let desc = first.d3d();
     let seen = Seen {
         slots: GUIDE_SLOTS.map(|s| slots[s]),
         albedo_srgb: formats[0] == RGBA8_UNORM_SRGB,

@@ -6,9 +6,13 @@
 //! `LARP_DUMP_TARGETS` set, and for a frame asked for on demand
 //! ([`key`], F5; or a file named `now` in the folder).
 
+use crate::res::D3d as _;
 use std::path::PathBuf;
 
 use larp_d3d::*;
+use larp_vk::HeapKind;
+
+use crate::hostmem::Pool;
 
 /// The folder frames go to, if capturing.
 pub(crate) fn folder() -> Option<&'static PathBuf> {
@@ -329,8 +333,8 @@ fn crc32(bytes: &[u8]) -> u32 {
 pub(crate) fn read_back(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
-    texture: &ID3D12Resource,
-) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
+    texture: &crate::res::Res,
+) -> Option<(crate::res::Res, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
     read_back_of(device, list, texture, 0)
 }
 
@@ -339,16 +343,16 @@ pub(crate) fn read_back(
 fn read_back_of(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
-    texture: &ID3D12Resource,
+    texture: &crate::res::Res,
     sub: u32,
-) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
+) -> Option<(crate::res::Res, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let mut total = 0;
     // SAFETY: a live texture; outputs for one subresource.
     unsafe {
-        let desc = texture.GetDesc();
+        let desc = texture.d3d();
         device.GetCopyableFootprints(
-            &desc,
+            desc,
             sub,
             1,
             0,
@@ -358,49 +362,16 @@ fn read_back_of(
             Some(&mut total),
         );
     }
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_READBACK,
-        ..Default::default()
-    };
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: total,
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        ..Default::default()
-    };
-    let mut buffer: Option<ID3D12Resource> = None;
-    // SAFETY: plain creation; an open list; locations naming live resources.
-    unsafe {
-        device
-            .par_made(2).CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                None,
-                &mut buffer,
-            )
-            .ok()?;
-        let buffer = buffer?;
-        crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, &buffer);
-        let to = crate::rec::Loc::Placed(&buffer, crate::rec::placed(&footprint));
-        let from = crate::rec::Loc::Sub(texture, sub);
-        crate::rec::copy_texture_region(&list, to, [0; 3], from, None);
-        Some((buffer, footprint))
-    }
+    let buffer = crate::res::buffer(device.vk(), Pool::Diagnostics, HeapKind::Readback, total, D3D12_RESOURCE_FLAG_NONE).ok()?;
+    let to = crate::rec::Loc::Placed(&buffer, crate::rec::placed(&footprint));
+    crate::rec::copy_texture_region(list, to, [0; 3], crate::rec::Loc::Sub(texture, sub), None);
+    Some((buffer, footprint))
 }
 
 /// Saves a frame read back by [`read_back`] (8-bit color only).
 pub(crate) fn save_read_back(
     frame: u64,
-    buffer: &ID3D12Resource,
+    buffer: &crate::res::Res,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
     let f = footprint.Footprint;
@@ -472,8 +443,7 @@ pub(crate) fn dump_targets(frame: u64) {
     let Some(host) = crate::host::host() else { return };
     for (i, (resource, copy)) in targets.iter().enumerate() {
         let texture = &copy.texture;
-        // SAFETY: a live resource.
-        let d = unsafe { texture.GetDesc() };
+        let d = texture.d3d();
         // (1D textures as one row, 3D ones as their slices one below the other: the tone
         // curves and colour cubes a title's last passes read)
         if d.SampleDesc.Count > 1 || d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
@@ -683,7 +653,7 @@ pub(crate) struct ByteView {
     pub(crate) address: u64,
     pub(crate) len: u64,
     pub(crate) note: String,
-    pub(crate) host: Result<(ID3D12Resource, u64, String, u64), String>,
+    pub(crate) host: Result<(crate::res::Res, u64, String, u64), String>,
 }
 
 /// A view as read: the title's bytes (none: unreadable), and the host's
@@ -701,7 +671,7 @@ struct ByteRead {
 /// The draws of the named programs in the dumped frames.
 #[cfg(feature = "diagnostics")]
 struct Bytes {
-    buffer: ID3D12Resource,
+    buffer: crate::res::Res,
     /// Slots handed out.
     next: u64,
     /// Per draw: frame, its line in the frame's operations, the stage,
@@ -731,35 +701,12 @@ pub(crate) fn draw_bytes(
     let frame = recorded(window).unwrap_or(window);
     let mut guard = BYTE_READS.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: BYTES_SLOT * BYTES_SLOTS,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
-        };
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
-        let mut buffer: Option<ID3D12Resource> = None;
         let Some(host) = crate::host::host() else { return };
-        // SAFETY: plain creation.
-        let made = unsafe {
-            host.device.par_made(2).CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                None,
-                &mut buffer,
-            )
-        };
-        let Some(buffer) = buffer.filter(|_| made.is_ok()) else {
+        let made = crate::res::buffer(host.device.vk(), Pool::Diagnostics, HeapKind::Readback, BYTES_SLOT * BYTES_SLOTS, D3D12_RESOURCE_FLAG_NONE);
+        let Ok(buffer) = made else {
             tracing::warn!("LARP_DUMP_DRAW_BYTES: the readback buffer could not be made");
             return;
         };
-        crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, &buffer);
         *guard = Some(Bytes { buffer, next: 0, draws: Vec::new(), full: 0 });
     }
     let Some(bytes) = guard.as_mut() else { return };
@@ -770,8 +717,7 @@ pub(crate) fn draw_bytes(
         let mut title = vec![0u8; len as usize];
         let title = (v.address != 0 && crate::host::read_title(v.address as *const u8, &mut title)).then_some(title);
         let host = v.host.and_then(|(buffer, offset, what, held)| {
-            // SAFETY: a live resource.
-            let width = unsafe { buffer.GetDesc() }.Width;
+            let width = buffer.d3d().Width;
             // No further than the buffer, nor than what it holds of the
             // view's memory (past that are another copy's bytes).
             let n = len.min(width.saturating_sub(offset)).min(held);
@@ -940,7 +886,7 @@ const CELL_SLOTS: u64 = 1 << 20;
 /// first target.
 #[cfg(feature = "diagnostics")]
 struct Cells {
-    buffer: ID3D12Resource,
+    buffer: crate::res::Res,
     /// Slots handed out.
     next: u64,
     /// Per draw: frame, its line in the frame's operations, the target,
@@ -960,12 +906,11 @@ static CELL_READS: std::sync::Mutex<Option<Cells>> = std::sync::Mutex::new(None)
 /// changed ([`cells_of_draw`]): the draw that put something where nothing
 /// should be is then named in `frame-<n>-cells.txt`.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn probe_cells(list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource) -> Option<u64> {
+pub(crate) fn probe_cells(list: &ID3D12GraphicsCommandList, texture: &crate::res::Res) -> Option<u64> {
     if !dumped(crate::queue::presented() + 1) {
         return None;
     }
-    // SAFETY: a live resource.
-    let d = unsafe { texture.GetDesc() };
+    let d = texture.d3d();
     if !matches!(d.Format.0, 27..=29 | 87 | 90 | 91)
         || d.SampleDesc.Count != 1
         || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -978,34 +923,9 @@ pub(crate) fn probe_cells(list: &ID3D12GraphicsCommandList, texture: &ID3D12Reso
     let (buffer, base) = {
         let mut cells = CELL_READS.lock().unwrap_or_else(|e| e.into_inner());
         if cells.is_none() {
-            let desc = D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: SLOT * CELL_SLOTS,
-                Height: 1,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                ..Default::default()
-            };
-            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
-            let mut buffer: Option<ID3D12Resource> = None;
-            // SAFETY: plain creation.
-            unsafe {
-                crate::host::host()?
-                    .device
-                    .par_made(2).CreateCommittedResource(
-                        &heap,
-                        D3D12_HEAP_FLAG_NONE,
-                        &desc,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                        None,
-                        &mut buffer,
-                    )
-                    .ok()?;
-            }
-            crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, buffer.as_ref()?);
-            *cells = Some(Cells { buffer: buffer?, next: 0, draws: Vec::new(), full: 0 });
+            let device = crate::host::host()?.device.vk();
+            let buffer = crate::res::buffer(device, Pool::Diagnostics, HeapKind::Readback, SLOT * CELL_SLOTS, D3D12_RESOURCE_FLAG_NONE).ok()?;
+            *cells = Some(Cells { buffer, next: 0, draws: Vec::new(), full: 0 });
         }
         let cells = cells.as_mut()?;
         if cells.next + n > CELL_SLOTS {
@@ -1185,7 +1105,7 @@ fn dump_one(
 /// (the most common first), how many texels have each of its bits, and the
 /// box of the texels with bit 3 (0x08).
 fn stencil_values(
-    buffer: &ID3D12Resource,
+    buffer: &crate::res::Res,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     frame: u64,
     resource: crate::object::This,
@@ -1457,45 +1377,15 @@ const SLOT: u64 = 512;
 pub(crate) fn probe(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
-    texture: &ID3D12Resource,
-) -> Option<ID3D12Resource> {
-    // SAFETY: a live resource.
-    let d = unsafe { texture.GetDesc() };
+    texture: &crate::res::Res,
+) -> Option<crate::res::Res> {
+    let d = texture.d3d();
     if !matches!(d.Format.0, 27..=29 | 87 | 90 | 91) {
         return None;
     }
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: SLOT * u64::from(GRID * GRID),
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        ..Default::default()
-    };
-    let heap = D3D12_HEAP_PROPERTIES {
-        Type: D3D12_HEAP_TYPE_READBACK,
-        ..Default::default()
-    };
-    let mut buffer: Option<ID3D12Resource> = None;
-    // SAFETY: plain creation; an open list; locations naming live resources.
-    unsafe {
-        device
-            .par_made(2).CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                None,
-                &mut buffer,
-            )
-            .ok()?;
-        let buffer = buffer?;
-        crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, &buffer);
+    let buffer = crate::res::buffer(device.vk(), Pool::Diagnostics, HeapKind::Readback, SLOT * u64::from(GRID * GRID), D3D12_RESOURCE_FLAG_NONE).ok()?;
+    {
+
         for i in 0..GRID * GRID {
             let (x, y) = (
                 (2 * (i % GRID) + 1) * d.Width as u32 / (2 * GRID),
@@ -1522,7 +1412,7 @@ pub(crate) fn probe(
 
 #[cfg(feature = "diagnostics")]
 /// Whether every pixel [`probe`] read is (near) black.
-pub(crate) fn black(buffer: &ID3D12Resource) -> bool {
+pub(crate) fn black(buffer: &crate::res::Res) -> bool {
     let mut data = std::ptr::null_mut();
     // SAFETY: the copies finished (every submission is waited for).
     unsafe {

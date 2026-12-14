@@ -26,7 +26,7 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use larp_d3d::{ID3D12GraphicsCommandList, ID3D12Resource};
+use larp_d3d::{ID3D12GraphicsCommandList};
 use larp_vk::sdk::ffx as vk_ffx;
 pub use larp_vk::sdk::ffx::{BackendVk, Header, Resource};
 
@@ -119,8 +119,8 @@ pub fn surface_format(format: larp_d3d::DXGI_FORMAT) -> u32 {
 
 /// `ffxApiGetResourceVK`: a texture of the host device in `state`, as a description names it
 /// (none for a buffer).
-pub fn resource(texture: &ID3D12Resource, state: u32) -> Resource {
-    texture.vk_texture().map_or(Resource::NONE, |t| vk_ffx::image(t, state))
+pub fn resource(texture: &crate::res::Res, state: u32) -> Resource {
+    texture.texture().map_or(Resource::NONE, |t| vk_ffx::image(t, state))
 }
 
 /// Records a runtime's call on `list`: `call` gets its command buffer (for the description's
@@ -130,13 +130,13 @@ pub fn resource(texture: &ID3D12Resource, state: u32) -> Resource {
 pub fn record(
     list: &ID3D12GraphicsCommandList,
     what: &'static str,
-    images: &[(&ID3D12Resource, u32)],
+    images: &[(&crate::res::Res, u32)],
     call: impl FnOnce(*mut c_void) -> u32,
 ) -> u32 {
     list.with_vk(|l| {
         let handed: Vec<_> = images
             .iter()
-            .filter_map(|&(r, state)| Some((r.vk_texture()?, vk_ffx::crate_state(state), vk_ffx::layout(state))))
+            .filter_map(|&(r, state)| Some((r.texture()?, vk_ffx::crate_state(state), vk_ffx::layout(state))))
             .collect();
         for &(t, state, layout) in &handed {
             l.hand_over(t, state, layout);

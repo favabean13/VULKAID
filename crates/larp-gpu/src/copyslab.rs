@@ -88,7 +88,6 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use larp_d3d::*;
-use larp_d3d::DXGI_SAMPLE_DESC;
 
 const STEP: u64 = 64 << 10;
 /// Classes 1..=15 (64 KiB to 960 KiB), index class - 1.
@@ -278,7 +277,7 @@ fn said_once(c: C, what: &str) {
 
 /// A standing piece: a placed buffer of its class, mapped.
 struct Piece {
-    resource: ID3D12Resource,
+    resource: crate::res::Res,
     /// The PC slabs' mapping; null for a card piece (not mapped).
     data: *mut u8,
     id: u32,
@@ -303,7 +302,7 @@ struct Slabs {
     bytes: AtomicU64,
     next_id: AtomicU64,
     /// Heaps, kept for the run.
-    heaps: Mutex<Vec<ID3D12Heap>>,
+    heaps: Mutex<Vec<crate::res::Heap>>,
     wake: Condvar,
     wake_lock: Mutex<bool>,
     /// The worker made its first heap of every class (a stock miss before
@@ -414,48 +413,21 @@ fn make_heap(s: &Slabs, i: usize) -> bool {
         return false;
     }
     let card = mem_card();
-    let desc = D3D12_HEAP_DESC {
-        SizeInBytes: size,
-        Properties: if card {
-            D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() }
-        } else {
-            D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_CUSTOM,
-                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-                ..Default::default()
-            }
-        },
-        Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    // (GPU upload, else a custom heap of write-back pages in the PC's memory, as `larp-vk` has it)
+    let kind = if card { larp_vk::HeapKind::CardUpload } else { larp_vk::HeapKind::Readback };
+    let heap = match crate::res::heap(host.device.vk(), crate::hostmem::Pool::Copies, kind, size) {
+        Ok(h) => h,
+        Err(e) => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!(error = %e, size, "LARP_COPY_SLABS: a standing heap could not be made (said once)"));
+            return false;
+        }
     };
-    let mut heap: Option<ID3D12Heap> = None;
-    // SAFETY: plain creation.
-    let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
-    let Some(heap) = made.as_ref().ok().and(heap) else {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| tracing::warn!(error = ?made.err(), size, "LARP_COPY_SLABS: a standing heap could not be made (said once)"));
-        return false;
-    };
-    crate::host::name(&heap, || format!("copy slabs, class {} KiB", piece >> 10));
-    crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+    heap.name(|| format!("copy slabs, class {} KiB", piece >> 10));
     let mut pieces = Vec::with_capacity(n as usize);
     for k in 0..n {
-        let rd = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: piece,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ..Default::default()
-        };
-        let mut r: Option<ID3D12Resource> = None;
-        // SAFETY: a heap of ours, a piece of it nothing else lies in.
-        let placed = unsafe { host.device.CreatePlacedResource(&heap, k * piece, &rd, D3D12_RESOURCE_STATE_COMMON, None, &mut r) };
-        let Some(r) = placed.ok().and(r) else { break };
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let Ok(r) = crate::res::placed_buffer(&heap, k * piece, piece, uav) else { break };
         let mut data = std::ptr::null_mut();
         if crate::rec::map(&r, &mut data).is_err() {
             break;
@@ -551,7 +523,7 @@ fn worker() {
             let free_again: Vec<Piece> = {
                 let mut c = s.classes[i].lock().unwrap_or_else(|e| e.into_inner());
                 let (go, stay): (Vec<Piece>, Vec<Piece>) =
-                    std::mem::take(&mut c.parked).into_iter().partition(|p| crate::host::references(&p.resource) == 1);
+                    std::mem::take(&mut c.parked).into_iter().partition(|p| crate::host::res_references(&p.resource) == 1);
                 c.parked = stay;
                 go
             };
@@ -683,7 +655,7 @@ fn card_turn(s: &Slabs) {
                 Vec::new()
             } else {
                 let (go, stay): (Vec<Piece>, Vec<Piece>) =
-                    std::mem::take(&mut c.parked).into_iter().partition(|p| crate::host::references(&p.resource) == 1);
+                    std::mem::take(&mut c.parked).into_iter().partition(|p| crate::host::res_references(&p.resource) == 1);
                 c.parked = stay;
                 go
             }
@@ -735,22 +707,15 @@ fn make_card_heap(s: &Slabs, i: usize) -> bool {
         return false;
     }
     s.card_refused.store(false, Relaxed);
-    let desc = D3D12_HEAP_DESC {
-        SizeInBytes: size,
-        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-        Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    let heap = match crate::res::heap(host.device.vk(), crate::hostmem::Pool::Copies, larp_vk::HeapKind::Default, size) {
+        Ok(h) => h,
+        Err(e) => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!(error = %e, size, "LARP_COPY_SLABS: a card heap could not be made (said once)"));
+            return false;
+        }
     };
-    let mut heap: Option<ID3D12Heap> = None;
-    // SAFETY: plain creation.
-    let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
-    let Some(heap) = made.as_ref().ok().and(heap) else {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| tracing::warn!(error = ?made.err(), size, "LARP_COPY_SLABS: a card heap could not be made (said once)"));
-        return false;
-    };
-    crate::host::name(&heap, || format!("copy slabs, card, class {} KiB", piece >> 10));
-    crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
+    heap.name(|| format!("copy slabs, card, class {} KiB", piece >> 10));
     s.heaps.lock().unwrap_or_else(|e| e.into_inner()).push(heap.clone());
     s.card_bytes.fetch_add(size, Relaxed);
     add(C::CardHeapsMade, 1);
@@ -810,7 +775,7 @@ pub(crate) fn take_card(size: u64) -> Option<Slab> {
     let piece = loop {
         let p = s.card_classes[i].lock().unwrap_or_else(|e| e.into_inner()).free.pop();
         let Some(p) = p else { break None };
-        if crate::host::references(&p.resource) != 1 {
+        if crate::host::res_references(&p.resource) != 1 {
             add(C::StillReferenced, 1);
             said_once(C::StillReferenced, "a copy slab still referenced when handed out (left out of the stock)");
             std::mem::forget(p);
@@ -957,7 +922,7 @@ impl Drop for Back {
         }
         let classes = if self.on_card { &s.card_classes } else { &s.classes };
         let mut c = classes[self.class].lock().unwrap_or_else(|e| e.into_inner());
-        if crate::host::references(&p.resource) != 1 {
+        if crate::host::res_references(&p.resource) != 1 {
             add(C::Parked, 1);
             c.parked.push(p);
             return;
@@ -995,7 +960,7 @@ pub(crate) struct Slab {
 }
 
 impl Slab {
-    pub(crate) fn resource(&self) -> &ID3D12Resource {
+    pub(crate) fn resource(&self) -> &crate::res::Res {
         &self.piece.as_ref().expect("a slab holds its piece until given back").resource
     }
     pub(crate) fn data(&self) -> *mut u8 {
@@ -1058,7 +1023,7 @@ pub(crate) fn take(size: u64) -> Option<Slab> {
             zero(&p, bytes);
             add(C::ServedZeroedHere, 1);
         }
-        if crate::host::references(&p.resource) != 1 {
+        if crate::host::res_references(&p.resource) != 1 {
             add(C::StillReferenced, 1);
             said_once(C::StillReferenced, "a copy slab still referenced when handed out (left out of the stock)");
             // Left out: whoever holds it lets it go in time; the piece is lost to the stock.

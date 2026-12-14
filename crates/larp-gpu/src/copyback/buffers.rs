@@ -65,6 +65,7 @@
 //! code, and a reader of a released texture's address faults where it
 //! reads, which names it.
 
+use crate::res::D3d as _;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
@@ -111,7 +112,7 @@ const CASES: usize = 5;
 /// A readback buffer of the layer's, mapped from its making to its
 /// release.
 struct Block {
-    buffer: ID3D12Resource,
+    buffer: crate::res::Res,
     /// Where it is mapped.
     data: usize,
     size: u64,
@@ -125,35 +126,15 @@ impl Block {
     /// must find no memory ([`release`]).
     fn make(size: u64) -> Option<Block> {
         let host = crate::host::host()?;
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: size.max(1),
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: larp_d3d::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
+        let kind = larp_vk::HeapKind::Readback;
+        let made = crate::res::buffer(host.device.vk(), crate::hostmem::Pool::ReadBack, kind, size, D3D12_RESOURCE_FLAG_NONE);
+        let buffer = match made {
+            Ok(b) => b,
+            Err(e) => {
+                once!(error = %e, size, "readback buffers: none could be made for a texture the card writes and the CPU reads (said once)");
+                return None;
+            }
         };
-        let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a read-back buffer.
-        let made = unsafe {
-            host.device.par_made(2).CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                None,
-                &mut buffer,
-            )
-        };
-        if let Err(e) = made {
-            once!(error = %e, size, "readback buffers: none could be made for a texture the card writes and the CPU reads (said once)");
-            return None;
-        }
-        let buffer = buffer?;
-        crate::hostmem::committed(crate::hostmem::Pool::ReadBack, &heap, &buffer);
         let mut data = std::ptr::null_mut();
         // SAFETY: our read-back buffer; mapped for its life, so the whole
         // range may be read at any time.
@@ -182,7 +163,7 @@ fn release(block: Block) {
 /// A texture's buffer.
 pub(crate) struct Kept {
     case: Case,
-    buffer: ID3D12Resource,
+    buffer: crate::res::Res,
     data: usize,
     size: u64,
     /// The host texture's subresource 0 in the buffer, at offset 0.
@@ -286,7 +267,7 @@ fn add(i: usize, n: u64) {
 
 // ----- A texture's buffer -----
 
-/// The texture `resource` (its `ID3D12Resource`, ours) is read by the
+/// The texture `resource` (its `crate::res::Res`, ours) is read by the
 /// title's CPU for `case`: the address of its buffer, made at the first
 /// ask (the row pitch and rows of the host texture's one level in a copy).
 /// `Err` says why there is none: the texture is no resource of ours,
@@ -313,7 +294,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         return Err("the resource object is no texture, or one at a handle");
     };
     const DEPTH: u32 = 0x2;
-    if desc.flags() & DEPTH != 0 || desc.samples() > 1 {
+    if desc.flags & DEPTH != 0 || desc.sample_count > 1 {
         return Err("a depth or multisampled texture");
     }
     // A host copy made before the ask may hold a write sent before it.
@@ -322,8 +303,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         return Err("no host copy of the texture");
     };
     let host = crate::host::host().ok_or("no host")?;
-    // SAFETY: a live texture.
-    let d = unsafe { copy.texture.GetDesc() };
+    let d = copy.texture.d3d();
     let parts = u32::from(d.MipLevels).max(1)
         * if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
     if parts > 1 {
@@ -342,7 +322,7 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     // SAFETY: outputs for one subresource.
     unsafe {
         host.device.GetCopyableFootprints(
-            &d,
+            d,
             0,
             1,
             0,
@@ -530,8 +510,8 @@ pub fn card_written(resource: usize) -> bool {
         return false;
     };
     const DEPTH: u32 = 0x2;
-    desc.flags() & DEPTH == 0
-        && desc.samples() <= 1
+    desc.flags & DEPTH == 0
+        && desc.sample_count <= 1
         && (!crate::resource::title_fills(this) || crate::resource::host_wrote(this))
         && crate::resource::host_copy(this).is_some()
 }
@@ -544,8 +524,7 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
     let this = resource as crate::object::This;
     let copy = crate::resource::host_copy(this).ok_or("no host copy of the texture")?;
     let host = crate::host::host().ok_or("no host")?;
-    // SAFETY: a live texture.
-    let d = unsafe { copy.texture.GetDesc() };
+    let d = copy.texture.d3d();
     let mips = u32::from(d.MipLevels).max(1);
     let subresource =
         if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { level } else { level + slice * mips };
@@ -553,7 +532,7 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
     let mut rows = 0u32;
     // SAFETY: outputs for one subresource.
     unsafe {
-        host.device.GetCopyableFootprints(&d, subresource, 1, 0, Some(&raw mut footprint), Some(&raw mut rows), None, None)
+        host.device.GetCopyableFootprints(d, subresource, 1, 0, Some(&raw mut footprint), Some(&raw mut rows), None, None)
     };
     if footprint.Footprint.RowPitch == 0 || rows == 0 {
         return Err("no copyable footprint of the item's level");

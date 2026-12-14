@@ -37,7 +37,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use larp_d3d::{ID3D12GraphicsCommandList, ID3D12Resource};
+use larp_d3d::{ID3D12GraphicsCommandList};
 use larp_d3d::{DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
 
 use crate::ffx::{self, Header, OK, Resource};
@@ -232,12 +232,12 @@ impl Drop for Context {
 pub(crate) struct Frame<'a> {
     /// Our copies of the frame's depth and motion vectors, in the state of
     /// a shader's read outside the pixel stage.
-    pub depth: &'a ID3D12Resource,
-    pub vectors: &'a ID3D12Resource,
+    pub depth: &'a crate::res::Res,
+    pub vectors: &'a crate::res::Res,
     /// The title's picture, in the same state; and the generated one's
     /// texture, in the state of unordered access. Each is left as it was.
-    pub picture: &'a ID3D12Resource,
-    pub output: &'a ID3D12Resource,
+    pub picture: &'a crate::res::Res,
+    pub output: &'a crate::res::Res,
     pub size: [u32; 2],
     pub format: DXGI_FORMAT,
     pub render: [u32; 2],
@@ -257,7 +257,7 @@ pub(crate) struct Frame<'a> {
     pub forward: [f32; 3],
     /// The colour without the interface (`crate::hudless`), read by the
     /// configuration; none: the input stays empty.
-    pub hudless: Option<&'a ID3D12Resource>,
+    pub hudless: Option<&'a crate::res::Res>,
 }
 
 impl Context {

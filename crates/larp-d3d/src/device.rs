@@ -421,13 +421,6 @@ fn plane_texel(
 }
 
 /// The planes of a format (2 for depth with stencil).
-pub(crate) fn plane_count(format: DXGI_FORMAT) -> u32 {
-    match format.0 {
-        19..=22 | 44..=47 => 2,
-        _ => 1,
-    }
-}
-
 impl ID3D12Device {
     /// The `larp-vk` device.
     pub fn vk(&self) -> &Arc<larp_vk::Device> {
@@ -621,7 +614,7 @@ impl ID3D12Device {
                 |f: D3D12_FEATURE_DATA_FORMAT_INFO| {
                     D3D12_FEATURE_DATA_FORMAT_INFO {
                         Format: f.Format,
-                        PlaneCount: plane_count(f.Format) as u8,
+                        PlaneCount: larp_vk::format::plane_count(f.Format.0 as u32) as u8,
                     }
                 }
             ),
@@ -828,27 +821,12 @@ impl ID3D12Device {
         let mut size = 0u64;
         let mut alignment = 0u64;
         for d in descs {
-            let (bytes, align) = if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-                (d.Width.next_multiple_of(65536), 65536)
-            } else {
-                match resource::image_desc(&self.0.vk, d) {
-                    Ok(image) => {
-                        let (bytes, vk_align) = larp_vk::Image::allocation(&self.0.vk, &image);
-                        let align = if d.Alignment == 4096 && vk_align <= 4096 && bytes <= 65536 {
-                            4096
-                        } else {
-                            vk_align.max(65536)
-                        };
-                        (bytes.next_multiple_of(align), align)
-                    }
-                    // D3D12's answer to a description it refuses
-                    Err(_) => {
-                        return D3D12_RESOURCE_ALLOCATION_INFO {
-                            SizeInBytes: u64::MAX,
-                            Alignment: 0,
-                        };
-                    }
-                }
+            // (D3D12's answer to a description it refuses)
+            let Some((bytes, align)) = resource::vk_desc(d).allocation(&self.0.vk) else {
+                return D3D12_RESOURCE_ALLOCATION_INFO {
+                    SizeInBytes: u64::MAX,
+                    Alignment: 0,
+                };
             };
             size = size.next_multiple_of(align) + bytes;
             alignment = alignment.max(align);

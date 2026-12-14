@@ -8,8 +8,6 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use larp_vk::vk;
-
 use crate::com::*;
 use crate::device::Device;
 use crate::own::*;
@@ -68,7 +66,6 @@ pub use larp_vk::Memory;
 pub struct Resource {
     common: Common,
     pub(crate) device: Arc<Device>,
-    pub(crate) desc: D3D12_RESOURCE_DESC1,
     pub(crate) heap_properties: D3D12_HEAP_PROPERTIES,
     pub(crate) heap_flags: D3D12_HEAP_FLAGS,
     pub native: Arc<larp_vk::Resource>,
@@ -99,8 +96,38 @@ impl Resource {
     }
 
     pub(crate) fn desc0(&self) -> D3D12_RESOURCE_DESC {
-        let d = &self.desc;
+        let d = &self.native.desc;
         D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION(d.dimension as i32),
+            Alignment: d.alignment,
+            Width: d.width,
+            Height: d.height,
+            DepthOrArraySize: d.depth_or_array_size,
+            MipLevels: d.mip_levels,
+            Format: DXGI_FORMAT(d.format as i32),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: d.sample_count,
+                Quality: d.sample_quality,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT(d.layout as i32),
+            Flags: D3D12_RESOURCE_FLAGS(d.flags as i32),
+        }
+    }
+
+    /// Mip levels and array layers (1 for a 3D texture), as D3D12 counts subresources.
+    pub(crate) fn mips_layers(&self) -> (u32, u32) {
+        self.native.desc.mips_layers()
+    }
+}
+
+impl ID3D12Resource {
+    pub unsafe fn GetDesc(&self) -> D3D12_RESOURCE_DESC {
+        self.0.desc0()
+    }
+
+    pub unsafe fn GetDesc1(&self) -> D3D12_RESOURCE_DESC1 {
+        let d = self.0.desc0();
+        D3D12_RESOURCE_DESC1 {
             Dimension: d.Dimension,
             Alignment: d.Alignment,
             Width: d.Width,
@@ -111,28 +138,8 @@ impl Resource {
             SampleDesc: d.SampleDesc,
             Layout: d.Layout,
             Flags: d.Flags,
+            ..Default::default()
         }
-    }
-
-    /// Mip levels and array layers (1 for a 3D texture), as D3D12 counts subresources.
-    pub(crate) fn mips_layers(&self) -> (u32, u32) {
-        let mips = u32::from(self.desc.MipLevels).max(1);
-        let layers = if self.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-            1
-        } else {
-            u32::from(self.desc.DepthOrArraySize).max(1)
-        };
-        (mips, layers)
-    }
-}
-
-impl ID3D12Resource {
-    pub unsafe fn GetDesc(&self) -> D3D12_RESOURCE_DESC {
-        self.0.desc0()
-    }
-
-    pub unsafe fn GetDesc1(&self) -> D3D12_RESOURCE_DESC1 {
-        self.0.desc
     }
 
     pub unsafe fn GetGPUVirtualAddress(&self) -> u64 {
@@ -252,61 +259,21 @@ pub(crate) fn heap_properties(kind: larp_vk::HeapKind) -> D3D12_HEAP_PROPERTIES 
     }
 }
 
-/// A texture's description as `larp-vk`'s.
-pub(crate) fn image_desc(
-    device: &larp_vk::Device,
-    d: &D3D12_RESOURCE_DESC1,
-) -> Result<larp_vk::ImageDesc> {
-    let dim = match d.Dimension {
-        D3D12_RESOURCE_DIMENSION_TEXTURE1D => vk::ImageType::TYPE_1D,
-        D3D12_RESOURCE_DIMENSION_TEXTURE2D => vk::ImageType::TYPE_2D,
-        D3D12_RESOURCE_DIMENSION_TEXTURE3D => vk::ImageType::TYPE_3D,
-        _ => return Err(invalid(format!("a texture of dimension {}", d.Dimension.0))),
-    };
-    let flags = d.Flags;
-    let depth_stencil = flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
-    let dxgi = d.Format.0 as u32;
-    let format = if depth_stencil {
-        larp_vk::format::depth(device, dxgi)
-    } else {
-        larp_vk::format::resource(dxgi)
+/// A description as `larp-vk`'s.
+pub(crate) fn vk_desc(d: &D3D12_RESOURCE_DESC1) -> larp_vk::ResourceDesc {
+    larp_vk::ResourceDesc {
+        dimension: d.Dimension.0 as u32,
+        alignment: d.Alignment,
+        width: d.Width,
+        height: d.Height,
+        depth_or_array_size: d.DepthOrArraySize,
+        mip_levels: d.MipLevels,
+        format: d.Format.0 as u32,
+        sample_count: d.SampleDesc.Count,
+        sample_quality: d.SampleDesc.Quality,
+        layout: d.Layout.0 as u32,
+        flags: d.Flags.0 as u32,
     }
-    .ok_or_else(|| invalid(format!("a texture of DXGI format {dxgi}")))?;
-    let samples = match d.SampleDesc.Count {
-        0 | 1 => vk::SampleCountFlags::TYPE_1,
-        2 => vk::SampleCountFlags::TYPE_2,
-        4 => vk::SampleCountFlags::TYPE_4,
-        8 => vk::SampleCountFlags::TYPE_8,
-        16 => vk::SampleCountFlags::TYPE_16,
-        n => return Err(invalid(format!("{n} samples"))),
-    };
-    let mips = if d.MipLevels == 0 {
-        // every level down to 1x1
-        let largest = d
-            .Width
-            .max(u64::from(d.Height))
-            .max(if dim == vk::ImageType::TYPE_3D {
-                u64::from(d.DepthOrArraySize)
-            } else {
-                1
-            });
-        64 - largest.leading_zeros()
-    } else {
-        u32::from(d.MipLevels)
-    };
-    Ok(larp_vk::ImageDesc {
-        dim,
-        format,
-        width: d.Width as u32,
-        height: d.Height.max(1),
-        depth_or_layers: u32::from(d.DepthOrArraySize).max(1),
-        mips,
-        samples,
-        render_target: flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
-        depth_stencil,
-        unordered_access: flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
-        shader_resource: !flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE),
-    })
 }
 
 /// A resource of `desc` made at `place`.
@@ -316,8 +283,6 @@ pub(crate) fn make(
     place: Place<'_>,
 ) -> Result<Arc<Resource>> {
     device.alive()?;
-    let vkd = &device.vk;
-    let mut desc = *desc;
     let (heap, heap_properties, heap_flags) = match &place {
         Place::Committed(p, f) => (None, **p, *f),
         Place::Placed(h, _) => (Some((*h).clone()), h.0.desc.Properties, h.0.desc.Flags),
@@ -327,50 +292,19 @@ pub(crate) fn make(
             D3D12_HEAP_FLAG_NONE,
         ),
     };
-    let memory = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-        let size = desc.Width.max(1);
-        let b = match place {
-            Place::Committed(p, _) => larp_vk::Buffer::committed(vkd, heap_kind(p), size),
-            Place::Placed(h, offset) => larp_vk::Buffer::placed(&h.0.vk, offset, size),
-            Place::Reserved => larp_vk::Buffer::reserved(vkd, size),
-            Place::Pooled(..) => return Err(invalid("a pooled buffer (pools hold textures)")),
-        }
-        .map_err(vk)?;
-        desc.Alignment = desc.Alignment.max(65536);
-        Memory::Buffer(b)
-    } else {
-        let image = image_desc(vkd, &desc)?;
-        if desc.MipLevels == 0 {
-            desc.MipLevels = image.mips as u16;
-        }
-        let memory = match place {
-            Place::Committed(..) => larp_vk::Image::committed(vkd, image).map(Memory::Image),
-            Place::Placed(h, offset) => {
-                larp_vk::Image::placed(&h.0.vk, offset, image).map(Memory::Image)
-            }
-            Place::Pooled(grow, done) => device.textures().texture(image, grow).map(|(p, how)| {
-                done.set(Some(how));
-                Memory::Pooled(p)
-            }),
-            Place::Reserved => {
-                return Err(invalid(
-                    "reserved textures are not made (only reserved buffers)",
-                ));
-            }
-        }
-        .map_err(vk)?;
-        if desc.Alignment == 0 {
-            desc.Alignment = 65536;
-        }
-        memory
+    let d = vk_desc(desc);
+    let place = match place {
+        Place::Committed(p, _) => larp_vk::Place::Committed(heap_kind(p)),
+        Place::Placed(h, offset) => larp_vk::Place::Placed(&h.0.vk, offset),
+        Place::Reserved => larp_vk::Place::Reserved,
+        Place::Pooled(grow, done) => larp_vk::Place::Pooled(device.textures(), grow, done),
     };
     Ok(Arc::new(Resource {
         common: Common::default(),
         device: device.clone(),
-        desc,
         heap_properties,
         heap_flags,
-        native: larp_vk::Resource::new(vkd, memory),
+        native: larp_vk::Resource::made(&device.vk, &d, place).map_err(vk)?,
         _heap: heap,
     }))
 }

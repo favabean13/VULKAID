@@ -58,7 +58,7 @@ pub(crate) struct Readback {
     #[cfg(feature = "diagnostics")]
     copy: Mutex<Weak<Shadow>>,
     /// Read-back buffers with the submission that last used each.
-    buffers: Mutex<Vec<(ID3D12Resource, u64)>>,
+    buffers: Mutex<Vec<(crate::res::Res, u64)>>,
     /// The frames the copies in the air were sent in, oldest first.
     in_air: Mutex<VecDeque<u64>>,
     /// The frame the last landed copy was sent in, plus one (0: none).
@@ -110,7 +110,7 @@ impl Readback {
 
     /// A read-back buffer of its size that no submission in the air uses,
     /// noted as used by `number`.
-    fn buffer(&self, host: &Host, number: u64) -> Option<ID3D12Resource> {
+    fn buffer(&self, host: &Host, number: u64) -> Option<crate::res::Res> {
         const MOST: usize = 4;
         let finished = crate::host::finished();
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
@@ -119,7 +119,7 @@ impl Readback {
             return Some(b.0.clone());
         }
         let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, self.len as u64)?;
-        crate::host::name(&buffer, || format!("readback object {:#x}+{:#x}, copied back", self.start, self.len));
+        crate::host::name_res(&buffer, || format!("readback object {:#x}+{:#x}, copied back", self.start, self.len));
         add(BUFFERS, 1);
         add(BUFFER_BYTES, self.len as u64);
         if buffers.len() < MOST {
@@ -302,7 +302,7 @@ pub(crate) fn released(start: usize) -> bool {
 pub(super) struct Span {
     rb: Arc<Readback>,
     shadow: Arc<Shadow>,
-    buffer: ID3D12Resource,
+    buffer: crate::res::Res,
     /// The range copied, as offsets in the object.
     from: usize,
     to: usize,
@@ -317,7 +317,7 @@ pub(crate) struct Back {
     rb: Arc<Readback>,
     /// Holds the card buffer until the copy has run.
     _shadow: Arc<Shadow>,
-    buffer: ID3D12Resource,
+    buffer: crate::res::Res,
     from: usize,
     to: usize,
     /// The frame it was sent in.

@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 
-use larp_d3d::{CreateDXGIFactory1, ID3D12Resource, IDXGIFactory1};
+use larp_d3d::{CreateDXGIFactory1, IDXGIFactory1};
 use larp_vk::vk::{self, Handle};
 
 const INTERPOSER: &str = "sl.interposer.dll";
@@ -573,8 +573,8 @@ pub(crate) fn reflex_marker(kind: u32, frame: u64) -> i32 {
 /// What a frame gives frame generation: our copies of its depth and motion
 /// vectors and what its upscaler dispatch said.
 pub(crate) struct Frame<'a> {
-    pub depth: &'a ID3D12Resource,
-    pub vectors: &'a ID3D12Resource,
+    pub depth: &'a crate::res::Res,
+    pub vectors: &'a crate::res::Res,
     pub render: [u32; 2],
     pub vectors_size: [u32; 2],
     /// FidelityFX's: multiplies the motion vectors into render pixels.
@@ -593,7 +593,7 @@ pub(crate) struct Frame<'a> {
     pub camera: Option<Camera>,
     /// The frame's colour without the interface, at the back buffer's size,
     /// in the state given; tagged where there is one.
-    pub hudless: Option<(&'a ID3D12Resource, u32)>,
+    pub hudless: Option<(&'a crate::res::Res, u32)>,
 }
 
 /// The title's camera as Streamline takes it (row vectors, its layout):
@@ -723,13 +723,13 @@ fn constants(f: &Frame) -> abi::Constants {
 /// The images tagged and a view of each (Streamline takes both), kept while Streamline's work at a
 /// present may still read them: the newest [`VIEWS_KEPT`]. Each holds its resource, so that no
 /// image made later takes a freed one's handle while its view is here.
-static VIEWS: Mutex<Vec<(vk::Image, larp_vk::ImageView, ID3D12Resource)>> = Mutex::new(Vec::new());
+static VIEWS: Mutex<Vec<(vk::Image, larp_vk::ImageView, crate::res::Res)>> = Mutex::new(Vec::new());
 const VIEWS_KEPT: usize = 24;
 
 /// A texture as Streamline tags it on Vulkan: the image, a view of it, its description and
 /// layout (`GENERAL`, which every image of the host is in).
-fn image(r: &ID3D12Resource) -> Option<abi::Resource> {
-    let t = r.vk_texture()?;
+fn image(r: &crate::res::Res) -> Option<abi::Resource> {
+    let t = r.texture()?;
     let raw = t.image();
     let view = {
         let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());

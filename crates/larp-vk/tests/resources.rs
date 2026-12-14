@@ -3,19 +3,16 @@
 
 mod common;
 
-use larp_vk::{Buffer, HeapKind, Image, ImageDesc, Memory, Resource, vk};
+use larp_vk::{HeapKind, Place, Resource, ResourceDesc};
 
 #[test]
 fn a_buffer_is_found_by_any_address_in_it_while_it_lives() {
     let Some(d) = common::device() else { return };
-    let a = Resource::new(
-        &d,
-        Memory::Buffer(Buffer::committed(&d, HeapKind::Default, 4096).unwrap()),
-    );
-    let b = Resource::new(
-        &d,
-        Memory::Buffer(Buffer::committed(&d, HeapKind::Default, 256).unwrap()),
-    );
+    let buffer = |size| {
+        let desc = ResourceDesc::buffer(size, 0);
+        Resource::made(&d, &desc, Place::Committed(HeapKind::Default)).unwrap()
+    };
+    let (a, b) = (buffer(4096), buffer(256));
     for (r, size) in [(&a, 4096), (&b, 256)] {
         let (found, offset) = d.buffer_at(r.address).expect("its first byte");
         assert!(std::sync::Arc::ptr_eq(&found, r));
@@ -36,20 +33,18 @@ fn a_buffer_is_found_by_any_address_in_it_while_it_lives() {
 fn a_new_texture_is_listed_once() {
     let Some(d) = common::device() else { return };
     let _ = d.take_new_textures();
-    let desc = ImageDesc {
-        dim: vk::ImageType::TYPE_2D,
-        format: vk::Format::R8G8B8A8_UNORM,
+    let desc = ResourceDesc {
+        dimension: 3, // 2D
         width: 4,
         height: 4,
-        depth_or_layers: 1,
-        mips: 1,
-        samples: vk::SampleCountFlags::TYPE_1,
-        render_target: false,
-        depth_stencil: false,
-        unordered_access: false,
-        shader_resource: true,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 28, // R8G8B8A8_UNORM
+        sample_count: 1,
+        ..ResourceDesc::default()
     };
-    let t = Resource::new(&d, Memory::Image(Image::committed(&d, desc).unwrap()));
+    let t = Resource::made(&d, &desc, Place::Committed(HeapKind::Default)).unwrap();
+    assert_eq!(t.desc.alignment, 65536);
     assert!(d.has_new_textures());
     let taken = d.take_new_textures();
     assert_eq!(taken.len(), 1);

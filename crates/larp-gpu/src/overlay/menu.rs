@@ -77,7 +77,7 @@ const FRAMES: u32 = 16;
 pub(crate) fn record(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
-    back: &ID3D12Resource,
+    back: &crate::res::Res,
     format: DXGI_FORMAT,
     width: u32,
     height: u32,
@@ -120,7 +120,7 @@ pub(crate) fn record(
         tracing::info!(width, height, ?format, "overlay: the ImGui menu's first frame: recording it");
     }
     to(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    let drawn = back.vk_texture().map(|texture| {
+    let drawn = back.texture().map(|texture| {
         let view = larp_vk::ImageView::whole(texture, 0, larp_vk::ViewUse::Target)?;
         list.with_vk(|l| {
             let drawn = ui.record(renderer, l, &view);

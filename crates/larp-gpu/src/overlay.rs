@@ -641,7 +641,7 @@ mod copy {
     /// on with the lists that copy from it.
     struct Drawn {
         output: (u32, u32, i32),
-        buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        buffer: Option<(crate::res::Res, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
         number: u64,
         /// How far the picture stands in from the output's edges (the
         /// corner's panel).
@@ -693,11 +693,11 @@ mod copy {
     pub(crate) fn record(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
-        back: &ID3D12Resource,
+        back: &crate::res::Res,
         format: DXGI_FORMAT,
         width: u32,
         height: u32,
-    ) -> Option<Vec<ID3D12Resource>> {
+    ) -> Option<Vec<crate::res::Res>> {
         let texel = texel(format)?;
         if super::on_thread() {
             let packed = u64::from(width & 0xFFFF) | u64::from(height & 0xFFFF) << 16 | (format.0 as u32 as u64) << 32;
@@ -705,7 +705,7 @@ mod copy {
                 super::wake_drawer();
             }
         }
-        let mut buffers: Vec<ID3D12Resource> = PLACES
+        let mut buffers: Vec<crate::res::Res> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
             // `LARP_MENU=imgui`: the corner's panel is drawn in the menu's style instead (`menu`).
@@ -727,7 +727,7 @@ mod copy {
         height: u32,
         place: Place,
         drawn: u64,
-    ) -> Option<(u64, (ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT), u32)> {
+    ) -> Option<(u64, (crate::res::Res, D3D12_PLACED_SUBRESOURCE_FOOTPRINT), u32)> {
         let look_of = |panel: &Panel| match place {
             Place::Middle => {
                 let s = scale(panel, width, height);
@@ -791,13 +791,13 @@ mod copy {
     fn record_one(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
-        back: &ID3D12Resource,
+        back: &crate::res::Res,
         format: DXGI_FORMAT,
         texel: Texel,
         width: u32,
         height: u32,
         place: Place,
-    ) -> Option<ID3D12Resource> {
+    ) -> Option<crate::res::Res> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let output = (width, height, format.0);
         if drawn.as_ref().is_some_and(|d| d.output != output) {

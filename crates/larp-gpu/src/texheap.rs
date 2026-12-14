@@ -8,9 +8,8 @@
 //! its long frames. A texture placed in a heap that
 //! is there already asks the kernel for nothing.
 //!
-//! The heaps and their pieces are the device's pools
-//! (`ID3D12Device::CreatePooledTexture`, over `larp_vk::TextureHeaps`, which
-//! does what D3D12 Memory Allocator's pools did for this module on D3D12):
+//! The heaps and their pieces are pools of this module's (`larp_vk::TextureHeaps`,
+//! which does what D3D12 Memory Allocator's pools did for this module on D3D12):
 //! heaps of [`BLOCK`] bytes, small textures apart from the others, and a
 //! piece taken back when the host texture placed in it goes.
 //!
@@ -36,36 +35,31 @@
 
 use std::sync::OnceLock;
 
-use larp_d3d::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Device, ID3D12Resource};
-
 /// The size of a heap of the pools': textures of up to this are cut from
 /// such heaps.
-pub(crate) const BLOCK: u64 = larp_d3d::POOL_BLOCK;
+pub(crate) const BLOCK: u64 = 64 << 20;
 
-/// The device whose pools hold the textures, for the counts.
-static DEVICE: OnceLock<ID3D12Device> = OnceLock::new();
+/// The pools, made with the first texture.
+static HEAPS: OnceLock<larp_vk::TextureHeaps> = OnceLock::new();
 
-/// A host texture of `desc` (the host's layout), placed in a piece of a
-/// heap of the pools (module comment: whether one may be made for it).
-/// `None`, said once, if the host refuses it. (Textures start in every
-/// state on Vulkan: `_state` is not needed.)
+/// A host texture of `desc`, placed in a piece of a heap of the pools (module comment: whether
+/// one may be made for it). `None`, said once, if the host refuses it.
 #[track_caller]
-pub(crate) fn texture(
-    host: &crate::host::Host,
-    desc: *const D3D12_RESOURCE_DESC,
-    _state: D3D12_RESOURCE_STATES,
-) -> Option<ID3D12Resource> {
-    if DEVICE.get().is_none() {
-        let _ = DEVICE.set(host.device.clone());
+pub(crate) fn texture(host: &crate::host::Host, desc: &larp_vk::ResourceDesc) -> Option<crate::res::Res> {
+    let device = host.device.vk();
+    let heaps = HEAPS.get_or_init(|| {
         tracing::info!(
             "placed textures: host textures cut from pooled heaps of {} MB, a heap made while the card's budget allows",
             BLOCK >> 20
         );
-    }
+        larp_vk::TextureHeaps::new(device, BLOCK)
+    });
     let grow = crate::cardmem::may_grow(BLOCK);
-    // SAFETY: `desc` is a whole description the caller holds.
-    let (texture, placed) = match unsafe { host.device.CreatePooledTexture(desc, grow) } {
-        Ok(made) => made,
+    let done = std::cell::Cell::new(None);
+    let made = larp_vk::Resource::made(device, desc, larp_vk::Place::Pooled(heaps, grow, &done));
+    let (texture, placed) = match made.map(|t| (t, done.get())) {
+        Ok((t, Some(placed))) => (t, placed),
+        Ok((_, None)) => return None,
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
@@ -96,7 +90,7 @@ pub(crate) fn texture(
 /// when it is empty, so letting textures go lowers the second figure and,
 /// as a rule, not the card's memory in use.
 pub(crate) fn bytes() -> Option<[u64; 2]> {
-    let b = DEVICE.get()?.pooled_bytes()?;
+    let b = HEAPS.get()?.bytes();
     Some([b.all, b.taken])
 }
 
@@ -104,6 +98,6 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
 /// heaps (the rest are heaps of one texture); `None` before the first
 /// texture.
 pub(crate) fn blocks() -> Option<[u64; 3]> {
-    let b = DEVICE.get()?.pooled_bytes()?;
+    let b = HEAPS.get()?.bytes();
     Some([b.blocks, b.block_bytes, b.all])
 }

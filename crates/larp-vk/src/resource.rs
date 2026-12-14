@@ -10,7 +10,161 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
-use crate::{Buffer, Device, Image, Level, PlacedImage, Result, Structure, Texture};
+use ash::vk;
+
+use crate::{
+    Buffer, Device, Error, Heap, HeapKind, Image, ImageDesc, Level, PlacedImage, Placement, Result,
+    Structure, Texture, TextureHeaps,
+};
+
+/// `D3D12_RESOURCE_DIMENSION_BUFFER`, `_TEXTURE1D`, `_TEXTURE2D`, `_TEXTURE3D`.
+pub(crate) const DIMENSION_BUFFER: u32 = 1;
+pub(crate) const DIMENSION_1D: u32 = 2;
+pub(crate) const DIMENSION_2D: u32 = 3;
+pub(crate) const DIMENSION_3D: u32 = 4;
+/// `D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET`, `_ALLOW_DEPTH_STENCIL`,
+/// `_ALLOW_UNORDERED_ACCESS`, `_DENY_SHADER_RESOURCE`.
+pub(crate) const ALLOW_RENDER_TARGET: u32 = 1;
+pub(crate) const ALLOW_DEPTH_STENCIL: u32 = 2;
+pub(crate) const ALLOW_UNORDERED_ACCESS: u32 = 4;
+pub(crate) const DENY_SHADER_RESOURCE: u32 = 8;
+
+/// What D3D12 says of a resource: `D3D12_RESOURCE_DESC`, field for field and laid out as it
+/// (callers read it as theirs), kept with the Vulkan memory it was made as.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResourceDesc {
+    pub dimension: u32,
+    pub alignment: u64,
+    pub width: u64,
+    pub height: u32,
+    pub depth_or_array_size: u16,
+    pub mip_levels: u16,
+    /// A DXGI format.
+    pub format: u32,
+    pub sample_count: u32,
+    pub sample_quality: u32,
+    pub layout: u32,
+    pub flags: u32,
+}
+
+impl ResourceDesc {
+    /// A buffer of `width` bytes.
+    pub fn buffer(width: u64, flags: u32) -> Self {
+        Self {
+            dimension: DIMENSION_BUFFER,
+            width,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            sample_count: 1,
+            layout: 1, // ROW_MAJOR
+            flags,
+            ..Self::default()
+        }
+    }
+
+    /// Mip levels and array layers (1 for a 3D texture), as D3D12 counts subresources.
+    pub fn mips_layers(&self) -> (u32, u32) {
+        let mips = u32::from(self.mip_levels).max(1);
+        let layers = match self.dimension {
+            DIMENSION_3D => 1,
+            _ => u32::from(self.depth_or_array_size).max(1),
+        };
+        (mips, layers)
+    }
+
+    /// The bytes and alignment it takes in a heap, as D3D12 reports them; `None` for a
+    /// description that makes no texture.
+    pub fn allocation(&self, device: &Device) -> Option<(u64, u64)> {
+        if self.dimension == DIMENSION_BUFFER {
+            return Some((self.width.next_multiple_of(65536), 65536));
+        }
+        let (bytes, align) = Image::allocation(device, &self.image(device).ok()?);
+        let align = if self.alignment == 4096 && align <= 4096 && bytes <= 65536 {
+            4096
+        } else {
+            align.max(65536)
+        };
+        Some((bytes.next_multiple_of(align), align))
+    }
+
+    /// A texture's description as Vulkan's.
+    pub fn image(&self, device: &Device) -> Result<ImageDesc> {
+        let bad = |what: String| Err(Error::Other(what));
+        let dim = match self.dimension {
+            DIMENSION_1D => vk::ImageType::TYPE_1D,
+            DIMENSION_2D => vk::ImageType::TYPE_2D,
+            DIMENSION_3D => vk::ImageType::TYPE_3D,
+            d => return bad(format!("a texture of dimension {d}")),
+        };
+        let depth_stencil = self.flags & ALLOW_DEPTH_STENCIL != 0;
+        let format = if depth_stencil {
+            crate::format::depth(device, self.format)
+        } else {
+            crate::format::resource(self.format)
+        };
+        let Some(format) = format else {
+            return bad(format!("a texture of DXGI format {}", self.format));
+        };
+        let samples = match self.sample_count {
+            0 | 1 => vk::SampleCountFlags::TYPE_1,
+            2 => vk::SampleCountFlags::TYPE_2,
+            4 => vk::SampleCountFlags::TYPE_4,
+            8 => vk::SampleCountFlags::TYPE_8,
+            16 => vk::SampleCountFlags::TYPE_16,
+            n => return bad(format!("{n} samples")),
+        };
+        let mips = match self.mip_levels {
+            // every level down to 1x1
+            0 => {
+                let deep = match dim {
+                    vk::ImageType::TYPE_3D => u64::from(self.depth_or_array_size),
+                    _ => 1,
+                };
+                64 - self
+                    .width
+                    .max(u64::from(self.height))
+                    .max(deep)
+                    .leading_zeros()
+            }
+            n => u32::from(n),
+        };
+        Ok(ImageDesc {
+            dim,
+            format,
+            width: self.width as u32,
+            height: self.height.max(1),
+            depth_or_layers: u32::from(self.depth_or_array_size).max(1),
+            mips,
+            samples,
+            render_target: self.flags & ALLOW_RENDER_TARGET != 0,
+            depth_stencil,
+            unordered_access: self.flags & ALLOW_UNORDERED_ACCESS != 0,
+            shader_resource: self.flags & DENY_SHADER_RESOURCE == 0,
+        })
+    }
+}
+
+/// What a resource's maker keeps with it ([`Resource::keep`]).
+pub type Keepsake = Box<dyn Send + Sync>;
+
+/// Where a resource's memory comes from.
+pub enum Place<'a> {
+    /// Memory of its own, of a heap of this kind.
+    Committed(HeapKind),
+    /// At an offset in a heap.
+    Placed(&'a Arc<Heap>, u64),
+    /// Tiles mapped later (buffers only: `crate::sparse`).
+    Reserved,
+    /// In pooled heaps (textures only), with leave to make a heap for it; how it was placed
+    /// is put in the cell.
+    Pooled(
+        &'a TextureHeaps,
+        bool,
+        &'a std::cell::Cell<Option<Placement>>,
+    ),
+}
 
 /// What a resource is on Vulkan.
 pub enum Memory {
@@ -25,6 +179,8 @@ pub enum Memory {
 /// texture) for as long as it lives.
 pub struct Resource {
     pub memory: Memory,
+    /// What D3D12 says of it.
+    pub desc: ResourceDesc,
     /// A buffer's address (0 for a texture).
     pub address: u64,
     /// Its key among the device's addresses.
@@ -36,24 +192,96 @@ pub struct Resource {
     pub(crate) views: Mutex<HashMap<crate::slot::ViewKey, crate::Kept>>,
     /// The buffer views `views` may hold before those no slot holds are retired.
     pub(crate) retire_at: AtomicUsize,
+    /// What its maker keeps with it by key, dropped when it goes ([`Resource::keep`]).
+    keepsakes: Mutex<Vec<(&'static str, Keepsake)>>,
 }
 
 impl Resource {
     /// `memory` as a resource of `device`: a buffer joins the device's address map, a texture
     /// its new textures.
-    pub fn new(device: &Arc<Device>, memory: Memory) -> Arc<Self> {
+    /// A resource of `desc` made at `place`. A buffer's alignment is 64 KiB at least, a
+    /// texture's 64 KiB unless given, and a texture of 0 mips has its full chain.
+    pub fn made(device: &Arc<Device>, desc: &ResourceDesc, place: Place<'_>) -> Result<Arc<Self>> {
+        let mut desc = *desc;
+        let memory = if desc.dimension == DIMENSION_BUFFER {
+            let size = desc.width.max(1);
+            desc.alignment = desc.alignment.max(65536);
+            Memory::Buffer(match place {
+                Place::Committed(kind) => Buffer::committed(device, kind, size),
+                Place::Placed(h, offset) => Buffer::placed(h, offset, size),
+                Place::Reserved => Buffer::reserved(device, size),
+                Place::Pooled(..) => {
+                    return Err(Error::Other("a pooled buffer (pools hold textures)".into()));
+                }
+            }?)
+        } else {
+            let image = desc.image(device)?;
+            desc.mip_levels = image.mips as u16;
+            if desc.alignment == 0 {
+                desc.alignment = 65536;
+            }
+            match place {
+                Place::Committed(_) => Memory::Image(Image::committed(device, image)?),
+                Place::Placed(h, offset) => Memory::Image(Image::placed(h, offset, image)?),
+                Place::Pooled(heaps, grow, done) => {
+                    let (p, how) = heaps.texture(image, grow)?;
+                    done.set(Some(how));
+                    Memory::Pooled(p)
+                }
+                Place::Reserved => {
+                    return Err(Error::Other(
+                        "reserved textures are not made (only reserved buffers)".into(),
+                    ));
+                }
+            }
+        };
+        Ok(Self::new(device, memory, desc))
+    }
+
+    /// Keeps `thing` under `key` until the resource goes (D3D12's private data): an account
+    /// of its memory, the piece of a heap it lies in, a note said when it goes. What was kept
+    /// under `key` before goes now.
+    pub fn keep(&self, key: &'static str, thing: Keepsake) {
+        let mut kept = self.keepsakes.lock().unwrap_or_else(|e| e.into_inner());
+        let old = match kept.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, t)) => Some(std::mem::replace(t, thing)),
+            None => {
+                kept.push((key, thing));
+                None
+            }
+        };
+        drop(kept);
+        drop(old);
+    }
+
+    /// The bytes and alignment it takes in a heap, as D3D12 reports them.
+    pub fn allocation(&self) -> (u64, u64) {
+        self.desc.allocation(&self.device).unwrap_or_default()
+    }
+
+    /// The kind of heap its memory is in.
+    pub fn kind(&self) -> HeapKind {
+        match &self.memory {
+            Memory::Buffer(b) => b.heap.as_ref().map_or(HeapKind::Default, |h| h.kind),
+            _ => HeapKind::Default,
+        }
+    }
+
+    pub fn new(device: &Arc<Device>, memory: Memory, desc: ResourceDesc) -> Arc<Self> {
         let address = match &memory {
             Memory::Buffer(b) => b.address,
             _ => 0,
         };
         let resource = Arc::new(Self {
             memory,
+            desc,
             address,
             serial: device.resources.serial(),
             device: device.clone(),
             structures: Mutex::default(),
             views: Mutex::default(),
             retire_at: AtomicUsize::new(0),
+            keepsakes: Mutex::default(),
         });
         if address != 0 {
             device.resources.insert(&resource);

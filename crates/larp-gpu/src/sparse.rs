@@ -70,8 +70,6 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use larp_d3d::*;
-use larp_d3d::DXGI_SAMPLE_DESC;
-use larp_d3d::Interface;
 
 /// D3D12's tile.
 const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
@@ -121,7 +119,7 @@ impl Class {
 /// it: the owner and every [`Span`] of it.
 pub(crate) struct Sparse {
     id: u64,
-    resource: ID3D12Resource,
+    resource: crate::res::Res,
     width: u64,
     /// A chunk's bytes: whole tiles.
     chunk: u64,
@@ -153,7 +151,7 @@ struct Chunk {
 /// A buffer alive, by its id: its chunks with memory, by index. `dead`: its owner and spans are
 /// gone; its mapped chunks are mapped to NULL at the next [`send`], then it goes.
 struct Entry {
-    resource: ID3D12Resource,
+    resource: crate::res::Res,
     chunk: u64,
     width: u64,
     class: Class,
@@ -250,11 +248,11 @@ pub(crate) fn whole(class: Class) {
 }
 
 impl Sparse {
-    /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
-    /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
+    /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) with unordered
+    /// access, nothing mapped. `None` below the tiled resources tier its class needs
     /// ([`Class::tier`]) or where it cannot be made (said once): the caller makes the buffer
     /// whole.
-    pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
+    pub(crate) fn new(size: u64, chunk: u64, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
         if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
@@ -263,26 +261,15 @@ impl Sparse {
         if width / chunk > u64::from(u32::MAX) {
             return None;
         }
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: width,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ..Default::default()
-        };
-        let mut made: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a buffer.
-        let r = unsafe { host.device.par_made(4).CreateReservedResource(&desc, state, None, &mut made) };
-        let Some(resource) = r.as_ref().ok().and(made) else {
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| {
-                tracing::warn!(error = ?r.err(), size, "a reserved buffer could not be made: made whole instead (said once)");
-            });
-            return None;
+        let resource = match crate::res::reserved(host.device.vk(), width, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) {
+            Ok(r) => r,
+            Err(e) => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(error = ?e, size, "a reserved buffer could not be made: made whole instead (said once)");
+                });
+                return None;
+            }
         };
         let id = {
             let mut r = registry();
@@ -300,7 +287,7 @@ impl Sparse {
     }
 
     /// The buffer (its width the size asked for, on its chunk).
-    pub(crate) fn resource(&self) -> &ID3D12Resource {
+    pub(crate) fn resource(&self) -> &crate::res::Res {
         &self.resource
     }
 
@@ -324,7 +311,7 @@ impl Sparse {
                 k.idle_at = None;
                 continue;
             }
-            match crate::heaps::tiles(&host.device, crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
+            match crate::heaps::tiles(host.device.vk(), crate::heaps::Kind::Card, self.class.pool(), self.chunk) {
                 Some(tiles) => {
                     entry.chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
                     to_map.insert((self.id, c));
@@ -425,10 +412,10 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
 /// A mapping to send: tiles of `resource` from `tile`, `tiles` of them, to a heap's tiles from
 /// the second of `heap`, or to NULL.
 struct Op {
-    resource: ID3D12Resource,
+    resource: crate::res::Res,
     tile: u32,
     tiles: u32,
-    heap: Option<(ID3D12Heap, u32)>,
+    heap: Option<(std::sync::Arc<larp_vk::Heap>, u32)>,
 }
 
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
@@ -444,7 +431,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
-    let mut ended: Vec<ID3D12Resource> = Vec::new();
+    let mut ended: Vec<crate::res::Res> = Vec::new();
     {
         let mut r = registry();
         let Registry { buffers, to_map, idle, dead, .. } = &mut *r;
@@ -551,7 +538,7 @@ fn tile_merge() -> bool {
 }
 
 fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
-    let key = |o: &Op| (o.resource.as_raw() as usize, o.heap.as_ref().map_or(0, |h| h.0.as_raw() as usize));
+    let key = |o: &Op| (std::sync::Arc::as_ptr(&o.resource) as usize, o.heap.as_ref().map_or(0, |h| std::sync::Arc::as_ptr(&h.0) as usize));
     let merge = tile_merge();
     if merge {
         ops.sort_by_key(|o| (key(o), o.tile));
@@ -566,30 +553,12 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
         if merge {
             coalesce_runs(&mut runs, has_heap);
         }
-        let coords: Vec<D3D12_TILED_RESOURCE_COORDINATE> =
-            runs.iter().map(|r| D3D12_TILED_RESOURCE_COORDINATE { X: r.0, Y: 0, Z: 0, Subresource: 0 }).collect();
-        let sizes: Vec<D3D12_TILE_REGION_SIZE> =
-            runs.iter().map(|r| D3D12_TILE_REGION_SIZE { NumTiles: r.1, UseBox: false.into(), ..Default::default() }).collect();
-        let flag = if has_heap { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL };
-        let flags: Vec<D3D12_TILE_RANGE_FLAGS> = vec![flag; runs.len()];
-        let offsets: Vec<u32> = runs.iter().map(|r| r.2).collect();
-        let counts: Vec<u32> = runs.iter().map(|r| r.1).collect();
-        let n = runs.len() as u32;
-        // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
-        // in the buffer and the heap ranges in the heap (pieces of it).
-        unsafe {
-            queue.UpdateTileMappings(
-                &group[0].resource,
-                n,
-                Some(coords.as_ptr()),
-                Some(sizes.as_ptr()),
-                group[0].heap.as_ref().map(|h| &h.0),
-                n,
-                Some(flags.as_ptr()),
-                Some(offsets.as_ptr()),
-                Some(counts.as_ptr()),
-                D3D12_TILE_MAPPING_FLAG_NONE,
-            );
+        let Some(buffer) = group[0].resource.buffer() else { continue };
+        let heap = group[0].heap.as_ref().map(|h| &*h.0);
+        let ranges: Vec<larp_vk::TileRange<'_>> =
+            runs.iter().map(|r| larp_vk::TileRange { tile: r.0, tiles: r.1, memory: heap.map(|h| (h, r.2)) }).collect();
+        if let Err(e) = queue.map_tiles(buffer, &ranges) {
+            tracing::warn!(error = %e, "reserved buffers: tile mappings left out");
         }
     }
 }

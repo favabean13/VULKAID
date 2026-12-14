@@ -226,7 +226,7 @@ struct Queries {
 
 struct Chunk {
     heap: larp_d3d::ID3D12QueryHeap,
-    back: larp_d3d::ID3D12Resource,
+    back: crate::res::Res,
     data: *const u64,
 }
 
@@ -352,22 +352,10 @@ fn finish(list: &crate::host::HostList, q: &Open) {
 /// A chunk of host slots: an occlusion heap and a mapped read-back buffer.
 fn chunk() -> Option<Chunk> {
     use larp_d3d::*;
-    use larp_d3d::DXGI_SAMPLE_DESC;
+    
     let device = &crate::host::host()?.device;
     let mut heap: Option<ID3D12QueryHeap> = None;
-    let mut back: Option<ID3D12Resource> = None;
     let mut data = std::ptr::null_mut();
-    let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: u64::from(CHUNK) * 8,
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        ..Default::default()
-    };
     // SAFETY: plain object creation; a read-back buffer stays mapped (it
     // is read only after the lists that resolve into it have run).
     let made = unsafe {
@@ -376,27 +364,20 @@ fn chunk() -> Option<Chunk> {
                 &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_OCCLUSION, Count: CHUNK, NodeMask: 0 },
                 &mut heap,
             )
-            .and_then(|()| {
-                device.par_made(2).CreateCommittedResource(
-                    &readback,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    None,
-                    &mut back,
-                )
-            })
-            .and_then(|()| crate::rec::map(back.as_ref().ok_or_else(windows::core::Error::empty)?, &mut data))
+            .and_then(|()| crate::res::buffer(device.vk(), crate::hostmem::Pool::ReadBack, larp_vk::HeapKind::Readback, u64::from(CHUNK) * 8, D3D12_RESOURCE_FLAG_NONE))
+            .and_then(|back| crate::rec::map(&back, &mut data).map(|()| back))
     };
-    if let Err(e) = made {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!(error = %e, "occlusion queries: no host query heap, the title's queries answer a million samples"));
-        return None;
-    }
+    let back = match made {
+        Ok(back) => back,
+        Err(e) => {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(error = %e, "occlusion queries: no host query heap, the title's queries answer a million samples"));
+            return None;
+        }
+    };
     count(C_CHUNKS, 1);
-    crate::hostmem::committed(crate::hostmem::Pool::ReadBack, &readback, back.as_ref()?);
-    crate::host::name(back.as_ref()?, || "host occlusion query results".into());
-    Some(Chunk { heap: heap?, back: back?, data: data.cast() })
+    crate::host::name_res(&back, || "host occlusion query results".into());
+    Some(Chunk { heap: heap?, back, data: data.cast() })
 }
 
 /// The title's `BeginQuery(heap, kind, index)` on host list `list`.

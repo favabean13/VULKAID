@@ -109,6 +109,14 @@ pub fn resource(dxgi: u32) -> Option<vk::Format> {
 /// The format of an image made with `ALLOW_DEPTH_STENCIL` of DXGI format `dxgi` (its typeless
 /// family or a depth member), as the device has it: `D24_UNORM_S8_UINT` is
 /// `D32_SFLOAT_S8_UINT` where the device has no 24-bit depth (AMD's).
+/// The planes of DXGI format `dxgi` (depth and stencil: two).
+pub fn plane_count(dxgi: u32) -> u32 {
+    match dxgi {
+        19..=22 | 44..=47 => 2,
+        _ => 1,
+    }
+}
+
 pub fn depth(device: &Device, dxgi: u32) -> Option<vk::Format> {
     use vk::Format as F;
     let f = match dxgi {

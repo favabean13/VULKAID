@@ -8,6 +8,7 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
+use crate::res::D3d as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use larp_shader::{ResourceType, RootType, UsedResource};
@@ -492,7 +493,7 @@ type InputKey = ((u64, u64), u64, u64, u32);
 
 /// The host resource of a view made at a single slot of a list's own
 /// ([`State::held`]).
-struct HeldResource(#[allow(dead_code)] ID3D12Resource);
+struct HeldResource(#[allow(dead_code)] crate::res::Res);
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for HeldResource {}
 
@@ -783,7 +784,7 @@ struct UploadBlock {
     /// The block's bytes in the host list's upload memory: the buffer, the
     /// offset there and the host GPU address. Made at the first bind, and
     /// again after a cut (the part before keeps its own memory).
-    copy: Option<(ID3D12Resource, u64, u64)>,
+    copy: Option<(crate::res::Res, u64, u64)>,
 }
 
 /// Root views bound inside a list's upload block, and their bytes, since
@@ -1390,7 +1391,7 @@ fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants
     if !crate::host::read_title(from as *const u8, into) {
         return None;
     }
-    Some(Constants::At(buffer.to_owned(), offset))
+    Some(Constants::At(buffer, offset))
 }
 
 /// Where a draw reads the constants of a table's constant view
@@ -1401,7 +1402,7 @@ enum Constants {
     InHeap(u32),
     /// At this byte of a buffer of the host's, on 256 bytes with room for
     /// the view: a raw view is made of them at a slot of the list's own.
-    At(ID3D12Resource, u64),
+    At(crate::res::Res, u64),
 }
 
 /// Where a table's constant view of `size` bytes at `address` reads its
@@ -1523,7 +1524,7 @@ fn table_constants(
     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
     #[cfg(feature = "diagnostics")]
     drawstat::add(drawstat::CONSTANTS_FILLED, 1);
-    Some(Constants::At(buffer.to_owned(), offset))
+    Some(Constants::At(buffer, offset))
 }
 
 /// Diagnostics: the hash of the program of `pipeline` translated as `t`.
@@ -1943,7 +1944,7 @@ fn view_bias(
         return (address & 15) as u32;
     }
     find(address).map_or(0, |s| {
-        let base = s.buffer.native().address;
+        let base = s.buffer.address;
         ((s.gpu(address) - base) & 15) as u32
     })
 }
@@ -2637,13 +2638,13 @@ impl State {
     /// the offset of `address` there, its host GPU address and the bytes
     /// of the block from there on. The bytes are filled when the list is
     /// submitted, once per block and host list.
-    fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(ID3D12Resource, u64, u64, u64)> {
+    fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(crate::res::Res, u64, u64, u64)> {
         let _part = crate::tparts::part(crate::tparts::UPLOAD_VIEW);
         let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
         if block.copy.is_none() {
             let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
             list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
-            block.copy = Some((buffer.to_owned(), offset, gpu));
+            block.copy = Some((buffer, offset, gpu));
         }
         let (buffer, offset, gpu) = block.copy.as_ref()?;
         let into = address - block.start;
@@ -2973,7 +2974,7 @@ impl State {
                     .desc()
                     .map(|d| d.Format)
                     .filter(|f| f.0 != 0)
-                    .or_else(|| texture.as_ref().map(|t| unsafe { t.GetDesc() }.Format))
+                    .or_else(|| texture.as_ref().map(|t| t.d3d().Format))
                     .map_or(0, |f| f.0 as u32);
                 gbuffer.1[slot] = if texture.is_some() { record.resource as usize } else { 0 };
             }
@@ -2983,7 +2984,7 @@ impl State {
         // bandaid (`LARP_HOST_DEDUPE`): the targets as their host textures and records; the same as the host list
         // was given last: not made and set again (with dedupe on), counted.
         {
-            let raw = |r: &crate::descriptor::RtvRecord| crate::resource::host_resource(r.resource).map_or(0, |t| t.as_raw() as usize);
+            let raw = |r: &crate::descriptor::RtvRecord| crate::resource::host_resource(r.resource).map_or(0, |t| std::sync::Arc::as_ptr(&t) as usize);
             let f = self.fixed.at(list);
             let same = f.targets.as_ref().is_some_and(|(had, had_depth)| {
                 had.len() == self.target_views.len()
@@ -3057,8 +3058,7 @@ impl State {
         let Some(texture) = first.and_then(|t| crate::resource::host_resource(t as crate::object::This)) else {
             return "draws, no target".into();
         };
-        // SAFETY: a live host texture.
-        let desc = unsafe { texture.GetDesc() };
+        let desc = texture.d3d();
         let depth = if self.depth != 0 { " and depth" } else { "" };
         match self.targets.len() {
             0 => format!("draws {}x{}, depth only", desc.Width, desc.Height).into(),
@@ -3143,8 +3143,7 @@ impl State {
         }
         let &[target] = self.targets.as_slice() else { return None };
         let resource = crate::resource::host_copy_made(target as This)?;
-        // SAFETY: the shared host copy remains live for this query.
-        let desc = unsafe { resource.texture.GetDesc() };
+        let desc = resource.texture.d3d();
         let [viewport] = self.viewports.as_slice() else { return None };
         if (desc.Width, desc.Height, desc.Format.0) != (3840, 2160, 28)
             || (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 3840.0, 2160.0)
@@ -3174,8 +3173,7 @@ impl State {
             let Root::Table(table) = self.roots_ref(false).first()? else { return None };
             let View::Shader(source, _) = crate::descriptor::view(*table)? else { return None };
             let source = crate::resource::host_copy_made(source as This)?;
-            // SAFETY: the shared host copy remains live for this query.
-            let source = unsafe { source.texture.GetDesc() };
+            let source = source.texture.d3d();
             // The isolated radar surface observed in the retail Series X capture.
             Some((source.Width, source.Height, source.Format.0) == (994, 624, 87))
         })().unwrap_or(false);
@@ -4024,7 +4022,7 @@ impl State {
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
                 self.dynamic.push((key.0, index, 1));
                 if let Some((a, s)) = &shadow {
-                    let base = s.buffer.native().address;
+                    let base = s.buffer.address;
                     let offset = s.gpu(*a) - base;
                     // Raw views start on 16 bytes: from the 16 bytes
                     // below, and the shader adds the rest to its offsets
@@ -4102,7 +4100,7 @@ impl State {
                 return None;
             };
             refresh_root_srv(list, &s, address, size, s.left(address));
-            let base = s.buffer.native().address;
+            let base = s.buffer.address;
             (s.gpu(address), s.gpu(address) - base)
         };
         match (biased, offset & 15) {
@@ -4145,9 +4143,9 @@ impl State {
         self.heap_tables[1] = asked;
         // The list may outlive the title's heap object, which owns the table.
         if let Some(buffer) = host.shifts_buffer()
-            && list.first_use(buffer.as_raw() as usize)
+            && list.first_use(std::sync::Arc::as_ptr(&buffer) as usize)
         {
-            list.keep(buffer);
+            list.keep_res(buffer);
         }
         Some(gpu)
     }
@@ -4177,8 +4175,8 @@ impl State {
         }
         self.heap_tables[2] = asked;
         // The list may outlive the title's heap object, which owns the table.
-        if list.first_use(buffer.as_raw() as usize) {
-            list.keep(buffer);
+        if list.first_use(std::sync::Arc::as_ptr(&buffer) as usize) {
+            list.keep_res(buffer);
         }
         Some(gpu)
     }
@@ -4221,7 +4219,7 @@ impl State {
         // homie a3eef66 (via larp-dilih): the list may outlive the title's heap object, which owns the table. The
         // sweep is once per list, but every bound table must live until execution, a second heap's included.
         if let Some(buffer) = host.strides_buffer() {
-            list.keep(buffer);
+            list.keep_res(buffer);
         }
         // One key per list, as textures have: no title resource is there.
         const ONCE: usize = crate::heapahead::ASKED;
@@ -5007,7 +5005,7 @@ impl State {
         use crate::capture::ByteView;
         // The host buffer, the offset in it, what it is, and the bytes of
         // it from there that hold the view's memory; or why none is read.
-        type Host = Result<(ID3D12Resource, u64, String, u64), String>;
+        type Host = Result<(crate::res::Res, u64, String, u64), String>;
         let t = stage.translated();
         let mut notes = Vec::new();
         if t.host.root_srvs.contains(&larp_shader::emit::SLOT_MEMORY) {
@@ -5018,8 +5016,8 @@ impl State {
         }
         // A host copy at a title address: its buffer and the address's
         // offset there.
-        let copy_at = |s: &crate::shadow::Shadow, address: u64| -> (ID3D12Resource, u64, String, u64) {
-            let base = s.buffer.native().address;
+        let copy_at = |s: &crate::shadow::Shadow, address: u64| -> (crate::res::Res, u64, String, u64) {
+            let base = s.buffer.address;
             let what = format!("copy {} {}", s.id(), s.placement());
             (s.buffer.clone(), s.gpu(address) - base, what, s.left(address))
         };
@@ -5322,8 +5320,7 @@ impl State {
         if !compute {
             let described = |t: usize| {
                 crate::resource::host_made(t as This).map(|r| {
-                    // SAFETY: a live resource.
-                    let d = unsafe { r.GetDesc() };
+                    let d = r.d3d();
                     format!("{t:#x} {}x{} f{}", d.Width, d.Height, d.Format.0)
                 })
             };
@@ -5476,8 +5473,7 @@ impl State {
         };
         let texture = |r: This| {
             crate::resource::host_made(r).map(|t| {
-                // SAFETY: a live resource.
-                let d = unsafe { t.GetDesc() };
+                let d = t.d3d();
                 format!(
                     "texture dim {} {}x{}x{} mips {} f{} {}",
                     d.Dimension.0,
@@ -6548,18 +6544,14 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         n: usize,
     ) -> Option<(usize, u64, *mut u32)> {
-        // (The chunk's buffer is lent for this call, not counted: the list
-        // holds the chunk until its reset, `HostList::scratch_view`.)
         let Some((buffer, offset, _, to)) = list.scratch_view(n as u64 * 4) else {
             once!("draw: dropped, no scratch memory for a stage's table lists");
             return None;
         };
-        let chunk = buffer.as_raw() as usize;
+        let chunk = std::sync::Arc::as_ptr(&buffer) as usize;
         if !self.list_views.contains_key(&(heap_key, chunk)) {
             let view = self.single(heap_key, host)?;
-            // SAFETY: a live buffer.
-            let width = unsafe { buffer.GetDesc() }.Width;
-            host.raw_at(view, &buffer, 0, width);
+            host.raw_at(view, &buffer, 0, buffer.desc.width);
             self.list_views.insert((heap_key, chunk), view);
         }
         Some((chunk, offset, to.cast()))
@@ -6967,8 +6959,7 @@ impl State {
             .iter()
             .filter_map(|&t| crate::resource::host_made(t as This))
             .map(|t| {
-                // SAFETY: a live resource.
-                let d = unsafe { t.GetDesc() };
+                let d = t.d3d();
                 format!("{}x{} f{}", d.Width, d.Height, d.Format.0)
             })
             .collect();
@@ -7523,7 +7514,7 @@ impl State {
                     max,
                     &bounded,
                     at,
-                    counter.as_ref().map(|(s, _)| &s.buffer),
+                    counter.as_ref().map(|(s, _)| &*s.buffer),
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                 )
             }
@@ -7547,14 +7538,14 @@ impl State {
                     hostcalls::add(hostcalls::INDIRECT_ADJACENT, 1);
                     if prev.1 == kind && prev.2 == stride && !prev.5 && counter.is_none() {
                         hostcalls::add(hostcalls::INDIRECT_SAME_SIGNATURE, 1);
-                        if prev.3 == bounded.as_raw() as usize && prev.4 == at {
+                        if prev.3 == std::sync::Arc::as_ptr(&bounded) as usize && prev.4 == at {
                             hostcalls::add(hostcalls::INDIRECT_MERGEABLE, 1);
                         }
                     }
                 }
             }
             self.ei_last = parts.is_none().then(|| {
-                (id, kind, stride, bounded.as_raw() as usize, at + u64::from(stride) * u64::from(max), counter.is_some())
+                (id, kind, stride, std::sync::Arc::as_ptr(&bounded) as usize, at + u64::from(stride) * u64::from(max), counter.is_some())
             });
         }
         #[cfg(feature = "diagnostics")]
@@ -7817,15 +7808,14 @@ fn lasts_of(steady: Option<Steady>) -> Lasts {
 /// writes no plane the format has (the title's read-only flags, with
 /// which the host view is made), else `DEPTH_WRITE`
 /// (`State::targets_used` notes each).
-fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>) -> u32 {
+fn depth_state(texture: &crate::res::Res, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>) -> u32 {
     // D16_UNORM and D32_FLOAT: depth formats without a stencil plane.
     const ONE_PLANE: [i32; 2] = [55, 40];
     let Some(desc) = desc else {
         return DEPTH_WRITE;
     };
     let format = if desc.Format.0 == 0 {
-        // SAFETY: a live texture; a view without a format has its own.
-        unsafe { texture.GetDesc() }.Format.0
+        texture.d3d().Format.0
     } else {
         desc.Format.0
     };
@@ -8050,8 +8040,7 @@ fn readable(
             }
             #[cfg(feature = "diagnostics")]
             if let Some(copy) = &side.copy {
-                // SAFETY: a live resource.
-                let d = unsafe { copy.texture.GetDesc() };
+                let d = copy.texture.d3d();
                 crate::skinstat::read(*resource as usize, &d);
                 if d.Flags.0 & 7 == 0 {
                     tracing::trace!(
@@ -8077,8 +8066,7 @@ fn readable(
             #[cfg(feature = "diagnostics")]
             if let Some(copy) = &side.copy {
                 drawstat::add(drawstat::TEXTURE_RESOLVED, 1);
-                // SAFETY: a live resource.
-                let d = unsafe { copy.texture.GetDesc() };
+                let d = copy.texture.d3d();
                 crate::skinstat::written(*resource as usize, &d);
             }
             if let Some(copy) = &side.copy {
@@ -8105,8 +8093,7 @@ fn readable(
 fn describe(view: Option<&View>) -> String {
     let texture = |r: This| {
         crate::resource::host_made(r).map(|t| {
-            // SAFETY: a live resource.
-            let d = unsafe { t.GetDesc() };
+            let d = t.d3d();
             format!("{}x{} f{} flags {:#x} of {r:?}", d.Width, d.Height, d.Format.0, d.Flags.0)
         })
     };

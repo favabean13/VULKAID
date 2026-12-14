@@ -290,7 +290,7 @@ pub(crate) fn structure_address(view: &View) -> Option<u64> {
 /// texture whose memory the title released, at the end of the slot's
 /// linger (`crate::texevents::lingered`), and the linger is still over
 /// (`host::HostHeap::unmake_shown`). True if it did.
-pub(crate) fn unmake_shown(handle: u64, texture: &larp_d3d::ID3D12Resource) -> bool {
+pub(crate) fn unmake_shown(handle: u64, texture: &crate::res::Res) -> bool {
     let Some((heap, index)) = shader_slot(handle) else {
         return false;
     };

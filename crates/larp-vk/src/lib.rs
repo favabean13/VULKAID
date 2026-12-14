@@ -74,7 +74,7 @@ pub use pipeline::{
     VertexInput,
 };
 pub use query::{QueryHeap, QueryKind};
-pub use resource::{Memory, Resource};
+pub use resource::{Keepsake, Memory, Place, Resource, ResourceDesc};
 pub use root::{
     PIXEL_SHIFT, Pushed, RootLayout, RootShape, SHIFT_CBV, SHIFT_SAMPLER, SHIFT_SRV, SHIFT_UAV,
 };
