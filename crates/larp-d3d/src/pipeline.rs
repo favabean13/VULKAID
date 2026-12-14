@@ -524,6 +524,21 @@ impl ID3D12Device {
 }
 
 impl ID3D12PipelineState {
+    /// Not D3D12's: the Vulkan pipeline, where its root arguments go, and whether it computes.
+    pub fn native(&self) -> (&larp_vk::Pipeline, &Arc<larp_vk::RootMap>, bool) {
+        (&self.0.vk, &self.0.layout.map, self.0.compute)
+    }
+
+    /// Not D3D12's: its name (`SetName`).
+    pub fn name(&self) -> String {
+        self.0
+            .common
+            .name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Vulkan keeps pipelines in the device's pipeline cache; the blob is empty, and a pipeline
     /// made with it is made as without.
     pub unsafe fn GetCachedBlob(&self) -> Result<ID3DBlob> {

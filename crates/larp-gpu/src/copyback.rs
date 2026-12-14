@@ -46,7 +46,6 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
 
-use larp_d3d::*;
 
 use crate::host::{Host, HostList};
 use crate::resource::HostTexture;
@@ -224,7 +223,7 @@ pub(crate) fn behind(
     runs: &[&HostList],
     number: u64,
     moved: &mut Vec<usize>,
-) -> Option<ID3D12CommandList> {
+) -> Option<crate::cmd::List> {
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);

@@ -388,43 +388,15 @@ impl Device {
     /// addresses of the fault with what was done there, and vendor codes. `None` where the
     /// device has no `VK_EXT_device_fault`; where the driver gives no report, why.
     pub fn fault_report(&self) -> Option<String> {
-        let fault = self.fault.as_ref()?;
-        let get = fault.fp().get_device_fault_info_ext;
-        let mut counts = vk::DeviceFaultCountsEXT::default();
-        if let Err(e) =
-            unsafe { get(self.raw.handle(), &mut counts, std::ptr::null_mut()) }.result()
-        {
-            return Some(format!("no report: vkGetDeviceFaultInfoEXT: {e:?}"));
-        }
-        let mut addresses =
-            vec![vk::DeviceFaultAddressInfoEXT::default(); counts.address_info_count as usize];
-        let mut vendors =
-            vec![vk::DeviceFaultVendorInfoEXT::default(); counts.vendor_info_count as usize];
-        counts.vendor_binary_size = 0;
-        let mut info = vk::DeviceFaultInfoEXT {
-            p_address_infos: addresses.as_mut_ptr(),
-            p_vendor_infos: vendors.as_mut_ptr(),
-            ..Default::default()
+        let (mut text, addresses, vendors) = match self.fault_info()? {
+            Ok(f) => f,
+            Err(e) => return Some(e),
         };
-        // (INCOMPLETE: the vendor's binary dump, not asked for, is left out; the rest is there)
-        match unsafe { get(self.raw.handle(), &mut counts, &mut info) } {
-            vk::Result::SUCCESS | vk::Result::INCOMPLETE => {}
-            e => return Some(format!("no report: vkGetDeviceFaultInfoEXT: {e:?}")),
+        for a in &addresses {
+            let (low, high) = range(a);
+            text.push_str(&format!("; {:?} at {low:#x}..{high:#x}", a.address_type));
         }
-        let mut text = info
-            .description_as_c_str()
-            .map(|d| d.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        for a in addresses.iter().take(counts.address_info_count as usize) {
-            // (the address is known to within its precision: the range it rounds to)
-            let low = a.reported_address & !(a.address_precision.max(1) - 1);
-            text.push_str(&format!(
-                "; {:?} at {low:#x}..{:#x}",
-                a.address_type,
-                low + a.address_precision.max(1)
-            ));
-        }
-        for v in vendors.iter().take(counts.vendor_info_count as usize) {
+        for v in &vendors {
             let what = v
                 .description_as_c_str()
                 .map(|d| d.to_string_lossy().into_owned())
@@ -439,6 +411,63 @@ impl Device {
         }
         Some(text)
     }
+
+    /// The ranges the device's loss faulted in (`VK_EXT_device_fault`), each as far as the
+    /// driver knows it: none without a report.
+    pub fn fault_ranges(&self) -> Vec<(u64, u64)> {
+        match self.fault_info() {
+            Some(Ok((_, addresses, _))) => addresses.iter().map(range).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The driver's report of the loss: its description, addresses and vendor codes.
+    fn fault_info(&self) -> Option<std::result::Result<Fault, String>> {
+        let fault = self.fault.as_ref()?;
+        let get = fault.fp().get_device_fault_info_ext;
+        let mut counts = vk::DeviceFaultCountsEXT::default();
+        if let Err(e) =
+            unsafe { get(self.raw.handle(), &mut counts, std::ptr::null_mut()) }.result()
+        {
+            return Some(Err(format!("no report: vkGetDeviceFaultInfoEXT: {e:?}")));
+        }
+        let mut addresses =
+            vec![vk::DeviceFaultAddressInfoEXT::default(); counts.address_info_count as usize];
+        let mut vendors =
+            vec![vk::DeviceFaultVendorInfoEXT::default(); counts.vendor_info_count as usize];
+        counts.vendor_binary_size = 0;
+        let mut info = vk::DeviceFaultInfoEXT {
+            p_address_infos: addresses.as_mut_ptr(),
+            p_vendor_infos: vendors.as_mut_ptr(),
+            ..Default::default()
+        };
+        // (INCOMPLETE: the vendor's binary dump, not asked for, is left out; the rest is there)
+        match unsafe { get(self.raw.handle(), &mut counts, &mut info) } {
+            vk::Result::SUCCESS | vk::Result::INCOMPLETE => {}
+            e => return Some(Err(format!("no report: vkGetDeviceFaultInfoEXT: {e:?}"))),
+        }
+        let text = info
+            .description_as_c_str()
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        addresses.truncate(counts.address_info_count as usize);
+        vendors.truncate(counts.vendor_info_count as usize);
+        Some(Ok((text, addresses, vendors)))
+    }
+}
+
+/// The driver's report of a loss: its description, addresses and vendor codes.
+type Fault = (
+    String,
+    Vec<vk::DeviceFaultAddressInfoEXT>,
+    Vec<vk::DeviceFaultVendorInfoEXT>,
+);
+
+/// A fault address as the range it is known within (its precision).
+fn range(a: &vk::DeviceFaultAddressInfoEXT) -> (u64, u64) {
+    let step = a.address_precision.max(1);
+    let low = a.reported_address & !(step - 1);
+    (low, low + step)
 }
 
 #[cfg(test)]

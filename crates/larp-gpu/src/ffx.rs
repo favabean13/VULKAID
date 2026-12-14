@@ -26,7 +26,7 @@
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-use larp_d3d::{ID3D12GraphicsCommandList};
+
 use larp_vk::sdk::ffx as vk_ffx;
 pub use larp_vk::sdk::ffx::{BackendVk, Header, Resource};
 
@@ -127,8 +127,8 @@ pub fn resource(texture: &crate::res::Res, state: u32) -> Resource {
 /// list) and returns the runtime's code. Each of `images`, named in a description in the
 /// runtime's state, is handed over in the layout the runtime's Vulkan backend takes that state
 /// in, and taken back after: the runtime leaves each image in the state it was named in.
-pub fn record(
-    list: &ID3D12GraphicsCommandList,
+pub(crate) fn record(
+    list: &crate::cmd::List,
     what: &'static str,
     images: &[(&crate::res::Res, u32)],
     call: impl FnOnce(*mut c_void) -> u32,

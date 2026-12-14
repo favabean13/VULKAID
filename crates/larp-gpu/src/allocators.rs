@@ -30,21 +30,14 @@ use larp_d3d::*;
 /// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
-const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
+const KINDS: [larp_vk::QueueKind; 2] = [larp_vk::QueueKind::Graphics, larp_vk::QueueKind::Transfer];
 
 /// One allocator and what it is used for.
 struct Pooled {
-    allocator: ID3D12CommandAllocator,
+    allocator: Arc<crate::cmd::Allocator>,
     kind: usize,
     state: Mutex<State>,
 }
-
-// SAFETY: D3D12 allocators may be used from any thread; every use of this
-// one (a list opened on it, its reset) is claimed under `state` first, so
-// two threads never use it at once.
-unsafe impl Send for Pooled {}
-// SAFETY: as above.
-unsafe impl Sync for Pooled {}
 
 #[derive(Default)]
 struct State {
@@ -107,9 +100,9 @@ static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()])
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
-    // SAFETY: every list recorded from it since its reset gave its lease
-    // back: none is recording, and none the card may still run.
-    if let Err(e) = unsafe { pooled.allocator.Reset() } {
+    // (every list recorded from it since its reset gave its lease back: none is recording, and
+    // none the card may still run)
+    if let Err(e) = pooled.allocator.reset() {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
@@ -153,7 +146,7 @@ thread_local! {
 /// gave.
 fn open_with<T>(
     kind: usize,
-    with: impl FnOnce(&ID3D12CommandAllocator) -> windows::core::Result<T>,
+    with: impl FnOnce(&Arc<crate::cmd::Allocator>) -> windows::core::Result<T>,
 ) -> windows::core::Result<(Lease, T)> {
     let frame = crate::queue::presented();
     let pooled = TAKEN
@@ -212,8 +205,8 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
                 return Err(windows::core::Error::empty());
             };
             crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
-            // SAFETY: plain object creation.
-            let allocator: ID3D12CommandAllocator = unsafe { host.device.par_made(1).CreateCommandAllocator(KINDS[kind]) }?;
+            host.device.par_made(1);
+            let allocator = crate::cmd::Allocator::new();
             COUNTS[ALIVE].fetch_add(1, Relaxed);
             Arc::new(Pooled { allocator, kind, state: Mutex::default() })
         }
@@ -225,25 +218,20 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
 /// Opens the closed list `list`, of `kind`, for recording on one of this
 /// thread's allocators: the lease it holds until its recording is done
 /// with. The list's earlier submission need not have finished.
-pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<Lease> {
-    // SAFETY: a closed list of ours, onto an allocator of its type no other
-    // list is recording on.
-    open_with(kind, |allocator| unsafe { list.Reset(allocator, None) }).map(|(lease, ())| lease)
+pub(crate) fn open(kind: usize, list: &crate::cmd::List) -> windows::core::Result<Lease> {
+    // (a closed list of ours, onto an allocator of its type no other list is recording on)
+    open_with(kind, |allocator| list.reset(allocator, None)).map(|(lease, ())| lease)
 }
 
 /// A new list of `kind`, open for recording on one of this thread's
 /// allocators, and its lease.
-pub(crate) fn create(kind: usize, device: &ID3D12Device) -> windows::core::Result<(Lease, ID3D12GraphicsCommandList)> {
-    // SAFETY: plain object creation, on an allocator of its type no other
-    // list is recording on.
-    open_with(kind, |allocator| unsafe { device.par_made(0).CreateCommandList(0, KINDS[kind], allocator, None) })
+pub(crate) fn create(kind: usize, device: &ID3D12Device) -> windows::core::Result<(Lease, crate::cmd::List)> {
+    open_with(kind, |allocator| crate::cmd::List::open(device.par_made(0), KINDS[kind], allocator))
 }
 
 /// A new list of `kind`, closed, on no allocator ([`open`] opens it).
-pub(crate) fn closed_list(kind: usize, device: &ID3D12Device) -> windows::core::Result<ID3D12GraphicsCommandList> {
-    use larp_d3d::Interface;
-    // SAFETY: plain object creation.
-    unsafe { device.cast::<ID3D12Device4>()?.par_made(0).CreateCommandList1(0, KINDS[kind], D3D12_COMMAND_LIST_FLAG_NONE) }
+pub(crate) fn closed_list(kind: usize, device: &ID3D12Device) -> crate::cmd::List {
+    crate::cmd::List::new(device.par_made(0), KINDS[kind])
 }
 
 const USED: usize = 0;

@@ -2256,10 +2256,6 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         }
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
-        let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
-            gone(m, dest);
-            return;
-        };
         let (resource, gpu) = (block, dest);
         // The copy's positions: the destination's own range again where it holds them, else a
         // new one.
@@ -2273,7 +2269,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             gone(m, dest);
             return;
         }
-        crate::rec::barrier(&l4, &[crate::rec::Bar::Uav]);
+        crate::rec::barrier(&l.list, &[crate::rec::Bar::Uav]);
         crate::rec::copy_structure(&l.list, gpu, from_gpu, compact.is_some());
         if let (Some(f), Some(r)) = (&from_range, &range) {
             let copies = &ready.copies;
@@ -2288,7 +2284,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             state.host_compute_lost();
             POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
         }
-        crate::rec::barrier(&l4, &[crate::rec::Bar::Uav]);
+        crate::rec::barrier(&l.list, &[crate::rec::Bar::Uav]);
         l.keep_res(&from_resource);
         l.keep_res(&resource);
         keep_span(l, &from_span);
@@ -2935,7 +2931,6 @@ fn record_then(list: usize, jobs: Vec<Job>, rehydrate: bool, then: impl FnOnce(&
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
-    let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
     place_transforms(l, &mut jobs);
     if jobs.is_empty() {
         return false;
@@ -3338,7 +3333,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
-    crate::rec::barrier(&l4, &before);
+    crate::rec::barrier(&l.list, &before);
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -3355,7 +3350,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         };
         crate::rec::build_structure(&l.list, desc, slot.map_or(0, |s| post_gpu + 8 * u64::from(s)));
     }
-    crate::rec::barrier(&l4, &[crate::rec::Bar::Uav]);
+    crate::rec::barrier(&l.list, &[crate::rec::Bar::Uav]);
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
     }

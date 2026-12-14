@@ -37,7 +37,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use larp_d3d::{ID3D12GraphicsCommandList};
+
 use larp_d3d::{DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
 
 use crate::ffx::{self, Header, OK, Resource};
@@ -307,7 +307,7 @@ impl Context {
 
     /// Records the generation of the frame before `f`'s picture on `list`;
     /// Err: the call that failed and its code.
-    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+    pub(crate) fn generate(&self, list: &crate::cmd::List, f: &Frame) -> Result<(), String> {
         let api = ffx::api(self.library).ok_or("no FidelityFX runtime")?;
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];

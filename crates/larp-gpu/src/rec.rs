@@ -3,12 +3,10 @@
 //! ray-tracing structures. What `larp-d3d`'s list did with them, without its D3D12 types: a
 //! step of moving `larp-gpu` off `larp-d3d` (`docs/vulkan-port.md`).
 
-use larp_d3d::{ID3D12GraphicsCommandList};
-
 /// Runs `f` on the open Vulkan list of `list`; what fails (`what` names the command) is left
 /// out with a warning, as a closed list's commands are.
 pub(crate) fn on<R>(
-    list: &ID3D12GraphicsCommandList,
+    list: &crate::cmd::List,
     what: &'static str,
     f: impl FnOnce(&mut larp_vk::List) -> larp_vk::Result<R>,
 ) -> Option<R> {
@@ -26,20 +24,18 @@ pub(crate) fn on<R>(
 }
 
 fn buffer<'a>(r: &'a crate::res::Res, what: &str) -> larp_vk::Result<&'a larp_vk::Buffer> {
-    r
-        .buffer()
+    r.buffer()
         .ok_or_else(|| larp_vk::Error::Other(format!("{what}: not a buffer")))
 }
 
 fn texture<'a>(r: &'a crate::res::Res, what: &str) -> larp_vk::Result<&'a dyn larp_vk::Texture> {
-    r
-        .texture()
+    r.texture()
         .ok_or_else(|| larp_vk::Error::Other(format!("{what}: not a texture")))
 }
 
 /// `bytes` of `from` at `from_offset` to `to` at `to_offset` (`CopyBufferRegion`).
 pub(crate) fn copy_buffer(
-    list: &ID3D12GraphicsCommandList,
+    list: &crate::cmd::List,
     to: &crate::res::Res,
     to_offset: u64,
     from: &crate::res::Res,
@@ -60,11 +56,7 @@ pub(crate) fn copy_buffer(
 
 /// All of `from` to `to` (`CopyResource`): buffers to the smaller's size, textures of one
 /// shape.
-pub(crate) fn copy_resource(
-    list: &ID3D12GraphicsCommandList,
-    to: &crate::res::Res,
-    from: &crate::res::Res,
-) {
+pub(crate) fn copy_resource(list: &crate::cmd::List, to: &crate::res::Res, from: &crate::res::Res) {
     on(list, "a resource copy", |l| {
         match (to.buffer(), from.buffer()) {
             (Some(t), Some(f)) => {
@@ -89,7 +81,7 @@ pub(crate) enum Loc<'a> {
 
 /// `CopyTextureRegion`: `region` of `from` (all of it with `None`) to `to` at texel `at`.
 pub(crate) fn copy_texture_region(
-    list: &ID3D12GraphicsCommandList,
+    list: &crate::cmd::List,
     to: Loc<'_>,
     at: [u32; 3],
     from: Loc<'_>,
@@ -153,7 +145,7 @@ pub(crate) fn placed(f: &larp_d3d::D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> larp_v
 /// `ResolveSubresource`: subresource `from_sub` of multisampled `from` averaged into `to_sub`
 /// of `to`, read as DXGI `format`; `region` (from the corner) or all of it.
 pub(crate) fn resolve(
-    list: &ID3D12GraphicsCommandList,
+    list: &crate::cmd::List,
     to: &crate::res::Res,
     to_sub: u32,
     from: &crate::res::Res,
@@ -181,7 +173,7 @@ pub(crate) fn resolve(
 
 /// `BeginQuery` (`begin`) or `EndQuery` of query `index` of `heap`.
 pub(crate) fn query(
-    list: &ID3D12GraphicsCommandList,
+    list: &crate::cmd::List,
     heap: &larp_d3d::ID3D12QueryHeap,
     index: u32,
     begin: bool,
@@ -198,7 +190,7 @@ pub(crate) fn query(
 
 /// `ResolveQueryData`: `count` results of `heap` from `first` into buffer `to` at `offset`.
 pub(crate) fn resolve_queries(
-    list: &ID3D12GraphicsCommandList,
+    list: &crate::cmd::List,
     heap: &larp_d3d::ID3D12QueryHeap,
     first: u32,
     count: u32,
@@ -218,7 +210,7 @@ pub(crate) fn resolve_queries(
 }
 
 /// `SetMarker`: a debug label.
-pub(crate) fn marker(list: &ID3D12GraphicsCommandList, text: &str) {
+pub(crate) fn marker(list: &crate::cmd::List, text: &str) {
     on(list, "a marker", |l| {
         l.marker(text);
         Ok(())
@@ -237,7 +229,7 @@ fn at(
 }
 
 /// `WriteBufferImmediate`: each value to its address (4 bytes each).
-pub(crate) fn write_immediate(list: &ID3D12GraphicsCommandList, writes: &[(u64, u32)]) {
+pub(crate) fn write_immediate(list: &crate::cmd::List, writes: &[(u64, u32)]) {
     on(list, "immediate writes", |l| {
         let found = writes
             .iter()
@@ -259,7 +251,7 @@ fn buffer_of<'a>(r: &'a larp_vk::Resource, what: &str) -> larp_vk::Result<&'a la
 /// `BuildRaytracingAccelerationStructure` of `d`; its compacted size (8 bytes) to address
 /// `compacted` where not 0.
 pub(crate) fn build_structure(
-    list: &ID3D12GraphicsCommandList,
+    list: &crate::cmd::List,
     d: &larp_d3d::D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC,
     compacted: u64,
 ) {
@@ -301,7 +293,7 @@ pub(crate) fn build_structure(
 
 /// `CopyRaytracingAccelerationStructure` from the structure at address `from` to `to`,
 /// compacted or a clone.
-pub(crate) fn copy_structure(list: &ID3D12GraphicsCommandList, to: u64, from: u64, compact: bool) {
+pub(crate) fn copy_structure(list: &crate::cmd::List, to: u64, from: u64, compact: bool) {
     on(list, "a ray-tracing structure copy", |l| {
         let (r, o) = at(l, from, "a source structure")?;
         let source = r
@@ -393,7 +385,7 @@ pub(crate) enum Bar<'a> {
 }
 
 /// `ResourceBarrier`: `bars`, as one barrier on the list's next command.
-pub(crate) fn barrier(list: &ID3D12GraphicsCommandList, bars: &[Bar<'_>]) {
+pub(crate) fn barrier(list: &crate::cmd::List, bars: &[Bar<'_>]) {
     /// Barriers converted at once on the stack.
     const AT_ONCE: usize = 16;
     // (COMMON and PRESENT are one: the back buffers are ordinary images)
@@ -479,12 +471,15 @@ fn rect(r: &larp_d3d::RECT) -> larp_vk::vk::Rect2D {
     let (x, y) = (r.left.max(0), r.top.max(0));
     larp_vk::vk::Rect2D {
         offset: larp_vk::vk::Offset2D { x, y },
-        extent: larp_vk::vk::Extent2D { width: (r.right - x).max(0) as u32, height: (r.bottom - y).max(0) as u32 },
+        extent: larp_vk::vk::Extent2D {
+            width: (r.right - x).max(0) as u32,
+            height: (r.bottom - y).max(0) as u32,
+        },
     }
 }
 
 /// `RSSetViewports`.
-pub(crate) fn viewports(list: &ID3D12GraphicsCommandList, viewports: &[larp_d3d::D3D12_VIEWPORT]) {
+pub(crate) fn viewports(list: &crate::cmd::List, viewports: &[larp_d3d::D3D12_VIEWPORT]) {
     let mut v = [larp_vk::Viewport::default(); VIEWPORTS];
     for (to, from) in v.iter_mut().zip(viewports) {
         *to = larp_vk::Viewport {
@@ -501,7 +496,7 @@ pub(crate) fn viewports(list: &ID3D12GraphicsCommandList, viewports: &[larp_d3d:
 }
 
 /// `RSSetScissorRects`.
-pub(crate) fn scissors(list: &ID3D12GraphicsCommandList, rects: &[larp_d3d::RECT]) {
+pub(crate) fn scissors(list: &crate::cmd::List, rects: &[larp_d3d::RECT]) {
     let mut r = [larp_vk::vk::Rect2D::default(); VIEWPORTS];
     for (to, from) in r.iter_mut().zip(rects) {
         *to = rect(from);
@@ -511,32 +506,32 @@ pub(crate) fn scissors(list: &ID3D12GraphicsCommandList, rects: &[larp_d3d::RECT
 }
 
 /// `IASetPrimitiveTopology` of a D3D topology.
-pub(crate) fn topology(list: &ID3D12GraphicsCommandList, topology: u32) {
+pub(crate) fn topology(list: &crate::cmd::List, topology: u32) {
     if let Some((t, _)) = larp_vk::d3d12::topology(topology) {
         list.with_vk(|l| l.set_topology(t));
     }
 }
 
 /// `OMSetBlendFactor` (none: ones).
-pub(crate) fn blend_factor(list: &ID3D12GraphicsCommandList, factor: Option<&[f32; 4]>) {
+pub(crate) fn blend_factor(list: &crate::cmd::List, factor: Option<&[f32; 4]>) {
     let factor = factor.copied().unwrap_or([1.0; 4]);
     list.with_vk(|l| l.set_blend_factor(factor));
 }
 
 /// `OMSetStencilRef`.
-pub(crate) fn stencil_ref(list: &ID3D12GraphicsCommandList, reference: u32) {
+pub(crate) fn stencil_ref(list: &crate::cmd::List, reference: u32) {
     list.with_vk(|l| l.set_stencil_ref(reference));
 }
 
 /// `OMSetDepthBounds`.
-pub(crate) fn depth_bounds(list: &ID3D12GraphicsCommandList, min: f32, max: f32) {
+pub(crate) fn depth_bounds(list: &crate::cmd::List, min: f32, max: f32) {
     list.with_vk(|l| l.set_depth_bounds(min, max));
 }
 
 /// `OMSetRenderTargets`: the views in the slots `targets` (`count` of them; with `single`, a
 /// range from the first) and the depth view in the slot `depth`.
 pub(crate) fn targets_of(
-    list: &ID3D12GraphicsCommandList,
+    list: &crate::cmd::List,
     count: u32,
     targets: Option<*const larp_d3d::D3D12_CPU_DESCRIPTOR_HANDLE>,
     single: bool,
@@ -549,25 +544,39 @@ pub(crate) fn targets_of(
             _ => None,
         }
     };
-    let mut colors: [Option<std::sync::Arc<larp_vk::ImageView>>; TARGETS] = [const { None }; TARGETS];
+    let mut colors: [Option<std::sync::Arc<larp_vk::ImageView>>; TARGETS] =
+        [const { None }; TARGETS];
     let mut n = 0;
     if let Some(t) = targets.filter(|t| !t.is_null()) {
         n = (count as usize).min(TARGETS);
         for (i, color) in colors[..n].iter_mut().enumerate() {
             // SAFETY: the caller's handles: one (a range) or `count`.
-            let ptr = unsafe { if single { (*t).ptr + i * larp_d3d::descriptor::INCREMENT as usize } else { (*t.add(i)).ptr } };
+            let ptr = unsafe {
+                if single {
+                    (*t).ptr + i * larp_d3d::descriptor::INCREMENT as usize
+                } else {
+                    (*t.add(i)).ptr
+                }
+            };
             *color = view(ptr).map(|v| v.0);
         }
     }
     // SAFETY: the caller's handle.
-    let depth = depth.filter(|d| !d.is_null()).and_then(|d| view(unsafe { (*d).ptr }));
-    let refs: [Option<&larp_vk::ImageView>; TARGETS] = std::array::from_fn(|i| colors[i].as_deref());
+    let depth = depth
+        .filter(|d| !d.is_null())
+        .and_then(|d| view(unsafe { (*d).ptr }));
+    let refs: [Option<&larp_vk::ImageView>; TARGETS] =
+        std::array::from_fn(|i| colors[i].as_deref());
     list.with_vk(|l| l.set_targets(&refs[..n], depth.as_ref().map(|(v, ro)| (&**v, *ro))));
 }
 
 /// `IASetVertexBuffers` from slot `start`: each a buffer, the offset in it, the bytes and the
 /// stride (none: unbound).
-pub(crate) fn vertex_buffers(list: &ID3D12GraphicsCommandList, start: u32, views: &[Option<(&crate::res::Res, u64, u64, u64)>]) {
+pub(crate) fn vertex_buffers(
+    list: &crate::cmd::List,
+    start: u32,
+    views: &[Option<(&crate::res::Res, u64, u64, u64)>],
+) {
     let views = &views[..views.len().min(SLOTS)];
     let refs: [Option<(&larp_vk::Buffer, u64, u64, u64)>; SLOTS] = std::array::from_fn(|i| {
         let &(r, o, s, st) = views.get(i)?.as_ref()?;
@@ -577,15 +586,19 @@ pub(crate) fn vertex_buffers(list: &ID3D12GraphicsCommandList, start: u32, views
 }
 
 /// `IASetIndexBuffer`: a buffer, the offset in it and whether its indices are 16-bit.
-pub(crate) fn index_buffer(list: &ID3D12GraphicsCommandList, view: (&crate::res::Res, u64, bool)) {
+pub(crate) fn index_buffer(list: &crate::cmd::List, view: (&crate::res::Res, u64, bool)) {
     let (r, offset, short) = view;
-    let ty = if short { larp_vk::vk::IndexType::UINT16 } else { larp_vk::vk::IndexType::UINT32 };
+    let ty = if short {
+        larp_vk::vk::IndexType::UINT16
+    } else {
+        larp_vk::vk::IndexType::UINT32
+    };
     list.with_vk(|l| l.set_index_buffer(r.buffer().map(|b| (b, offset, ty))));
 }
 
 /// `ClearRenderTargetView`: the target in the slot `at` (an integer format's as integers).
 pub(crate) fn clear_target(
-    list: &ID3D12GraphicsCommandList,
+    list: &crate::cmd::List,
     at: larp_d3d::D3D12_CPU_DESCRIPTOR_HANDLE,
     color: &[f32; 4],
     within: Option<&[larp_d3d::RECT]>,
@@ -606,7 +619,7 @@ pub(crate) fn clear_target(
 
 /// `ClearDepthStencilView`: depth (`flags` 1) and stencil (2) of the view in the slot `at`.
 pub(crate) fn clear_depth(
-    list: &ID3D12GraphicsCommandList,
+    list: &crate::cmd::List,
     at: larp_d3d::D3D12_CPU_DESCRIPTOR_HANDLE,
     flags: u32,
     depth: f32,
@@ -627,14 +640,19 @@ pub(crate) fn clear_depth(
 
 /// `Map`: where the processor sees `buffer`'s bytes, into `data` (an error for a texture or
 /// a buffer in memory the processor cannot reach). Mapping is persistent: nothing unmaps.
-pub(crate) fn map(buffer: &crate::res::Res, data: &mut *mut std::ffi::c_void) -> windows::core::Result<()> {
+pub(crate) fn map(
+    buffer: &crate::res::Res,
+    data: &mut *mut std::ffi::c_void,
+) -> windows::core::Result<()> {
     // SAFETY: the mapping lives as long as the buffer; the caller uses it as D3D12's.
     match buffer.buffer().and_then(|b| unsafe { b.mapped() }) {
         Some(bytes) => {
             *data = bytes.as_mut_ptr().cast();
             Ok(())
         }
-        None => Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_0057_u32 as i32))),
+        None => Err(windows::core::Error::from_hresult(windows::core::HRESULT(
+            0x8007_0057_u32 as i32,
+        ))),
     }
 }
 
@@ -672,7 +690,7 @@ pub(crate) fn words<T: Copy>(value: &T) -> &[u32] {
     unsafe { std::slice::from_raw_parts(std::ptr::from_ref(value).cast(), size_of::<T>() / 4) }
 }
 
-impl Pass for ID3D12GraphicsCommandList {
+impl Pass for crate::cmd::List {
     fn root_signature(&self, compute: bool, root: &larp_d3d::ID3D12RootSignature) {
         self.direct(|d| d.root_signature(compute, root));
     }

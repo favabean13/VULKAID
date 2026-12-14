@@ -49,7 +49,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use larp_d3d::{ID3D12GraphicsCommandList};
+
 
 use crate::object::This;
 
@@ -1317,7 +1317,7 @@ fn perf_quality(ratio: f32) -> i32 {
 fn make_feature(
     ngx: &Ngx,
     ctx: &Context,
-    list: &ID3D12GraphicsCommandList,
+    list: &crate::cmd::List,
     render: [u32; 2],
     output: [u32; 2],
     auto_exposure: bool,

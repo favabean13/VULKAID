@@ -80,7 +80,7 @@
 //! With diagnostics each call and each wait of the layer's own is a line of
 //! the frame dump's ops file, and the diagnostics report counts them.
 
-use larp_d3d::{D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList};
+use larp_d3d::{D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER};
 
 use crate::host::HostList;
 
@@ -413,7 +413,7 @@ pub(crate) fn read_first(texture: &crate::res::Res, last: u32, depth: bool) -> O
 
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
 /// list of the layer's own (nothing for none).
-pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Texture]) {
+pub(crate) fn record_textures(list: &crate::cmd::List, barriers: &[Texture]) {
     if !barriers.is_empty() {
         record(list, &[], barriers);
     }
@@ -1118,7 +1118,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
 
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
-fn record(list: &ID3D12GraphicsCommandList, globals: &[Global], textures: &[Texture]) {
+fn record(list: &crate::cmd::List, globals: &[Global], textures: &[Texture]) {
     use larp_vk::d3d12::{barrier_access, barrier_sync};
     use larp_vk::vk::{AccessFlags2, PipelineStageFlags2};
     let (mut src, mut dst) = ((PipelineStageFlags2::NONE, AccessFlags2::NONE), (PipelineStageFlags2::NONE, AccessFlags2::NONE));
@@ -1253,7 +1253,7 @@ pub(crate) fn sync_wait(list: &HostList) {
 
 /// The title's wait for earlier work as [`sync_wait`] records it, into
 /// `list`, an open list of ours.
-pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) {
+pub(crate) fn sync_on(list: &crate::cmd::List) {
     record(list, &[FULL], &[]);
 }
 

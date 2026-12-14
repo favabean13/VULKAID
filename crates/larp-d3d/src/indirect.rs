@@ -22,6 +22,13 @@ impl HasCommon for Signature {
     }
 }
 
+impl ID3D12CommandSignature {
+    /// Not D3D12's: what it runs, and the bytes of each command's arguments.
+    pub fn native(&self) -> (larp_vk::Indirect, u32) {
+        (self.0.kind, self.0.stride)
+    }
+}
+
 impl ID3D12Device {
     pub unsafe fn CreateCommandSignature<P1: Param<ID3D12RootSignature>, T: Interface>(
         &self,

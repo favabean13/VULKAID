@@ -420,11 +420,20 @@ fn plane_texel(
     Some((bytes, block, format))
 }
 
-/// The planes of a format (2 for depth with stencil).
 impl ID3D12Device {
     /// The `larp-vk` device.
     pub fn vk(&self) -> &Arc<larp_vk::Device> {
         &self.0.vk
+    }
+
+    /// Not D3D12's: `r`, a failure of a lost device marking it removed (as D3D12 reports it).
+    pub fn check<T>(&self, r: larp_vk::Result<T>) -> Result<T> {
+        self.0.check(r)
+    }
+
+    /// Not D3D12's: the descriptor heaps' layouts, which a list binds before any heap is set.
+    pub fn heap_layouts(&self) -> &larp_vk::DescriptorHeaps {
+        &self.0.layouts
     }
 
     /// Not D3D12's: a texture of `desc` in `COMMON` placed in a piece of a heap of the device's

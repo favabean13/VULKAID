@@ -332,7 +332,7 @@ fn crc32(bytes: &[u8]) -> u32 {
 /// readback buffer.
 pub(crate) fn read_back(
     device: &ID3D12Device,
-    list: &ID3D12GraphicsCommandList,
+    list: &crate::cmd::List,
     texture: &crate::res::Res,
 ) -> Option<(crate::res::Res, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
     read_back_of(device, list, texture, 0)
@@ -342,7 +342,7 @@ pub(crate) fn read_back(
 /// one-level, one-slice depth-stencil texture is subresource 1).
 fn read_back_of(
     device: &ID3D12Device,
-    list: &ID3D12GraphicsCommandList,
+    list: &crate::cmd::List,
     texture: &crate::res::Res,
     sub: u32,
 ) -> Option<(crate::res::Res, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
@@ -906,7 +906,7 @@ static CELL_READS: std::sync::Mutex<Option<Cells>> = std::sync::Mutex::new(None)
 /// changed ([`cells_of_draw`]): the draw that put something where nothing
 /// should be is then named in `frame-<n>-cells.txt`.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn probe_cells(list: &ID3D12GraphicsCommandList, texture: &crate::res::Res) -> Option<u64> {
+pub(crate) fn probe_cells(list: &crate::cmd::List, texture: &crate::res::Res) -> Option<u64> {
     if !dumped(crate::queue::presented() + 1) {
         return None;
     }
@@ -1376,7 +1376,7 @@ const SLOT: u64 = 512;
 /// copy-source state) into a readback buffer, to tell black frames.
 pub(crate) fn probe(
     device: &ID3D12Device,
-    list: &ID3D12GraphicsCommandList,
+    list: &crate::cmd::List,
     texture: &crate::res::Res,
 ) -> Option<crate::res::Res> {
     let d = texture.d3d();

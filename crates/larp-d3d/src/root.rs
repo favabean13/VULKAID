@@ -1170,6 +1170,16 @@ impl ID3D12Device {
 }
 
 impl ID3D12RootSignature {
+    /// Not D3D12's: its root parameters, the dwords of its root constants, and the first of each
+    /// parameter's constants among them.
+    pub fn shape(&self) -> (usize, u32, &[u32]) {
+        (
+            self.0.desc.params.len(),
+            self.0.constant_dwords,
+            &self.0.constants_at,
+        )
+    }
+
     pub unsafe fn GetDevice<T: Interface>(&self, out: *mut Option<T>) -> Result<()> {
         // SAFETY: the caller's place.
         unsafe { crate::device::give_device(&self.0.device, out) }

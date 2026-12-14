@@ -33,7 +33,6 @@ use std::sync::{Arc, Mutex, RwLock};
 #[cfg(feature = "diagnostics")]
 use std::sync::Weak;
 
-use larp_d3d::*;
 
 use crate::host::{Host, HostList};
 use crate::shadow::Shadow;
@@ -396,7 +395,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Span> 
 }
 
 /// Records `copies` on `list`, behind what the submission's shaders wrote.
-pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Span]) {
+pub(super) fn record(list: &crate::cmd::List, copies: &[Span]) {
     if copies.is_empty() {
         return;
     }

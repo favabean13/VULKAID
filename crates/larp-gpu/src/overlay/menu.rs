@@ -76,7 +76,7 @@ const FRAMES: u32 = 16;
 /// before and after.
 pub(crate) fn record(
     device: &ID3D12Device,
-    list: &ID3D12GraphicsCommandList,
+    list: &crate::cmd::List,
     back: &crate::res::Res,
     format: DXGI_FORMAT,
     width: u32,

@@ -61,6 +61,11 @@ impl Heap {
         self.slots.as_ptr() as usize
     }
 
+    /// The address past its last slot.
+    pub fn end(&self) -> usize {
+        self.base() + self.slots.len() * INCREMENT as usize
+    }
+
     pub fn is_sampler(&self) -> bool {
         self.desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
     }
@@ -145,6 +150,11 @@ pub unsafe fn write(handle: D3D12_CPU_DESCRIPTOR_HANDLE, desc: Desc) {
 }
 
 impl ID3D12DescriptorHeap {
+    /// Not D3D12's: the heap (its Vulkan sets, its slots' addresses).
+    pub fn native(&self) -> &Heap {
+        &self.0
+    }
+
     pub unsafe fn GetDevice<T: Interface>(&self, out: *mut Option<T>) -> Result<()> {
         // SAFETY: the caller's place.
         unsafe { crate::device::give_device(&self.0.device, out) }

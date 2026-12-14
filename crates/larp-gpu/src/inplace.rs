@@ -440,53 +440,32 @@ mod tests {
             let device = device.unwrap();
             let opened = std::time::Instant::now();
             let heap = open(device.vk(), handle as usize).expect("OpenExistingHeapFromFileMapping");
-            let d = heap.GetDesc();
-            println!(
-                "heap opened in {:?}: {} KiB, type {}, page property {}, pool {}, flags {:#x}",
-                opened.elapsed(),
-                d.SizeInBytes >> 10,
-                d.Properties.Type.0,
-                d.Properties.CPUPageProperty.0,
-                d.Properties.MemoryPoolPreference.0,
-                d.Flags.0
-            );
+            let d = heap.vk();
+            println!("heap opened in {:?}: {} KiB, {:?}, imported {}", opened.elapsed(), d.size >> 10, d.kind, d.imported);
             let w0 = place(&heap, 0, WINDOW).expect("placed at window 0");
             let w1 = place(&heap, WINDOW, size - WINDOW).expect("placed at window 1");
 
             // The card's buffer and a readback buffer.
-            let buffer = |kind: D3D12_HEAP_TYPE, len: u64, state: D3D12_RESOURCE_STATES| {
-                let desc = D3D12_RESOURCE_DESC {
-                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                    Width: len,
-                    Height: 1,
-                    DepthOrArraySize: 1,
-                    MipLevels: 1,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                    ..Default::default()
-                };
-                let props = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
-                let mut r: Option<crate::res::Res> = None;
-                device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r).unwrap();
-                r.unwrap()
+            let buffer = |kind, len| {
+                crate::res::buffer(device.vk(), crate::hostmem::Pool::Bind, kind, len, D3D12_RESOURCE_FLAG_NONE).unwrap()
             };
             const N: u64 = 14 << 20;
-            let card = buffer(D3D12_HEAP_TYPE_DEFAULT, 2 * N, D3D12_RESOURCE_STATE_COMMON);
-            let back = buffer(D3D12_HEAP_TYPE_READBACK, 2 * N, D3D12_RESOURCE_STATE_COPY_DEST);
+            let card = buffer(larp_vk::HeapKind::Default, 2 * N);
+            let back = buffer(larp_vk::HeapKind::Readback, 2 * N);
 
             let queue: ID3D12CommandQueue =
                 device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() }).unwrap();
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-            let list_of = |record: &dyn Fn(&ID3D12GraphicsCommandList)| {
-                let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).unwrap();
-                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &alloc, None).unwrap();
+            let list_of = |record: &dyn Fn(&crate::cmd::List)| {
+                let alloc = crate::cmd::Allocator::new();
+                let list = crate::cmd::List::open(&device, larp_vk::QueueKind::Transfer, &alloc).unwrap();
                 record(&list);
-                list.Close().unwrap();
+                list.close().unwrap();
                 (alloc, list)
             };
-            let run = |list: &ID3D12GraphicsCommandList, value: u64| {
+            let run = |list: &crate::cmd::List, value: u64| {
                 let since = std::time::Instant::now();
-                queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+                crate::cmd::execute(&queue, [list]);
                 queue.Signal(&fence, value).unwrap();
                 fence.SetEventOnCompletion(value, HANDLE::default()).unwrap();
                 since.elapsed()

@@ -535,7 +535,15 @@ first moved onto unchanged, goes away in steps, each built, tested and played:
         dropped with it; tile mappings go to the queue as `larp_vk::TileRange`s
         (`ID3D12CommandQueue::map_tiles`). The swap chain's buffers are still `larp-d3d`'s,
         read through `native()`, until step 9.
-     6. Command lists owned by `larp-gpu` (the Vulkan list and its root binder).
+     6. *Done:* command lists owned by `larp-gpu` (`cmd.rs`: `List` and `Allocator`, the
+        Vulkan list, its ring of upload memory and its root binder). The layer's passes and the
+        title's draw state record through `rec.rs` (`Pass`: root signatures, pipelines, root
+        arguments, heaps, targets, viewports, draws, dispatches), and closed lists go to a
+        queue as Vulkan command buffers (`cmd::execute`, gathered on the stack, through
+        `ID3D12CommandQueue::execute`). Making a list cannot fail, so the layer's own lists and
+        allocators are made where they are needed, with no error paths. A lost device's report
+        names what lies at each faulting address (`larp_vk::Device::fault_ranges`: the copy of
+        title memory and the host heaps around it); the breadcrumbs are in larp-vk's log.
      7. Queues, fences and submission (with the first-layout batches).
      8. Root signatures, pipelines and descriptor heaps.
      9. The swap chain, the menu and the SDKs.

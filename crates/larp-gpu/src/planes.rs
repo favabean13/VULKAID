@@ -321,7 +321,7 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
 
 pub(crate) fn record(
     host: &crate::host::Host,
-    list: &ID3D12GraphicsCommandList,
+    list: &crate::cmd::List,
     back: &crate::res::Res,
     size: [u32; 2],
     format: DXGI_FORMAT,
@@ -344,7 +344,7 @@ type Surface<'a> = (&'a crate::res::Res, DXGI_FORMAT);
 /// pipeline could not be made.
 pub(crate) fn record_composite(
     host: &crate::host::Host,
-    list: &ID3D12GraphicsCommandList,
+    list: &crate::cmd::List,
     back: &crate::res::Res,
     size: [u32; 2],
     format: DXGI_FORMAT,
@@ -384,7 +384,7 @@ fn fit_ui_aspect(size: [u32; 2], ui: &crate::res::Res) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn record_draw(
     host: &crate::host::Host,
-    list: &ID3D12GraphicsCommandList,
+    list: &crate::cmd::List,
     back: &crate::res::Res,
     size: [u32; 2],
     format: DXGI_FORMAT,

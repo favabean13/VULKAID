@@ -471,7 +471,7 @@ fn hatches(picture: &mut Picture, panel: &Panel, hatches: &[(usize, u16, u16)], 
 /// that show and are drawn for this output. Returns the buffers copied
 /// from, which the caller keeps until the list has run.
 pub(crate) fn record(
-    list: &ID3D12GraphicsCommandList,
+    list: &crate::cmd::List,
     back: &crate::res::Res,
     format: DXGI_FORMAT,
     width: u32,

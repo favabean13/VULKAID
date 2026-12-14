@@ -89,8 +89,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use larp_d3d::{D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, ID3D12GraphicsCommandList, ID3D12QueryHeap};
-use larp_d3d::Interface;
+use larp_d3d::{D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, ID3D12QueryHeap};
 
 /// The mark at the start of a list ([`own`]): what the title records before
 /// its first draw or dispatch there (clears, copies, barriers).
@@ -377,7 +376,7 @@ pub(crate) fn own(list: &HostList, name: &'static str) {
 
 /// A mark of `zones`, the marks of `list`, open.
 fn marked(
-    list: &ID3D12GraphicsCommandList,
+    list: &crate::cmd::List,
     zones: &OnList,
     key: u64,
     scope: Option<&'static str>,
@@ -422,7 +421,7 @@ pub(crate) fn close(list: &HostList) {
 }
 
 /// [`close`] of `list`, whose marks are `zones`.
-fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
+fn close_on(list: &crate::cmd::List, zones: &OnList) {
     let mut m = zones.marks();
     let count = m.marks.len() as u32;
     if !m.on || count == 0 {
@@ -492,7 +491,7 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// right before it): its first timestamp, under `name`. `ahead`: the list
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
-pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
+pub(crate) fn layer(list: &crate::cmd::List, ahead: bool, name: &'static str) {
     if !on() || !(times() || larp_tracy::connected()) {
         return;
     }
@@ -518,7 +517,7 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
 
 /// Before `list`, a list of the layer's own that [`layer`] began, is
 /// closed: [`close`] for it.
-pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
+pub(crate) fn layer_close(list: &crate::cmd::List) {
     if !on() {
         return;
     }

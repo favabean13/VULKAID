@@ -692,7 +692,7 @@ mod copy {
     /// recorded.
     pub(crate) fn record(
         host: &crate::host::Host,
-        list: &ID3D12GraphicsCommandList,
+        list: &crate::cmd::List,
         back: &crate::res::Res,
         format: DXGI_FORMAT,
         width: u32,
@@ -790,7 +790,7 @@ mod copy {
     #[allow(clippy::too_many_arguments)]
     fn record_one(
         host: &crate::host::Host,
-        list: &ID3D12GraphicsCommandList,
+        list: &crate::cmd::List,
         back: &crate::res::Res,
         format: DXGI_FORMAT,
         texel: Texel,

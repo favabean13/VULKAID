@@ -793,24 +793,6 @@ fn placed(f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT) -> larp_vk::Placed {
 }
 
 impl ID3D12GraphicsCommandList {
-    /// Lets a vendor's library record into the open list (NGX's evaluation, FidelityFX's
-    /// dispatches): `record` gets the command buffer with no rendering pass open, and the list's
-    /// pipeline and root arguments are bound again at its next draw or dispatch. None where the
-    /// list is not open.
-    pub fn record_external<R>(
-        &self,
-        what: &'static str,
-        record: impl FnOnce(vk::CommandBuffer) -> R,
-    ) -> Option<R> {
-        self.0.with_vk(|l| l.record_external(what, record))
-    }
-
-    /// The open Vulkan list, for work of a caller's own; as [`Self::record_external`] its
-    /// bindings are set again afterwards.
-    pub fn with_vk<R>(&self, f: impl FnOnce(&mut larp_vk::List) -> R) -> Option<R> {
-        self.0.with_vk(f)
-    }
-
     pub unsafe fn Close(&self) -> Result<()> {
         let mut rec = self.0.rec();
         if !rec.open {

@@ -1794,7 +1794,7 @@ fn bytes_per_texel(format: u32) -> Option<u64> {
 /// In the host's present list, with `texture` (the presented picture)
 /// where a copy reads it: every Nth row copied into a read-back slot.
 /// Whether it was.
-pub(crate) fn rows(list: &ID3D12GraphicsCommandList, texture: &crate::res::Res, frame: u64) -> bool {
+pub(crate) fn rows(list: &crate::cmd::List, texture: &crate::res::Res, frame: u64) -> bool {
     if !config().is_some_and(|c| c.flash) {
         return false;
     }

@@ -452,7 +452,7 @@ pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> 
 /// Records the copies of `work` ([`written`]) into `list`: each host
 /// texture's subresource 0 into its buffer. The textures are in the copy
 /// source state (`super::behind`'s barriers).
-pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<HostTexture>)]) {
+pub(super) fn record(list: &crate::cmd::List, work: &[(Arc<Kept>, Arc<HostTexture>)]) {
     for (k, copy) in work {
         let dst = crate::rec::Loc::Placed(&k.buffer, crate::rec::placed(&k.footprint));
         let src = crate::rec::Loc::Sub(&copy.texture, 0);

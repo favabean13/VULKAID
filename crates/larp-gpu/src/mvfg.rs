@@ -408,7 +408,7 @@ impl Context {
 
     /// Records the generation of `f.outputs.len()` frames between the frame before and `f`'s picture on `list`,
     /// at even steps; Err: what failed.
-    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+    pub(crate) fn generate(&self, list: &crate::cmd::List, f: &Frame) -> Result<(), String> {
         let host = crate::host::host().ok_or("no host device")?;
         let device = &host.device;
         let shared = shared(device)?;
@@ -576,7 +576,7 @@ pub(crate) fn interface_ready() -> bool {
 /// `format`, in the state of a shader's read outside the pixel stage; the outputs in that of unordered access; each
 /// left as it was. Err: what failed.
 pub(crate) fn interface(
-    list: &ID3D12GraphicsCommandList,
+    list: &crate::cmd::List,
     picture: &crate::res::Res,
     hudless: &crate::res::Res,
     outputs: &[crate::res::Res],

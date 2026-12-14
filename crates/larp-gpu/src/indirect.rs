@@ -415,7 +415,7 @@ fn clamp_into_at(
 #[allow(clippy::too_many_arguments)]
 fn record_clamp_at(
     c: &Clamp,
-    l: &ID3D12GraphicsCommandList,
+    l: &crate::cmd::List,
     (dst, dst_at): (&crate::res::Res, u64),
     budget: u64,
     (src, src_offset): (&crate::res::Res, u64),
@@ -476,7 +476,7 @@ type Pass = (u64, u64, u64, [u32; 6], u32);
 
 /// Records `passes` into `l`, the passes alone (the caller orders them,
 /// [`clamp_into_at`]).
-fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: &[Pass]) {
+fn record_passes(c: &Clamp, l: &crate::cmd::List, budget: u64, passes: &[Pass]) {
     // Diagnostics: counted.
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);

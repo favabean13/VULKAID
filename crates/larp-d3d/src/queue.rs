@@ -272,7 +272,12 @@ impl ID3D12CommandQueue {
                 _ => tracing::warn!("ExecuteCommandLists of a list not closed: left out"),
             }
         }
-        if let Err(e) = self.0.submit(&buffers, &[]) {
+        self.execute(&buffers);
+    }
+
+    /// Submits closed Vulkan lists, in order, after the queue's pending waits.
+    pub fn execute(&self, buffers: &[vk::CommandBuffer]) {
+        if let Err(e) = self.0.submit(buffers, &[]) {
             tracing::error!(error = %e, "ExecuteCommandLists: not submitted");
         }
     }

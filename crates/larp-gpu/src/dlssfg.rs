@@ -84,7 +84,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
-use larp_d3d::{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence, ID3D12GraphicsCommandList};
+use larp_d3d::{D3D12_FENCE_FLAG_NONE, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12Fence};
 use larp_d3d::{DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use larp_d3d::IDXGISwapChain3;
 
@@ -936,8 +936,8 @@ impl View {
 /// A list of ours and its allocator, and our fence's value behind its
 /// last run.
 struct OwnList {
-    allocator: ID3D12CommandAllocator,
-    list: ID3D12GraphicsCommandList,
+    allocator: std::sync::Arc<crate::cmd::Allocator>,
+    list: crate::cmd::List,
     sent: u64,
 }
 
@@ -1156,47 +1156,29 @@ impl Presenting {
     /// finished (a new one if none has), runs it on the graphics queue and
     /// signals our fence behind it. False if there was no list or it did
     /// not run.
-    fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+    fn run(&mut self, host: &Host, record: impl FnOnce(&crate::cmd::List)) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
         self.retiring.retain(|(value, _)| *value > finished);
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
             Some(i) => i,
             None => {
-                // SAFETY: plain object creation.
-                let made = unsafe {
-                    (|| -> windows::core::Result<OwnList> {
-                        let allocator: ID3D12CommandAllocator = host.device.par_made(1).CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                        let list: ID3D12GraphicsCommandList =
-                            host.device.par_made(0).CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
-                        list.Close()?;
-                        Ok(OwnList { allocator, list, sent: 0 })
-                    })()
-                };
-                match made {
-                    Ok(list) => {
-                        self.lists.push(list);
-                        self.lists.len() - 1
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "frame generation: no host list");
-                        return false;
-                    }
-                }
+                host.device.par_made(1);
+                let list = crate::cmd::List::new(host.device.par_made(0), larp_vk::QueueKind::Graphics);
+                self.lists.push(OwnList { allocator: crate::cmd::Allocator::new(), list, sent: 0 });
+                self.lists.len() - 1
             }
         };
         let own = &mut self.lists[index];
-        // SAFETY: the list's last run has finished; `record` records into
-        // an open list; the list is closed before it runs.
-        let ran = unsafe {
-            (|| -> windows::core::Result<()> {
-                own.allocator.Reset()?;
-                own.list.Reset(&own.allocator, None)?;
-                record(&own.list);
-                own.list.Close()?;
-                host.run_own(&own.list, &self.fence, self.sent + 1)
-            })()
-        };
+        // (the list's last run has finished; `record` records into an open list, closed before
+        // it runs)
+        let ran = (|| -> windows::core::Result<()> {
+            own.allocator.reset()?;
+            own.list.reset(&own.allocator, None)?;
+            record(&own.list);
+            own.list.close()?;
+            host.run_own(&own.list, &self.fence, self.sent + 1)
+        })();
         match ran {
             Ok(()) => {
                 self.sent += 1;
@@ -1368,7 +1350,7 @@ impl Presenting {
 }
 
 /// Makes the feature `made` names (NGX's on `list`).
-fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature> {
+fn make_feature(list: &crate::cmd::List, made: Made) -> Option<Feature> {
     let _zone = larp_tracy::zone!("frame generation: make the feature");
     let (picture, render) = (made.picture, made.render);
     // (What the feature takes of the card is in no pool of the account:
@@ -1451,7 +1433,7 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
 
 /// Makes NGX's feature on `list` for pictures of `picture` and inputs of
 /// `render`.
-fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: [u32; 2]) -> Option<NgxFeature> {
+fn make_ngx(list: &crate::cmd::List, picture: (u32, u32, i32), render: [u32; 2]) -> Option<NgxFeature> {
     let ngx = crate::dlss::ngx()?;
     let _held = crate::dlss::lock();
     let mut params = std::ptr::null_mut();
@@ -1509,7 +1491,7 @@ struct Evaluation<'a> {
 /// Evaluates NGX's generated frame `index` (from 1 to the count: with more
 /// than one, multi frame generation) on `list`; the result code. The views
 /// NGX was given go into `named`, kept until the list has run.
-fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32, named: &mut crate::dlss::Named) -> u32 {
+fn evaluate(list: &crate::cmd::List, e: &Evaluation, index: u32, named: &mut crate::dlss::Named) -> u32 {
     let Some(ngx) = crate::dlss::ngx() else { return crate::dlss::NGX_FAIL };
     let map = Map { params: e.feature.params as *mut Params, layout: ngx.layout };
     let (inputs, view) = (e.inputs, e.view);
