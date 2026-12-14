@@ -2071,7 +2071,6 @@ fn create() -> windows::core::Result<Host> {
         crate::vendor::at_device(&device);
         // Before anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);
-        enhanced_barriers(&device)?;
         // bandaid, a test switch (`LARP_D3D12_BACKGROUND=0`; after darner's `DARNER_D3D12_BACKGROUND`, its
         // `darner-gpu` `host.rs`): the runtime's background work is switched off for this run, to tell whether
         // the "D3D Background Thread"s' bursts under deferral (30 to 150 ms of processor a frame) are the driver
@@ -2266,47 +2265,6 @@ mod adapter_tests {
     }
 }
 
-/// What the host device must have for the layer's barriers: D3D12 enhanced
-/// barriers (`D3D12_OPTIONS12.EnhancedBarriersSupported`), and its lists as
-/// `ID3D12GraphicsCommandList7`, whose `Barrier` records them. The title's
-/// barrier groups and the layer's own waits go to the host as enhanced
-/// barriers (`crate::barriers`), and a title texture's host texture is
-/// made in the layout the title names, which `ID3D12Device10` takes. The
-/// error names the missing one; a device without it is no host device.
-fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
-    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
-    // SAFETY: writes `options` of the given size.
-    let ok = unsafe {
-        device
-            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut options).cast(), size_of_val(&options) as u32)
-            .is_ok()
-    };
-    if !ok || !options.EnhancedBarriersSupported.as_bool() {
-        return Err(windows::core::Error::new(
-            DXGI_ERROR_UNSUPPORTED,
-            "the host device has no D3D12 enhanced barriers (D3D12_OPTIONS12.EnhancedBarriersSupported), which \
-             the layer requires",
-        ));
-    }
-    device.cast::<ID3D12Device10>().map_err(|e| {
-        windows::core::Error::new(
-            e.code(),
-            "the host device is no ID3D12Device10 (D3D12 enhanced barriers: a texture made in a layout), which the \
-             layer requires",
-        )
-    })?;
-    crate::allocators::closed_list(crate::allocators::DIRECT, device)?
-        .cast::<ID3D12GraphicsCommandList7>()
-        .map(drop)
-        .map_err(|e| {
-            windows::core::Error::new(
-                e.code(),
-                "the host device's command lists are no ID3D12GraphicsCommandList7 (D3D12 enhanced barriers), \
-                 which the layer requires",
-            )
-        })
-}
-
 /// Places of a list's `held_lately` there are; [`held_lately_places`] of them are used.
 const HELD_LATELY: usize = 32;
 
@@ -2328,9 +2286,6 @@ fn held_lately_places() -> usize {
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
     pub(crate) list: ID3D12GraphicsCommandList,
-    /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
-    /// (`crate::barriers`): cast once when the list is made.
-    pub(crate) list7: ID3D12GraphicsCommandList7,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -6658,10 +6613,8 @@ impl Host {
         };
         {
             let prelude = OnceLock::new();
-            let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
             Ok(HostList {
                 list,
-                list7,
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
@@ -6774,20 +6727,15 @@ impl Host {
     /// again with no reset since ([`Repeat`]): one of the small lists, kept
     /// until submission `number` has finished, so that no list is sent
     /// again while it may be on the card. `None` where no list could be
-    /// had, the wait not be recorded or the list not be closed.
+    /// had or the list not be closed.
     fn sync_list(&self, number: u64) -> Option<ID3D12CommandList> {
         let (lease, list) = self.small_list()?;
         crate::cardzones::layer(&list, false, "layer: title's waits for earlier work, recorded again");
-        let recorded = crate::barriers::sync_on(&list).is_ok();
-        // (A list not sent is not closed for the card's times: they are
-        // not read.)
-        if recorded {
-            crate::cardzones::layer_close(&list);
-        }
-        // SAFETY: an open list of ours; closed also where nothing was
-        // recorded, as a list kept is.
+        crate::barriers::sync_on(&list);
+        crate::cardzones::layer_close(&list);
+        // SAFETY: an open list of ours.
         let closed = unsafe { list.Close() }.is_ok();
-        let out = if recorded && closed { list.cast().ok() } else { None };
+        let out = if closed { list.cast().ok() } else { None };
         keep_small(number, (lease, list), Vec::new());
         out
     }

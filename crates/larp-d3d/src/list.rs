@@ -806,114 +806,6 @@ fn subresource(r: &Resource, index: u32) -> (u32, u32, vk::ImageAspectFlags) {
     (index % mips, (index / mips) % layers, aspect)
 }
 
-/// D3D12's barrier sync bits as Vulkan's stages.
-fn sync(bits: u32) -> vk::PipelineStageFlags2 {
-    use vk::PipelineStageFlags2 as S;
-    if bits & 0x1 != 0 {
-        return S::ALL_COMMANDS;
-    }
-    let pairs: [(u32, S); 16] = [
-        (0x2, S::ALL_GRAPHICS),
-        (0x4, S::INDEX_INPUT),
-        (0x8, S::PRE_RASTERIZATION_SHADERS),
-        (0x10, S::FRAGMENT_SHADER),
-        (
-            0x20,
-            S::from_raw(S::EARLY_FRAGMENT_TESTS.as_raw() | S::LATE_FRAGMENT_TESTS.as_raw()),
-        ),
-        (0x40, S::COLOR_ATTACHMENT_OUTPUT),
-        (0x80, S::COMPUTE_SHADER),
-        (
-            0x100,
-            S::from_raw(S::COMPUTE_SHADER.as_raw() | S::FRAGMENT_SHADER.as_raw()),
-        ),
-        (0x200, S::ALL_TRANSFER),
-        (0x400, S::ALL_TRANSFER),
-        (0x800, S::DRAW_INDIRECT),
-        (
-            0x1000,
-            S::from_raw(
-                S::PRE_RASTERIZATION_SHADERS.as_raw()
-                    | S::FRAGMENT_SHADER.as_raw()
-                    | S::COMPUTE_SHADER.as_raw(),
-            ),
-        ),
-        (
-            0x2000,
-            S::from_raw(S::PRE_RASTERIZATION_SHADERS.as_raw() | S::COMPUTE_SHADER.as_raw()),
-        ),
-        (0x4000, S::ACCELERATION_STRUCTURE_COPY_KHR),
-        (
-            0x8000,
-            S::from_raw(S::CLEAR.as_raw() | S::COMPUTE_SHADER.as_raw()),
-        ),
-        (
-            0x180_0000,
-            S::from_raw(
-                S::ACCELERATION_STRUCTURE_BUILD_KHR.as_raw()
-                    | S::ACCELERATION_STRUCTURE_COPY_KHR.as_raw(),
-            ),
-        ),
-    ];
-    pairs
-        .iter()
-        .filter(|(b, _)| bits & b != 0)
-        .fold(S::NONE, |s, (_, v)| s | *v)
-}
-
-/// D3D12's barrier access bits as Vulkan's accesses.
-fn access(bits: u32) -> vk::AccessFlags2 {
-    use vk::AccessFlags2 as A;
-    if bits == 0 {
-        return A::MEMORY_READ | A::MEMORY_WRITE;
-    }
-    if bits & 0x8000_0000 != 0 {
-        return A::NONE;
-    }
-    let pairs: [(u32, A); 15] = [
-        (0x1, A::VERTEX_ATTRIBUTE_READ),
-        (0x2, A::UNIFORM_READ),
-        (0x4, A::INDEX_READ),
-        (
-            0x8,
-            A::from_raw(A::COLOR_ATTACHMENT_READ.as_raw() | A::COLOR_ATTACHMENT_WRITE.as_raw()),
-        ),
-        (
-            0x10,
-            A::from_raw(A::SHADER_STORAGE_READ.as_raw() | A::SHADER_STORAGE_WRITE.as_raw()),
-        ),
-        (
-            0x20,
-            A::from_raw(
-                A::DEPTH_STENCIL_ATTACHMENT_READ.as_raw()
-                    | A::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw(),
-            ),
-        ),
-        (0x40, A::DEPTH_STENCIL_ATTACHMENT_READ),
-        (
-            0x80,
-            A::from_raw(A::SHADER_SAMPLED_READ.as_raw() | A::SHADER_STORAGE_READ.as_raw()),
-        ),
-        (0x200, A::INDIRECT_COMMAND_READ),
-        (0x400, A::TRANSFER_WRITE),
-        (0x800, A::TRANSFER_READ),
-        (0x1000, A::TRANSFER_WRITE),
-        (0x2000, A::TRANSFER_READ),
-        (0x4000, A::ACCELERATION_STRUCTURE_READ_KHR),
-        (
-            0x8000,
-            A::from_raw(
-                A::ACCELERATION_STRUCTURE_WRITE_KHR.as_raw()
-                    | A::ACCELERATION_STRUCTURE_READ_KHR.as_raw(),
-            ),
-        ),
-    ];
-    pairs
-        .iter()
-        .filter(|(b, _)| bits & b != 0)
-        .fold(A::NONE, |s, (_, v)| s | *v)
-}
-
 /// The offset of texel (`x`, `y`, `z`) in a footprint of `format` (blocks of a compressed one).
 fn footprint_at(
     f: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -1140,10 +1032,10 @@ impl ID3D12GraphicsCommandList {
                 (vk::PipelineStageFlags2::NONE, vk::AccessFlags2::NONE),
             );
             let mut add = |sb: u32, sa: u32, ab: u32, aa: u32| {
-                src.0 |= sync(sb);
-                dst.0 |= sync(sa);
-                src.1 |= access(ab);
-                dst.1 |= access(aa);
+                src.0 |= larp_vk::d3d12::barrier_sync(sb);
+                dst.0 |= larp_vk::d3d12::barrier_sync(sa);
+                src.1 |= larp_vk::d3d12::barrier_access(ab);
+                dst.1 |= larp_vk::d3d12::barrier_access(aa);
             };
             let mut discards: Vec<(
                 &dyn larp_vk::Texture,
@@ -2052,6 +1944,14 @@ impl ID3D12GraphicsCommandList {
 }
 
 impl Direct<'_> {
+    /// The Vulkan list, for commands that leave the bindings as they are (barriers).
+    pub fn vk(&mut self) -> &mut larp_vk::List {
+        self.rec
+            .vk
+            .as_mut()
+            .expect("a direct list is open with its Vulkan list")
+    }
+
     /// The view and sampler heaps tables are in.
     pub fn heaps<'h>(&mut self, heaps: impl Iterator<Item = &'h ID3D12DescriptorHeap>) {
         self.rec.set_heaps(heaps);

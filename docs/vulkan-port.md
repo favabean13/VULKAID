@@ -494,7 +494,11 @@ first moved onto unchanged, goes away in steps, each built, tested and played:
      which orders all each did; two layout changes of one image are never joined). The title's
      barrier groups (`Barrier`, which all of its orderings and the layer's own waits are, with
      their discards) and `ResourceBarrier` alike: a run of them costs the card one wait instead
-     of one each. Release builds are made with one code generation unit a crate.
+     of one each. Release builds are made with one code generation unit a crate. `larp-gpu`'s
+     barriers (`barriers.rs` `record`: the title's groups, its waits for earlier work and the
+     layer's own) go to the Vulkan list itself, their sync and access bits turned into stages
+     and accesses by `larp_vk::d3d12` (`barrier_sync`, `barrier_access`): no D3D12 barrier
+     groups are made, and the host device is no longer asked for enhanced barriers.
    - A draw's flush borrows its pipeline state and root map (no reference counts taken at each
      draw); user data that reads none points at the bound view heap's zeros (no upload); a
      root argument's push entry is found by binary search.

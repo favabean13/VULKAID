@@ -1,6 +1,7 @@
 //! D3D12's graphics-state enumerations, by value, as Vulkan's. `larp-gpu` reads the title's
 //! pipeline descriptions as D3D12 gives them; these turn each field into what a
 //! [`GraphicsDesc`](crate::GraphicsDesc) takes. Values D3D12 does not define give `None`.
+//! The title's enhanced barriers' sync and access bits likewise become stages and accesses.
 
 use ash::vk;
 
@@ -171,4 +172,113 @@ pub fn topology(v: u32) -> Option<(vk::PrimitiveTopology, u32)> {
 /// `D3D12_COLOR_WRITE_ENABLE` bits (the same bits).
 pub fn write_mask(v: u8) -> vk::ColorComponentFlags {
     vk::ColorComponentFlags::from_raw(u32::from(v) & 0xf)
+}
+
+/// D3D12's barrier sync bits (`D3D12_BARRIER_SYNC`) as Vulkan's stages.
+pub fn barrier_sync(bits: u32) -> vk::PipelineStageFlags2 {
+    use vk::PipelineStageFlags2 as S;
+    if bits & 0x1 != 0 {
+        return S::ALL_COMMANDS;
+    }
+    let pairs: [(u32, S); 16] = [
+        (0x2, S::ALL_GRAPHICS),
+        (0x4, S::INDEX_INPUT),
+        (0x8, S::PRE_RASTERIZATION_SHADERS),
+        (0x10, S::FRAGMENT_SHADER),
+        (
+            0x20,
+            S::from_raw(S::EARLY_FRAGMENT_TESTS.as_raw() | S::LATE_FRAGMENT_TESTS.as_raw()),
+        ),
+        (0x40, S::COLOR_ATTACHMENT_OUTPUT),
+        (0x80, S::COMPUTE_SHADER),
+        (
+            0x100,
+            S::from_raw(S::COMPUTE_SHADER.as_raw() | S::FRAGMENT_SHADER.as_raw()),
+        ),
+        (0x200, S::ALL_TRANSFER),
+        (0x400, S::ALL_TRANSFER),
+        (0x800, S::DRAW_INDIRECT),
+        (
+            0x1000,
+            S::from_raw(
+                S::PRE_RASTERIZATION_SHADERS.as_raw()
+                    | S::FRAGMENT_SHADER.as_raw()
+                    | S::COMPUTE_SHADER.as_raw(),
+            ),
+        ),
+        (
+            0x2000,
+            S::from_raw(S::PRE_RASTERIZATION_SHADERS.as_raw() | S::COMPUTE_SHADER.as_raw()),
+        ),
+        (0x4000, S::ACCELERATION_STRUCTURE_COPY_KHR),
+        (
+            0x8000,
+            S::from_raw(S::CLEAR.as_raw() | S::COMPUTE_SHADER.as_raw()),
+        ),
+        (
+            0x180_0000,
+            S::from_raw(
+                S::ACCELERATION_STRUCTURE_BUILD_KHR.as_raw()
+                    | S::ACCELERATION_STRUCTURE_COPY_KHR.as_raw(),
+            ),
+        ),
+    ];
+    pairs
+        .iter()
+        .filter(|(b, _)| bits & b != 0)
+        .fold(S::NONE, |s, (_, v)| s | *v)
+}
+
+/// D3D12's barrier access bits (`D3D12_BARRIER_ACCESS`) as Vulkan's accesses: none
+/// (`COMMON`) is every access.
+pub fn barrier_access(bits: u32) -> vk::AccessFlags2 {
+    use vk::AccessFlags2 as A;
+    if bits == 0 {
+        return A::MEMORY_READ | A::MEMORY_WRITE;
+    }
+    if bits & 0x8000_0000 != 0 {
+        return A::NONE;
+    }
+    let pairs: [(u32, A); 15] = [
+        (0x1, A::VERTEX_ATTRIBUTE_READ),
+        (0x2, A::UNIFORM_READ),
+        (0x4, A::INDEX_READ),
+        (
+            0x8,
+            A::from_raw(A::COLOR_ATTACHMENT_READ.as_raw() | A::COLOR_ATTACHMENT_WRITE.as_raw()),
+        ),
+        (
+            0x10,
+            A::from_raw(A::SHADER_STORAGE_READ.as_raw() | A::SHADER_STORAGE_WRITE.as_raw()),
+        ),
+        (
+            0x20,
+            A::from_raw(
+                A::DEPTH_STENCIL_ATTACHMENT_READ.as_raw()
+                    | A::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw(),
+            ),
+        ),
+        (0x40, A::DEPTH_STENCIL_ATTACHMENT_READ),
+        (
+            0x80,
+            A::from_raw(A::SHADER_SAMPLED_READ.as_raw() | A::SHADER_STORAGE_READ.as_raw()),
+        ),
+        (0x200, A::INDIRECT_COMMAND_READ),
+        (0x400, A::TRANSFER_WRITE),
+        (0x800, A::TRANSFER_READ),
+        (0x1000, A::TRANSFER_WRITE),
+        (0x2000, A::TRANSFER_READ),
+        (0x4000, A::ACCELERATION_STRUCTURE_READ_KHR),
+        (
+            0x8000,
+            A::from_raw(
+                A::ACCELERATION_STRUCTURE_WRITE_KHR.as_raw()
+                    | A::ACCELERATION_STRUCTURE_READ_KHR.as_raw(),
+            ),
+        ),
+    ];
+    pairs
+        .iter()
+        .filter(|(b, _)| bits & b != 0)
+        .fold(A::NONE, |s, (_, v)| s | *v)
 }

@@ -80,8 +80,7 @@
 //! With diagnostics each call and each wait of the layer's own is a line of
 //! the frame dump's ops file, and the diagnostics report counts them.
 
-use larp_d3d::{D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE, D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource};
-use larp_d3d::Interface;
+use larp_d3d::{D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12Resource};
 
 use crate::host::HostList;
 
@@ -415,12 +414,8 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
 /// list of the layer's own (nothing for none).
 pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Texture]) {
-    if barriers.is_empty() {
-        return;
-    }
-    match list.cast::<ID3D12GraphicsCommandList7>() {
-        Ok(list7) => record(&list7, &[], barriers),
-        Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
+    if !barriers.is_empty() {
+        record(list, &[], barriers);
     }
 }
 
@@ -1118,34 +1113,58 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
         }
         recorded(list, wait.site());
     }
-    record(&list.list7, &[wait.global()], &[]);
+    record(&list.list, &[wait.global()], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
-fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
-    let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
-    let mut count = 0;
-    if !globals.is_empty() {
-        groups[count] = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_GLOBAL,
-            NumBarriers: globals.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: globals.as_ptr().cast() },
-        };
-        count += 1;
+fn record(list: &ID3D12GraphicsCommandList, globals: &[Global], textures: &[Texture]) {
+    use larp_vk::d3d12::{barrier_access, barrier_sync};
+    use larp_vk::vk::{AccessFlags2, PipelineStageFlags2};
+    let (mut src, mut dst) = ((PipelineStageFlags2::NONE, AccessFlags2::NONE), (PipelineStageFlags2::NONE, AccessFlags2::NONE));
+    let mut add = |sync: [u32; 2], access: [u32; 2]| {
+        src = (src.0 | barrier_sync(sync[0]), src.1 | barrier_access(access[0]));
+        dst = (dst.0 | barrier_sync(sync[1]), dst.1 | barrier_access(access[1]));
+    };
+    for g in globals {
+        add(g.sync, g.access);
     }
-    if !textures.is_empty() {
-        groups[count] = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_TEXTURE,
-            NumBarriers: textures.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: textures.as_ptr().cast() },
-        };
-        count += 1;
+    for t in textures {
+        add(t.sync, t.access);
     }
-    // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout
-    // and `Texture` `D3D12_TEXTURE_BARRIER`'s, the barriers outlive the
-    // call, and the textures they borrow are held by the caller.
-    unsafe { list7.Barrier(&groups[..count]) };
+    // One layout for every image: a texture barrier orders like a global one, and only one from
+    // undefined (a discard) names its image.
+    let discards: Vec<_> = textures
+        .iter()
+        .filter(|t| t.layout[0] == LAYOUT_UNDEFINED)
+        // SAFETY: the caller holds the texture the barrier names.
+        .filter_map(|t| unsafe { ID3D12Resource::from_raw_borrowed(&t.resource) }.map(|r| (r, t.sub)))
+        .collect();
+    let discards: Vec<_> = discards.iter().filter_map(|(r, sub)| r.vk_texture().map(|t| (t, discarded(t, *sub)))).map(|(t, (mips, layers))| (t, mips, layers)).collect();
+    if src.0.is_empty() {
+        src = (PipelineStageFlags2::TOP_OF_PIPE, AccessFlags2::NONE);
+    }
+    if dst.0.is_empty() {
+        dst = (PipelineStageFlags2::BOTTOM_OF_PIPE, AccessFlags2::NONE);
+    }
+    if list.direct(|d| d.vk().memory_barrier_discarding(src, dst, &discards)).is_none() {
+        tracing::warn!("a barrier on a closed list: left out");
+    }
+}
+
+/// The mips and layers a discard of `sub` (a barrier's subresource range) takes of `texture`:
+/// all of either where `None`.
+fn discarded(texture: &dyn larp_vk::Texture, sub: [u32; 6]) -> (Option<(u32, u32)>, Option<(u32, u32)>) {
+    if sub[1] != 0 {
+        return (Some((sub[0], sub[1])), (sub[3] != 0).then_some((sub[2], sub[3])));
+    }
+    if sub[0] == ALL_SUBRESOURCES {
+        return (None, None);
+    }
+    let d = texture.desc();
+    let mips = d.mips.max(1);
+    let layers = if d.dim == larp_vk::vk::ImageType::TYPE_3D { 1 } else { d.depth_or_layers.max(1) };
+    (Some((sub[0] % mips, 1)), Some(((sub[0] / mips) % layers, 1)))
 }
 
 /// A title call `(count, groups)` on `list`: read, and recorded as one
@@ -1189,7 +1208,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             list.twin_out(&read.copies[*at], twin, *sub);
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
-            record(&list.list7, &read.kept, &read.textures);
+            record(&list.list, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1227,18 +1246,15 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
-    record(&list.list7, &[FULL], &[]);
+    record(&list.list, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }
 
 /// The title's wait for earlier work as [`sync_wait`] records it, into
-/// `list`, a list of ours; the error of its cast to
-/// `ID3D12GraphicsCommandList7` if that fails (the host device's lists
-/// have the interface, `crate::host` `enhanced_barriers`).
-pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
-    record(&list.cast()?, &[FULL], &[]);
-    Ok(())
+/// `list`, an open list of ours.
+pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) {
+    record(list, &[FULL], &[]);
 }
 
 /// What `crate::barriers` keeps of a host list's draws and barrier calls
