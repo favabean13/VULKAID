@@ -1072,6 +1072,7 @@ impl HeapMemory {
                     device,
                     slot,
                     v.create_info(),
+                    v.min_lod(),
                     matches!(view, View::Storage(_)),
                 );
                 return;
@@ -1081,7 +1082,13 @@ impl HeapMemory {
                 ref desc,
                 storage,
             } => {
-                self.write_image(device, slot, crate::view::info_of(image, desc), storage);
+                self.write_image(
+                    device,
+                    slot,
+                    crate::view::info_of(image, desc),
+                    desc.min_lod,
+                    storage,
+                );
                 return;
             }
             &View::Texel {
@@ -1132,12 +1139,14 @@ impl HeapMemory {
     }
 
     /// Slot `slot` of the view region as an image descriptor of the view `info` describes (its
-    /// usage added here): no Vulkan view is made.
+    /// usage, and its least level of detail `min_lod` where above 0, added here): no Vulkan
+    /// view is made.
     fn write_image(
         &self,
         device: &Device,
         slot: u32,
         mut info: vk::ImageViewCreateInfo<'static>,
+        min_lod: f32,
         storage: bool,
     ) {
         let (usage, ty) = if storage {
@@ -1151,7 +1160,11 @@ impl HeapMemory {
                 vk::DescriptorType::SAMPLED_IMAGE,
             )
         };
-        let usage = vk::ImageViewUsageCreateInfo::default().usage(usage);
+        let mut usage = vk::ImageViewUsageCreateInfo::default().usage(usage);
+        let lod = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(min_lod);
+        if min_lod > 0.0 && !storage && device.caps.min_lod {
+            usage.p_next = (&raw const lod).cast();
+        }
         info.p_next = (&raw const usage).cast();
         let image = h::ImageDescriptorInfo {
             s_type: h::st::IMAGE_DESCRIPTOR_INFO,

@@ -3350,6 +3350,16 @@ fn tex_view(words: &[u32; 10], unordered: bool) -> Option<larp_vk::TexView> {
             _ => return None,
         }
     };
+    // A shader view's least level of detail (`ResourceMinLODClamp`), where
+    // its dimension has one: what keeps the title's draws off the levels it
+    // has not streamed in yet.
+    let min_lod = match (unordered, w(1)) {
+        (false, 2 | 8 | 9) => w(6),
+        (false, 3 | 10) => w(8),
+        (false, 4) => w(7),
+        (false, 5) => w(9),
+        _ => 0,
+    };
     Some(larp_vk::TexView {
         format: w(0),
         dim,
@@ -3357,6 +3367,7 @@ fn tex_view(words: &[u32; 10], unordered: bool) -> Option<larp_vk::TexView> {
         layers,
         mapping: if unordered { larp_vk::IDENTITY_MAPPING } else { w(2) },
         used: if unordered { larp_vk::ViewUse::Storage } else { larp_vk::ViewUse::Sampled },
+        min_lod: if f32::from_bits(min_lod) > 0.0 { min_lod } else { 0 },
     })
 }
 

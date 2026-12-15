@@ -47,6 +47,9 @@ pub struct Caps {
     pub conservative: bool,
     /// `VK_EXT_custom_border_color` without formats: border colors other than Vulkan's three.
     pub border_colors: bool,
+    /// `VK_EXT_image_view_min_lod`: a view's least level of detail (D3D12's
+    /// `ResourceMinLODClamp`, which streamed textures are viewed with).
+    pub min_lod: bool,
     /// Crash breadcrumbs: lists mark each command they run ([`DeviceOptions::breadcrumbs`]).
     pub breadcrumbs: bool,
     /// `VK_AMD_buffer_marker`: breadcrumbs written by the pipeline's stages, inside rendering
@@ -357,6 +360,7 @@ struct Features {
     /// (`VK_KHR_compute_shader_derivatives`' structure is NV's, promoted: one type, one layout)
     derivatives: vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV<'static>,
     border: vk::PhysicalDeviceCustomBorderColorFeaturesEXT<'static>,
+    min_lod: vk::PhysicalDeviceImageViewMinLodFeaturesEXT<'static>,
     fault: vk::PhysicalDeviceFaultFeaturesEXT<'static>,
     present_id: vk::PhysicalDevicePresentIdFeaturesKHR<'static>,
     heap: crate::heapapi::Features,
@@ -377,6 +381,7 @@ struct Optional {
     divisor: bool,
     conservative: bool,
     border: bool,
+    min_lod: bool,
     /// (required: its features are read only where the device has it)
     maintenance5: bool,
     /// `VK_KHR_compute_shader_derivatives`, else NV's: derivatives in compute programs (the
@@ -419,6 +424,7 @@ impl Optional {
             divisor: has(ash::ext::vertex_attribute_divisor::NAME),
             conservative: has(ash::ext::conservative_rasterization::NAME),
             border: has(ash::ext::custom_border_color::NAME),
+            min_lod: has(ash::ext::image_view_min_lod::NAME),
             maintenance5: has(ash::khr::maintenance5::NAME),
             derivatives: [
                 KHR_COMPUTE_SHADER_DERIVATIVES,
@@ -485,6 +491,7 @@ impl Optional {
             &[ash::ext::conservative_rasterization::NAME],
         );
         add(self.border, &[ash::ext::custom_border_color::NAME]);
+        add(self.min_lod, &[ash::ext::image_view_min_lod::NAME]);
         add(self.derivatives.is_some(), self.derivatives.as_slice());
         add(self.swapchain, &[ash::khr::swapchain::NAME]);
         add(self.marker, &[ash::amd::buffer_marker::NAME]);
@@ -533,6 +540,7 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
     let mut maintenance5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
     let mut derivatives = vk::PhysicalDeviceComputeShaderDerivativesFeaturesNV::default();
     let mut border = vk::PhysicalDeviceCustomBorderColorFeaturesEXT::default();
+    let mut min_lod = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default();
     let mut fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
     let mut present_id = vk::PhysicalDevicePresentIdFeaturesKHR::default();
     let mut heap = crate::heapapi::Features::default();
@@ -577,6 +585,9 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
         if opt.border {
             f2 = f2.push_next(&mut border);
         }
+        if opt.min_lod {
+            f2 = f2.push_next(&mut min_lod);
+        }
         if opt.fault {
             f2 = f2.push_next(&mut fault);
         }
@@ -614,6 +625,7 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
     f.maintenance5 = unlinked(maintenance5, |t| t.p_next = null);
     f.derivatives = unlinked(derivatives, |t| t.p_next = null);
     f.border = unlinked(border, |t| t.p_next = null);
+    f.min_lod = unlinked(min_lod, |t| t.p_next = null);
     f.fault = unlinked(fault, |t| t.p_next = null);
     f.present_id = unlinked(present_id, |t| t.p_next = null);
     f.heap = unlinked(heap, |t| t.p_next = null);
@@ -1207,6 +1219,7 @@ impl Device {
                 border_colors: opt.border
                     && f.border.custom_border_colors == vk::TRUE
                     && f.border.custom_border_color_without_format == vk::TRUE,
+                min_lod: opt.min_lod && f.min_lod.min_lod == vk::TRUE,
                 breadcrumbs,
                 buffer_marker: opt.marker,
                 checkpoints: opt.checkpoints,
@@ -1324,6 +1337,7 @@ impl Device {
         bias.least_representable_value_force_unorm_representation = vk::FALSE;
         bias.float_representation = vk::FALSE;
         let (mut maintenance5, mut border, mut fault) = (f.maintenance5, f.border, f.fault);
+        let mut min_lod = f.min_lod;
         let mut derivatives = f.derivatives;
         let mut present_id = f.present_id;
         let mut heap = f.heap;
@@ -1381,6 +1395,9 @@ impl Device {
         }
         if opt.border {
             f2 = f2.push_next(&mut border);
+        }
+        if opt.min_lod {
+            f2 = f2.push_next(&mut min_lod);
         }
         if opt.fault {
             f2 = f2.push_next(&mut fault);

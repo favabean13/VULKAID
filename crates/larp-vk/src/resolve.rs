@@ -96,6 +96,7 @@ impl List {
                     dim: vk::ImageViewType::TYPE_2D,
                     mips: (mip, 1),
                     layers: (layer, 1),
+                    min_lod: 0.0,
                 },
                 ViewUse::Target,
             )

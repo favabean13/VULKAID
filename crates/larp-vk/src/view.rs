@@ -33,6 +33,9 @@ pub struct ViewDesc {
     pub mips: (u32, u32),
     /// First array layer and how many (of a 3D image's render-target view: depth slices).
     pub layers: (u32, u32),
+    /// The least level of detail sampled, in the image's levels (D3D12's
+    /// `ResourceMinLODClamp`); none at or below the first mip level.
+    pub min_lod: f32,
 }
 
 pub struct ImageView {
@@ -53,6 +56,7 @@ pub struct ImageView {
     /// ([`ImageView::create_info`]).
     view_type: vk::ImageViewType,
     swizzle: vk::ComponentMapping,
+    min_lod: f32,
 }
 
 /// A texture view as a title describes it: the format as DXGI numbers it (0: the image's own),
@@ -67,6 +71,9 @@ pub struct TexView {
     pub layers: (u32, u32),
     pub mapping: u32,
     pub used: ViewUse,
+    /// The least level of detail sampled (an `f32`'s bits; 0: none), in the
+    /// image's levels: D3D12's `ResourceMinLODClamp` (sampled views only).
+    pub min_lod: u32,
 }
 
 /// The identity component mapping, D3D12's `D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING`.
@@ -123,11 +130,20 @@ impl TexView {
                 },
             )
         };
+        let mips = to_end(self.mips, mips_all);
+        // (at most the view's last level, as Vulkan asks; none at its first)
+        let min_lod = f32::from_bits(self.min_lod);
+        let min_lod = if self.used == ViewUse::Sampled && min_lod > mips.0 as f32 {
+            min_lod.min((mips.0 + mips.1.max(1) - 1) as f32)
+        } else {
+            0.0
+        };
         ViewDesc {
             format,
             dim: self.dim,
-            mips: to_end(self.mips, mips_all),
+            mips,
             layers: to_end(self.layers, layers_all),
+            min_lod,
         }
     }
 }
@@ -244,7 +260,16 @@ impl ImageView {
         let (mip, mips) = desc.mips;
         let (base_layer, layers) = desc.layers;
         let mut usage_info = vk::ImageViewUsageCreateInfo::default().usage(view_usage(used));
-        let info = view_info(image, &desc)?.push_next(&mut usage_info);
+        let mut min_lod_info = vk::ImageViewMinLodCreateInfoEXT::default().min_lod(desc.min_lod);
+        let min_lod = if device.caps.min_lod {
+            desc.min_lod
+        } else {
+            0.0
+        };
+        let mut info = view_info(image, &desc)?.push_next(&mut usage_info);
+        if min_lod > 0.0 {
+            info = info.push_next(&mut min_lod_info);
+        }
         let raw = unsafe { device.raw.create_image_view(&info, None) }
             .map_err(vk_err("vkCreateImageView"))?;
         Ok(Self {
@@ -264,6 +289,7 @@ impl ImageView {
             base_layer,
             view_type: desc.dim,
             swizzle: desc.format.swizzle,
+            min_lod,
         })
     }
 
@@ -282,6 +308,11 @@ impl ImageView {
                 base_array_layer: self.base_layer,
                 layer_count: self.layers,
             })
+    }
+
+    /// The view's least level of detail (0: none), as it was made.
+    pub(crate) fn min_lod(&self) -> f32 {
+        self.min_lod
     }
 
     /// A view of one mip level of a 2D image (or of all its layers) as its own format: what a
@@ -324,6 +355,7 @@ impl ImageView {
                 dim,
                 mips: (mip, mips),
                 layers: (0, layers),
+                min_lod: 0.0,
             },
             used,
         )

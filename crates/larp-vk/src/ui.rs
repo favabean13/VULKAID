@@ -328,6 +328,7 @@ impl Ui {
                             dim: vk::ImageViewType::TYPE_2D,
                             mips: (0, 1),
                             layers: (0, 1),
+                            min_lod: 0.0,
                         },
                         ViewUse::Sampled,
                     )?

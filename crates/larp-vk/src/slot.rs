@@ -210,6 +210,7 @@ impl Resource {
             layers: (0, u32::MAX),
             mapping: if target { 0 } else { crate::IDENTITY_MAPPING },
             used,
+            min_lod: 0,
         })
     }
 

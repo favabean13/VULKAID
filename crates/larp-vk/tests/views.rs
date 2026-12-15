@@ -41,6 +41,7 @@ fn view(dim: vk::ImageViewType, mips: (u32, u32), layers: (u32, u32), used: View
         layers,
         mapping: IDENTITY_MAPPING,
         used,
+        min_lod: 0,
     }
 }
 
@@ -74,6 +75,27 @@ fn counts_to_the_end_and_mappings_resolve() {
         ..all
     };
     assert_eq!(of(storage.resolve(&i).format.swizzle), [S::IDENTITY; 4]);
+    // D3D12's least level of detail: kept where past the first level, at most the last.
+    let lod = |v: f32, used| {
+        TexView {
+            min_lod: v.to_bits(),
+            used,
+            mapping: 0,
+            ..all
+        }
+        .resolve(&i)
+        .min_lod
+    };
+    assert_eq!(lod(2.5, ViewUse::Sampled), 2.5);
+    assert_eq!(lod(9.0, ViewUse::Sampled), 6.0);
+    assert_eq!(lod(1.0, ViewUse::Sampled), 0.0);
+    assert_eq!(lod(3.0, ViewUse::Storage), 0.0);
+    let clamped = TexView {
+        min_lod: 3.5f32.to_bits(),
+        ..all
+    }
+    .resolve(&i);
+    assert!(View::image(&i, clamped, false).is_ok());
     assert!(View::image(&i, r, false).is_ok());
 }
 

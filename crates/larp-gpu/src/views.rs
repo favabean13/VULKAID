@@ -87,6 +87,7 @@ pub(crate) fn tex(
             0
         },
         used,
+        min_lod: 0,
     }
 }
 
