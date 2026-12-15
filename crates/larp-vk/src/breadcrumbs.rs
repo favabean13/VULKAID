@@ -402,6 +402,7 @@ impl Device {
                 && a.address_type != vk::DeviceFaultAddressTypeEXT::INSTRUCTION_POINTER_FAULT
             {
                 text.push_str(&crate::addresses::owner(low));
+                text.push_str(&crate::descriptor::slots_near(low));
             }
         }
         for v in &vendors {

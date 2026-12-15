@@ -196,6 +196,109 @@ struct HeapMemory {
     samplers: Region,
     /// A null view's bytes, copied into slots made null.
     null: Box<[u8]>,
+    /// With breadcrumbs: what each view slot was last written with ([`slots_near`]).
+    notes: Option<Arc<Notes>>,
+}
+
+/// With breadcrumbs (`crate::addresses::on`): what each slot of a heap's view region was last
+/// written with, for a fault report's look at the slots whose bytes name the faulting address
+/// ([`slots_near`]).
+struct Notes {
+    /// The view region's CPU address, its stride and slots.
+    at: usize,
+    stride: usize,
+    slots: u32,
+    what: Mutex<Vec<Option<Box<str>>>>,
+}
+
+impl Notes {
+    fn note(&self, slot: u32, what: impl FnOnce() -> String) {
+        if let Some(w) = self
+            .what
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(slot as usize)
+        {
+            *w = Some(what().into_boxed_str());
+        }
+    }
+}
+
+/// Every heap's [`Notes`], while the heap lives.
+static NOTES: Mutex<Vec<std::sync::Weak<Notes>>> = Mutex::new(Vec::new());
+
+/// A view as a fault report tells it: its kind and, for an image, what the image is.
+fn told(view: &View) -> String {
+    match view {
+        View::Image { image, .. } => format!(
+            "{view:?} of {}",
+            crate::addresses::told(vk::Handle::as_raw(*image))
+                .unwrap_or_else(|| "an image not described".into())
+        ),
+        View::Sampled(v) | View::Storage(v) => format!(
+            "{view:?} of {}",
+            crate::addresses::told(vk::Handle::as_raw(v.image))
+                .unwrap_or_else(|| "an image not described".into())
+        ),
+        _ => format!("{view:?}"),
+    }
+}
+
+/// With breadcrumbs: the view slots whose bytes, read as an address (whole, or shifted by
+/// 8 or 12 bits, in any dword-aligned 8 bytes), come within 16 MiB of `address` or of it
+/// without bit 47 (a fault report's address may be sign-extended or tagged), with what each
+/// was last written with: a descriptor of another kind read as the shader's, or one that
+/// went stale, shows here. Empty when nothing is noted.
+pub(crate) fn slots_near(address: u64) -> String {
+    const NEAR: u64 = 16 << 20;
+    const LOW48: u64 = 0x0000_ffff_ffff_ffff;
+    let targets = [address & LOW48, address & LOW48 & !(1 << 47)];
+    let heaps: Vec<Arc<Notes>> = NOTES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .collect();
+    if heaps.is_empty() {
+        return String::new();
+    }
+    let mut found = Vec::new();
+    let mut count = 0u64;
+    for (h, notes) in heaps.iter().enumerate() {
+        let bytes = notes.slots as usize * notes.stride;
+        let mut copy = vec![0u8; bytes];
+        // SAFETY: the view region of a live heap's mapping (its notes are alive with it).
+        unsafe { std::ptr::copy_nonoverlapping(notes.at as *const u8, copy.as_mut_ptr(), bytes) };
+        let what = notes.what.lock().unwrap_or_else(|e| e.into_inner());
+        for (slot, d) in copy.chunks_exact(notes.stride).enumerate() {
+            let hit = (0..d.len().saturating_sub(7)).step_by(4).any(|k| {
+                let v = u64::from_le_bytes(d[k..k + 8].try_into().unwrap_or_default());
+                v != 0
+                    && [0u32, 8, 12].iter().any(|&s| {
+                        let a = (v << s) & LOW48;
+                        a >= 1 << 32 && targets.iter().any(|&t| a.abs_diff(t) < NEAR)
+                    })
+            });
+            if !hit {
+                continue;
+            }
+            count += 1;
+            if found.len() < 12 {
+                let hex: String = d.iter().map(|b| format!("{b:02x}")).collect();
+                let last = what.get(slot).and_then(|w| w.as_deref()).unwrap_or(
+                    "nothing noted (written before the notes, or by a copy of unnoted slots)",
+                );
+                found.push(format!(
+                    "heap {h} slot {slot}: {hex}, last written with {last}"
+                ));
+            }
+        }
+    }
+    format!(
+        " [view slots whose bytes name it: {count}{}{}]",
+        if found.is_empty() { "" } else { "; " },
+        found.join("; ")
+    )
 }
 
 // SAFETY: the mapping is plain memory; slots are written as D3D12's are (a slot by one thread).
@@ -550,6 +653,11 @@ impl DescriptorHeaps {
     pub fn null_views(&self, from: u32, n: u32) {
         let n = n.min((self.views + self.spare()).saturating_sub(from));
         if let Some(m) = &self.memory {
+            if let Some(notes) = &m.notes {
+                for slot in from..from + n {
+                    notes.note(slot, || "Null (made null)".into());
+                }
+            }
             for slot in from..from + n {
                 // SAFETY: a slot of the region (`n` is bounded by it), the null's size.
                 unsafe {
@@ -625,7 +733,23 @@ impl DescriptorHeaps {
             return;
         }
         match &self.memory {
-            Some(m) => m.views.copy(to, from, n),
+            Some(m) => {
+                if let Some(notes) = &m.notes {
+                    let mut what = notes.what.lock().unwrap_or_else(|e| e.into_inner());
+                    let moved: Vec<Option<Box<str>>> = (from..from + n)
+                        .map(|s| what.get(s as usize).cloned().flatten())
+                        .collect();
+                    for (i, w) in moved.into_iter().enumerate() {
+                        if let Some(slot) = what.get_mut(to as usize + i) {
+                            *slot = w.map(|w| {
+                                format!("a copy of slot {}: {w}", from as usize + i)
+                                    .into_boxed_str()
+                            });
+                        }
+                    }
+                }
+                m.views.copy(to, from, n)
+            }
             None => self.copy(self.view_set, to, from, n),
         }
     }
@@ -818,17 +942,33 @@ impl HeapMemory {
                 "the null view's descriptor was not written: zeros stand in"
             );
         }
+        let notes = crate::addresses::on().then(|| {
+            let notes = Arc::new(Notes {
+                at: views_region.at as usize,
+                stride: views_region.stride,
+                slots: views,
+                what: Mutex::new(vec![None; views as usize + 1]),
+            });
+            let mut all = NOTES.lock().unwrap_or_else(|e| e.into_inner());
+            all.retain(|n| n.strong_count() > 0);
+            all.push(Arc::downgrade(&notes));
+            notes
+        });
         Ok(Self {
             buffer,
             memory,
             views: views_region,
             samplers: samplers_region,
             null,
+            notes,
         })
     }
 
     /// Slot `slot` of the view region as `view` describes.
     fn write_view(&self, device: &Device, slot: u32, view: &View) {
+        if let Some(n) = &self.notes {
+            n.note(slot, || told(view));
+        }
         let range: h::DeviceAddressRange;
         let (ty, data) = match view {
             View::Null => {

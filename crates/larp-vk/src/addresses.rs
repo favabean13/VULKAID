@@ -53,6 +53,14 @@ pub(crate) fn describe(handle: u64, what: impl FnOnce() -> String) {
     }
 }
 
+/// What [`describe`] was told of the object of raw handle `handle`.
+pub(crate) fn told(handle: u64) -> Option<String> {
+    BOOK.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|b| b.described.get(&handle).cloned())
+}
+
 /// The debug messenger's callback for `DEVICE_ADDRESS_BINDING` messages.
 pub(crate) unsafe extern "system" fn report(
     _severity: vk::DebugUtilsMessageSeverityFlagsEXT,
@@ -148,6 +156,19 @@ pub(crate) fn owner(address: u64) -> String {
         return String::new();
     };
     let a = plain(address);
+    let mut text = at(book, a);
+    if a & 1 << 47 != 0 {
+        text.push_str(&format!(
+            " [without bit 47, {:#x}:{}",
+            a & !(1 << 47),
+            &at(book, a & !(1 << 47))[1..]
+        ));
+    }
+    text
+}
+
+/// [`owner`] of the plain address `a`.
+fn at(book: &Book, a: u64) -> String {
     let now = Instant::now();
     let ago = |t: Instant| now.duration_since(t).as_secs_f64() * 1e3;
     let mut parts = Vec::new();
