@@ -4919,7 +4919,7 @@ impl State {
         let Some((op, target, before)) = before else { return };
         let Some(texture) = crate::resource::host_made(target as This) else { return };
         let Some(after) = crate::capture::probe_cells(&list.list, texture) else { return };
-        crate::capture::cells_of_draw(op, target, before, after);
+        crate::capture::cells_of_draw(op, target, before, after, texture.d3d().Format.0 as u32);
         CELLS_READ.with(|c| c.set((std::ptr::from_ref(list) as usize, target, after)));
     }
 

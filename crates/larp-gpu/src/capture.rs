@@ -900,8 +900,9 @@ struct Cells {
     /// Slots handed out.
     next: u64,
     /// Per draw: frame, its line in the frame's operations, the target,
-    /// the grid's first slot before the draw and after it.
-    draws: Vec<(u64, u64, usize, u64, u64)>,
+    /// the grid's first slot before the draw and after it, the target's
+    /// DXGI format.
+    draws: Vec<(u64, u64, usize, u64, u64, u32)>,
     /// Draws not read for want of slots.
     full: u64,
 }
@@ -910,7 +911,8 @@ struct Cells {
 static CELL_READS: std::sync::Mutex<Option<Cells>> = std::sync::Mutex::new(None);
 
 /// With `LARP_DUMP_TARGETS`, in a listed frame: records copies of a grid
-/// of pixels of `texture` (a bound render target of 8-bit colour, level 0)
+/// of pixels of `texture` (a bound render target of 8-bit colour or of
+/// floats ([`cell_floats`]: the lighting's targets), level 0)
 /// into the readback buffer, and gives the grid's first slot. Called before
 /// and after a draw, the two say which of the grid's pixels the draw
 /// changed ([`cells_of_draw`]): the draw that put something where nothing
@@ -921,7 +923,7 @@ pub(crate) fn probe_cells(list: &crate::cmd::List, texture: &crate::res::Res) ->
         return None;
     }
     let d = texture.d3d();
-    if !matches!(d.Format.0, 27..=29 | 87 | 90 | 91)
+    if !(matches!(d.Format.0, 27..=29 | 87 | 90 | 91) || cell_floats(d.Format.0 as u32).is_some())
         || d.SampleDesc.Count != 1
         || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
         || d.Width < 64
@@ -969,11 +971,72 @@ pub(crate) fn probe_cells(list: &crate::cmd::List, texture: &crate::res::Res) ->
 /// Notes a draw (line `op` of the frame's operations) into `target` whose
 /// grid was read into the slots from `before` and, after it, from `after`.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn cells_of_draw(op: u64, target: usize, before: u64, after: u64) {
+pub(crate) fn cells_of_draw(op: u64, target: usize, before: u64, after: u64, format: u32) {
     let window = crate::queue::presented() + 1;
     let frame = recorded(window).unwrap_or(window);
     if let Some(cells) = CELL_READS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        cells.draws.push((frame, op, target, before, after));
+        cells.draws.push((frame, op, target, before, after, format));
+    }
+}
+
+/// How a float target's texel is laid out, for `frame-<n>-cells.txt`: its
+/// channels as 32-bit floats, 16-bit floats or R11G11B10 (typeless members
+/// of those families read as floats). `None`: not a float target.
+#[cfg(feature = "diagnostics")]
+fn cell_floats(format: u32) -> Option<CellFloats> {
+    Some(match format {
+        1 | 2 => CellFloats::F32(4),
+        15 | 16 => CellFloats::F32(2),
+        39 | 41 => CellFloats::F32(1),
+        9 | 10 => CellFloats::F16(4),
+        33 | 34 => CellFloats::F16(2),
+        53 | 54 => CellFloats::F16(1),
+        26 => CellFloats::R11G11B10,
+        _ => return None,
+    })
+}
+
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy)]
+enum CellFloats {
+    F32(usize),
+    F16(usize),
+    R11G11B10,
+}
+
+#[cfg(feature = "diagnostics")]
+impl CellFloats {
+    fn bytes(self) -> usize {
+        match self {
+            Self::F32(n) => 4 * n,
+            Self::F16(n) => 2 * n,
+            Self::R11G11B10 => 4,
+        }
+    }
+
+    /// The texel at `b` as its channels' values, comma-separated.
+    fn text(self, b: &[u8]) -> String {
+        // A small float of `bits` bits, 5 of them exponent, unsigned when `sign` is false.
+        let small = |v: u32, mantissa: u32, sign: bool| -> f32 {
+            let e = (v >> mantissa) & 31;
+            let m = v & ((1 << mantissa) - 1);
+            let s = if sign && v >> (mantissa + 5) & 1 == 1 { -1.0 } else { 1.0 };
+            s * match e {
+                0 => m as f32 / (1 << mantissa) as f32 * 2f32.powi(-14),
+                31 if m == 0 => f32::INFINITY,
+                31 => f32::NAN,
+                _ => (1.0 + m as f32 / (1 << mantissa) as f32) * 2f32.powi(e as i32 - 15),
+            }
+        };
+        let values: Vec<f32> = match self {
+            Self::F32(n) => (0..n).map(|i| f32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]])).collect(),
+            Self::F16(n) => (0..n).map(|i| small(u32::from(u16::from_le_bytes([b[2 * i], b[2 * i + 1]])), 10, true)).collect(),
+            Self::R11G11B10 => {
+                let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                vec![small(v & 0x7ff, 6, false), small(v >> 11 & 0x7ff, 6, false), small(v >> 22, 5, false)]
+            }
+        };
+        values.iter().map(|v| format!("{v:.4}")).collect::<Vec<_>>().join(",")
     }
 }
 
@@ -1010,19 +1073,32 @@ fn dump_cells(frame: u64) {
         };
         let _ = writeln!(
             file,
-            "grid {}x{} of each draw's first target; {} draws read, {} not for want of slots",
+            "grid {}x{} of each draw's first target (after the target, its DXGI format; a float target's cells as values); {} draws read, {} not for want of slots",
             CELLS.0,
             CELLS.1,
             mine.len(),
             full
         );
-        for &(_, op, target, before, after) in &mine {
-            let changed: Vec<String> = (0..u64::from(CELLS.0 * CELLS.1))
-                .filter(|&i| at(before + i) != at(after + i))
-                .map(|i| format!("{i}:{:08x}>{:08x}", at(before + i), at(after + i)))
-                .collect();
+        for &(_, op, target, before, after, format) in &mine {
+            let changed: Vec<String> = match cell_floats(format) {
+                // (a float target's cells as values: `cell:r,g,b>r,g,b`)
+                Some(kind) => {
+                    let texel = |slot: u64| {
+                        let o = (SLOT * slot) as usize;
+                        &bytes[o..o + kind.bytes()]
+                    };
+                    (0..u64::from(CELLS.0 * CELLS.1))
+                        .filter(|&i| texel(before + i) != texel(after + i))
+                        .map(|i| format!("{i}:{}>{}", kind.text(texel(before + i)), kind.text(texel(after + i))))
+                        .collect()
+                }
+                None => (0..u64::from(CELLS.0 * CELLS.1))
+                    .filter(|&i| at(before + i) != at(after + i))
+                    .map(|i| format!("{i}:{:08x}>{:08x}", at(before + i), at(after + i)))
+                    .collect(),
+            };
             if !changed.is_empty() {
-                let _ = writeln!(file, "{op} {target:#x} {}", changed.join(" "));
+                let _ = writeln!(file, "{op} {target:#x} f{format} {}", changed.join(" "));
             }
         }
     }
