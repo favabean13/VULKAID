@@ -2137,6 +2137,10 @@ pub(crate) struct HostList {
     /// bandaid (the same): the list was opened since its last `clear`, so that `reset` skips a second `clear` of a
     /// list `release` cleared.
     dirty: std::sync::atomic::AtomicBool,
+    /// The syncs (low word) and accesses (high word) before of the title's
+    /// deactivations since the list's last activation
+    /// ([`HostList::releases`]).
+    released: std::sync::atomic::AtomicU64,
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
@@ -6286,6 +6290,7 @@ impl Host {
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 dirty: std::sync::atomic::AtomicBool::new(true),
+                released: std::sync::atomic::AtomicU64::new(0),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
@@ -9818,6 +9823,22 @@ impl HostList {
     /// with nothing of its last recording kept. Only after the list's last
     /// submission finished (a host list is submitted again only after
     /// that), and with the list closed.
+    /// A title barrier call's deactivations `released` (sync and access
+    /// before, `crate::barriers`): kept with the list's earlier ones and
+    /// `None`, or, where the call `activates`, all of them taken (`None` if
+    /// there are none).
+    pub(crate) fn releases(&self, released: [u32; 2], activates: bool) -> Option<[u32; 2]> {
+        let word = u64::from(released[0]) | (u64::from(released[1]) << 32);
+        if !activates {
+            if word != 0 {
+                self.released.fetch_or(word, Ordering::Relaxed);
+            }
+            return None;
+        }
+        let all = self.released.swap(0, Ordering::Relaxed) | word;
+        (all != 0).then(|| [all as u32, (all >> 32) as u32])
+    }
+
     pub(crate) fn reset(&self) {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -9900,6 +9921,7 @@ impl HostList {
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.dirty.store(false, Ordering::Relaxed);
+        self.released.store(0, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();

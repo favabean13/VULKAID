@@ -183,7 +183,12 @@ pub fn barrier_sync(bits: u32) -> vk::PipelineStageFlags2 {
     let pairs: [(u32, S); 16] = [
         (0x2, S::ALL_GRAPHICS),
         (0x4, S::INDEX_INPUT),
-        (0x8, S::PRE_RASTERIZATION_SHADERS),
+        // (D3D12's vertex shading reads vertex buffers: Vulkan's attribute fetch is a stage of its
+        // own, outside the shaders')
+        (
+            0x8,
+            S::from_raw(S::VERTEX_ATTRIBUTE_INPUT.as_raw() | S::PRE_RASTERIZATION_SHADERS.as_raw()),
+        ),
         (0x10, S::FRAGMENT_SHADER),
         (
             0x20,
@@ -201,19 +206,25 @@ pub fn barrier_sync(bits: u32) -> vk::PipelineStageFlags2 {
         (
             0x1000,
             S::from_raw(
-                S::PRE_RASTERIZATION_SHADERS.as_raw()
+                S::VERTEX_ATTRIBUTE_INPUT.as_raw()
+                    | S::PRE_RASTERIZATION_SHADERS.as_raw()
                     | S::FRAGMENT_SHADER.as_raw()
                     | S::COMPUTE_SHADER.as_raw(),
             ),
         ),
         (
             0x2000,
-            S::from_raw(S::PRE_RASTERIZATION_SHADERS.as_raw() | S::COMPUTE_SHADER.as_raw()),
+            S::from_raw(
+                S::VERTEX_ATTRIBUTE_INPUT.as_raw()
+                    | S::PRE_RASTERIZATION_SHADERS.as_raw()
+                    | S::COMPUTE_SHADER.as_raw(),
+            ),
         ),
         (0x4000, S::ACCELERATION_STRUCTURE_COPY_KHR),
+        // (a fill, `ClearUnorderedAccessView*`'s: synchronization validation counts it a copy)
         (
             0x8000,
-            S::from_raw(S::CLEAR.as_raw() | S::COMPUTE_SHADER.as_raw()),
+            S::from_raw(S::CLEAR.as_raw() | S::COPY.as_raw() | S::COMPUTE_SHADER.as_raw()),
         ),
         (
             0x180_0000,
@@ -227,6 +238,18 @@ pub fn barrier_sync(bits: u32) -> vk::PipelineStageFlags2 {
         .iter()
         .filter(|(b, _)| bits & b != 0)
         .fold(S::NONE, |s, (_, v)| s | *v)
+}
+
+/// One side of a D3D12 barrier (a sync and an access) as Vulkan's stages and accesses:
+/// [`barrier_sync`] and [`barrier_access`], with unordered access in the UAV clear's sync also
+/// the transfer write of the fill that clear records.
+pub fn barrier_scope(sync: u32, access: u32) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
+    use vk::AccessFlags2 as A;
+    let (stages, mut accesses) = (barrier_sync(sync), barrier_access(access));
+    if sync & 0x8000 != 0 && accesses.contains(A::SHADER_STORAGE_WRITE) {
+        accesses |= A::TRANSFER_WRITE;
+    }
+    (stages, accesses)
 }
 
 /// D3D12's barrier access bits (`D3D12_BARRIER_ACCESS`) as Vulkan's accesses: none

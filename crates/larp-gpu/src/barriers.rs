@@ -7,7 +7,14 @@
 //! entries as global barriers, one per entry with its four values
 //! unchanged (those that order nothing on the host, SyncBefore or
 //! SyncAfter NONE, are dropped), and its texture entries as texture
-//! barriers on the host textures ([`Read::texture`]). A buffer barrier's
+//! barriers on the host textures ([`Read::texture`]). What a dropped
+//! SyncAfter NONE entry (a deactivation) orders is kept for the list's
+//! next activation: D3D12 completes barriers in queued order
+//! (DirectX-Specs `D3D12EnhancedBarriers.md`, "Barrier Ordering"), so the
+//! work ahead of a deactivation is done before a later activation of
+//! memory it may share (an aliased resource) lets its own work start;
+//! Vulkan orders nothing past a barrier its scopes do not name
+//! ([`Read::releases`]). A buffer barrier's
 //! resource has no host counterpart: a title buffer's bytes are served by
 //! whichever host buffer holds their address (its host copy,
 //! `crate::shadow`; the graphics heap's one buffer, `crate::heapfeed`; a
@@ -606,6 +613,12 @@ pub(crate) struct Read {
     seen_globals: crate::host::FastSet<Global>,
     /// Entries dropped: SyncBefore NONE; SyncAfter NONE (SyncBefore not).
     pub(crate) dropped: [u32; 2],
+    /// The sync and access before of the call's deactivations (entries,
+    /// buffer or texture, with SyncAfter NONE and SyncBefore not), and the
+    /// sync and access after of its activations (SyncBefore NONE, SyncAfter
+    /// not): [`Read::releases`]'s, accesses as [`or_access`] keeps them.
+    released: [u32; 2],
+    activated: [u32; 2],
     /// Whether a kept entry orders execute-indirect after it
     /// ([`Global::orders_indirect`]).
     pub(crate) orders_indirect: bool,
@@ -649,6 +662,8 @@ pub(crate) struct Read {
 pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.kept.clear();
     read.dropped = [0; 2];
+    read.released = [0; 2];
+    read.activated = [0; 2];
     read.orders_indirect = false;
     read.widened = 0;
     read.any_access = 0;
@@ -796,7 +811,7 @@ impl Read {
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
     fn texture(&mut self, r: &TextureRecord) {
-        
+        self.scopes(Global { sync: r.sync, access: r.access });
         let resource = r.resource as crate::object::This;
         let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
             self.refused += 1;
@@ -845,8 +860,36 @@ impl Read {
         self.kept.push(g);
     }
 
+    /// Notes `g`'s side that a deactivation or activation leaves out
+    /// ([`Read::releases`]).
+    fn scopes(&mut self, g: Global) {
+        if g.sync[0] != SYNC_NONE && g.sync[1] == SYNC_NONE {
+            self.released[0] |= g.sync[0];
+            or_access(&mut self.released[1], g.access[0]);
+        } else if g.sync[0] == SYNC_NONE && g.sync[1] != SYNC_NONE {
+            self.activated[0] |= g.sync[1];
+            or_access(&mut self.activated[1], g.access[1]);
+        }
+    }
+
+    /// The call's deactivations, added to those of the list since its last
+    /// activation; at the call's first activation, all of them as one kept
+    /// entry from their syncs and accesses before to the activations' after
+    /// (in the call's Barrier call, which orders as its entries do). A list
+    /// starts with a full barrier (`larp_vk` `List::begin`), so a scope
+    /// from an earlier list needs none.
+    fn releases(&mut self, list: &HostList) {
+        let Some([sync, access]) = list.releases(self.released, self.activated[0] != SYNC_NONE) else {
+            return;
+        };
+        self.keep(Global { sync: [sync, self.activated[0]], access: [access_of(access), access_of(self.activated[1])] });
+        #[cfg(feature = "diagnostics")]
+        stats::add(stats::ACTIVATIONS_ORDERED, 1);
+    }
+
     /// One entry of a group: kept, dropped, or made [`FULL`].
     fn take(&mut self, g: Global) {
+        self.scopes(g);
         if !g.known() {
             #[cfg(feature = "diagnostics")]
             stats::add(stats::UNKNOWN_VALUES, 1);
@@ -859,6 +902,24 @@ impl Read {
             self.keep(g);
         }
     }
+}
+
+/// The bit [`or_access`] sets for COMMON (every access), which no other
+/// bits can stand for.
+const ACCESS_ANY: u32 = 0x4000_0000;
+
+/// `access` (a title entry's) into `into`: nothing for NO_ACCESS, the
+/// [`ACCESS_ANY`] bit for COMMON.
+fn or_access(into: &mut u32, access: u32) {
+    if access & ACCESS_NO_ACCESS == 0 {
+        *into |= if access == ACCESS_COMMON { ACCESS_ANY } else { access };
+    }
+}
+
+/// What [`or_access`] gathered as an access: COMMON for the [`ACCESS_ANY`]
+/// bit or for nothing (a scope with no access named: any).
+fn access_of(access: u32) -> u32 {
+    if access & ACCESS_ANY != 0 { ACCESS_COMMON } else { access }
 }
 
 /// The ops line of a title call `(count, groups)` that [`read`] read into
@@ -1119,12 +1180,13 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list: &crate::cmd::List, globals: &[Global], textures: &[Texture]) {
-    use larp_vk::d3d12::{barrier_access, barrier_sync};
+    use larp_vk::d3d12::barrier_scope;
     use larp_vk::vk::{AccessFlags2, PipelineStageFlags2};
     let (mut src, mut dst) = ((PipelineStageFlags2::NONE, AccessFlags2::NONE), (PipelineStageFlags2::NONE, AccessFlags2::NONE));
     let mut add = |sync: [u32; 2], access: [u32; 2]| {
-        src = (src.0 | barrier_sync(sync[0]), src.1 | barrier_access(access[0]));
-        dst = (dst.0 | barrier_sync(sync[1]), dst.1 | barrier_access(access[1]));
+        let (b, a) = (barrier_scope(sync[0], access[0]), barrier_scope(sync[1], access[1]));
+        src = (src.0 | b.0, src.1 | b.1);
+        dst = (dst.0 | a.0, dst.1 | a.1);
     };
     for g in globals {
         add(g.sync, g.access);
@@ -1181,6 +1243,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     }
     READ.with_borrow_mut(|read| {
         self::read(count, groups, read);
+        read.releases(list);
         read.widen();
         read.host_access();
         read.dedup_globals();
@@ -1573,7 +1636,8 @@ pub(crate) mod stats {
     pub(crate) const TWINS_IN: usize = 31;
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 34;
+    pub(crate) const ACTIVATIONS_ORDERED: usize = 34;
+    const COUNTERS: usize = 35;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -1634,7 +1698,8 @@ pub(crate) mod stats {
             "  title barriers per frame: {:.1} calls ({:.1} with nothing passed to the host, {:.1} with an entry \
              ordering execute-indirect after it); entries {:.1} buffer, {:.1} texture; of the buffer entries {:.1} \
              kept as global barriers ({:.1} of them given any access, their pair being none a global barrier takes), \
-             dropped {:.1} with SyncBefore NONE and {:.1} with SyncAfter NONE; of the texture entries {:.1} passed as \
+             dropped {:.1} with SyncBefore NONE and {:.1} with SyncAfter NONE ({:.1} calls given one entry from the \
+             list's deactivations to their activations); of the texture entries {:.1} passed as \
              texture barriers on their host textures and {:.1} not (the host refused the texture; must be 0); {:.1} \
              groups of an unknown type or count and {:.1} entries with a value outside the title's mappings, each \
              made a full barrier; of the buffer entries {most}, {:.1} name {} other objects",
@@ -1647,6 +1712,7 @@ pub(crate) mod stats {
             c[ANY_ACCESS],
             c[DROPPED_BEFORE],
             c[DROPPED_AFTER],
+            c[ACTIVATIONS_ORDERED],
             c[TEXTURES_PASSED],
             c[TEXTURES_REFUSED],
             c[UNKNOWN_GROUPS],
