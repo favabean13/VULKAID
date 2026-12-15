@@ -22,6 +22,7 @@
 
 mod adapter;
 mod alloc;
+mod binary;
 mod bind;
 mod breadcrumbs;
 mod copy;
@@ -60,6 +61,7 @@ mod view;
 pub use adapter::{Adapter, adapters};
 pub use alloc::{HeapBytes, How, PlacedImage, Placement, SMALL_MOST, TextureHeaps};
 pub use ash::vk;
+pub use binary::{Binary, Made, PipelineBinaries, binaries};
 pub use bind::{Resolve, RootArg, RootMap, Target, UserFrom};
 pub use breadcrumbs::Breadcrumbs;
 pub use copy::{Box3, Placed, Subresource, subresource};

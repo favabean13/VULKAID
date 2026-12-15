@@ -43,7 +43,7 @@ if (-not (Test-Path $title -PathType Leaf)) { throw "no game at ${title}: run co
 
 # options.ini: `key = value` lines, `;` starts a comment. A key left out keeps the value below.
 $ini = Join-Path $here 'options.ini'
-$opt = @{ frame_rate = '60'; stream_budget = 'default'; warm_up = 'used'; mfg_unlocker = 'off'; resolution = 'default'; display_mode = 'window'; monitor = 'main'; priority = 'normal'; ds_triggers = 'auto'; ds_lightbar = 'default'; cache_dir = 'default'; data_dir = 'default'; dlss_dir = 'none'; fsr_dir = 'none' }
+$opt = @{ frame_rate = '60'; stream_budget = 'default'; warm_up = 'all'; mfg_unlocker = 'off'; resolution = 'default'; display_mode = 'window'; monitor = 'main'; priority = 'normal'; ds_triggers = 'auto'; ds_lightbar = 'default'; cache_dir = 'default'; data_dir = 'default'; dlss_dir = 'none'; fsr_dir = 'none' }
 # The launcher's other rows: each key's default, its values, and the switches a value sets (a value with none
 # leaves the game's own or the F10 menu's choice). The launcher's table of them is apps\bandaid-launcher\src\ini.rs.
 $extra = [ordered]@{
@@ -131,8 +131,8 @@ $switches = [ordered]@{
     LARP_NO_BOOST = '1'; LARP_ARENA_KEEP = '256'; LARP_HOST_DEDUPE = '1'; LARP_EXEC_HELP = '1'
     LARP_COPY_FAST = '1'; LARP_VIEW_LEAKS = '1'; LARP_VIEW_FINISH_GUARD = '1'; LARP_AUDIO_MIX_UNLOCK = '1'
     LARP_APU_AHEAD = '1'; LARP_DSP_AHEAD = '1'; LARP_MADE_YIELD = '1'; LARP_CARD_MARKS = 'lists'
-    LARP_MESH_WARM = '1'; LARP_PIPE_SKIP = 'wide'; LARP_COMPILE_ASYNC = '1'; LARP_INPLACE = '1'; LARP_CONTROLS = 'mnk'
-    LARP_MOUSE_THREAD = '1'; LARP_MENU = 'imgui'; LARP_AUDIO_HELPER = 'fast'; LARP_WARM = 'used'; LARP_BACKBUFFER_BUDGET = 'fit'; LARP_DRIVER_CACHE_TRIM = '1'
+    LARP_MESH_WARM = '1'; LARP_INPLACE = '1'; LARP_CONTROLS = 'mnk'
+    LARP_MOUSE_THREAD = '1'; LARP_MENU = 'imgui'; LARP_AUDIO_HELPER = 'fast'; LARP_BACKBUFFER_BUDGET = 'fit'; LARP_DRIVER_CACHE_TRIM = '1'
     LARP_COPY_SLABS = '1'; LARP_ONE_MAKER = '1'; LARP_BUFFER_AHEAD = '1'; LARP_PLANE_COMPOSITE = '1'; LARP_HEAP_COPY_COMPACT = '1'
 }
 foreach ($k in $switches.Keys) { Set-Item "env:$k" $switches[$k] }
@@ -198,8 +198,9 @@ foreach ($k in 'cache_dir', 'data_dir', 'dlss_dir', 'fsr_dir') {
     if ($opt[$k] -notin 'default', 'none' -and -not [IO.Path]::IsPathRooted($opt[$k])) { $opt[$k] = Join-Path $here $opt[$k] }
 }
 $env:LARP_FRAME_RATE = $opt['frame_rate']
-# warm_up = all: every listed pipeline made at the start (LARP_WARM=all), not only those earlier runs drew with.
-if ($opt['warm_up'] -eq 'all') { $env:LARP_WARM = 'all' }
+# warm_up = used: only the pipelines earlier runs drew with made at the start (LARP_WARM=used), the rest at their
+# first draw. all (the default): every listed pipeline, each kept on disk on its own (pipeline binaries).
+if ($opt['warm_up'] -eq 'used') { $env:LARP_WARM = 'used' }
 # mfg_unlocker = on: the MFG Unlocker's winmm.dll is loaded before the graphics device (LARP_MFG_UNLOCKER=1).
 if ($opt['mfg_unlocker'] -eq 'on') { $env:LARP_MFG_UNLOCKER = '1' }
 # display_mode = borderless: the window starts borderless over its monitor (LARP_DISPLAY_MODE); Alt+Enter switches.

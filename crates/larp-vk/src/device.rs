@@ -86,6 +86,10 @@ pub struct Caps {
     /// ([`crate::descriptor`]), lifting the limit of one descriptor set (NVIDIA's 1,048,576
     /// views, less what a mutable slot counts against every kind).
     pub descriptor_heap: bool,
+    /// `VK_KHR_pipeline_binary` (unless `LARP_VK_BINARIES=0`): a pipeline's compiled code is
+    /// given out and taken back pipeline by pipeline ([`crate::binaries`]), not held in one
+    /// pipeline cache for the whole process.
+    pub pipeline_binary: bool,
     /// The smallest and largest subgroups the device runs (`VK_EXT_subgroup_size_control`).
     pub subgroup_sizes: (u32, u32),
     /// The stages whose programs may ask for a subgroup size.
@@ -276,6 +280,8 @@ pub struct Device {
     rings: Mutex<RingReaders>,
     /// `VK_EXT_descriptor_heap`'s functions and limits, where it is on.
     pub(crate) heap: Option<crate::heapapi::HeapMode>,
+    /// `VK_KHR_pipeline_binary`'s functions, where it is on.
+    pub(crate) binary: Option<crate::binary::Fns>,
 }
 
 /// Each ring buffer's readers: the user data sets of the root layouts that read it.
@@ -349,6 +355,7 @@ struct Features {
     fault: vk::PhysicalDeviceFaultFeaturesEXT<'static>,
     present_id: vk::PhysicalDevicePresentIdFeaturesKHR<'static>,
     heap: crate::heapapi::Features,
+    binary: crate::binary::Features,
 }
 
 /// The optional extensions, each with what else it needs.
@@ -384,6 +391,8 @@ struct Optional {
     calibrated: Option<&'static CStr>,
     /// (off with `LARP_VK_HEAPS=0`)
     descriptor_heap: bool,
+    /// (off with `LARP_VK_BINARIES=0`)
+    binary: bool,
 }
 
 impl Optional {
@@ -425,6 +434,8 @@ impl Optional {
             .find(|n| has(n)),
             descriptor_heap: has(crate::heapapi::NAME)
                 && std::env::var_os("LARP_VK_HEAPS").is_none_or(|v| v != "0"),
+            binary: has(crate::binary::NAME)
+                && std::env::var_os("LARP_VK_BINARIES").is_none_or(|v| v != "0"),
         }
     }
 
@@ -477,6 +488,7 @@ impl Optional {
         add(self.memory_budget, &[ash::ext::memory_budget::NAME]);
         add(self.calibrated.is_some(), self.calibrated.as_slice());
         add(self.descriptor_heap, &[crate::heapapi::NAME]);
+        add(self.binary, &[crate::binary::NAME]);
         add(
             self.swapchain && self.hdr_metadata,
             &[ash::ext::hdr_metadata::NAME],
@@ -512,6 +524,7 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
     let mut fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
     let mut present_id = vk::PhysicalDevicePresentIdFeaturesKHR::default();
     let mut heap = crate::heapapi::Features::default();
+    let mut binary = crate::binary::Features::default();
     {
         let mut f2 = vk::PhysicalDeviceFeatures2::default()
             .push_next(&mut v11)
@@ -561,6 +574,9 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
         if opt.descriptor_heap {
             f2 = f2.push_next(&mut heap);
         }
+        if opt.binary {
+            f2 = f2.push_next(&mut binary);
+        }
         unsafe { instance.get_physical_device_features2(pd, &mut f2) };
         f.core = f2.features;
     }
@@ -589,6 +605,7 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
     f.fault = unlinked(fault, |t| t.p_next = null);
     f.present_id = unlinked(present_id, |t| t.p_next = null);
     f.heap = unlinked(heap, |t| t.p_next = null);
+    f.binary = unlinked(binary, |t| t.p_next = null);
     f
 }
 
@@ -896,6 +913,11 @@ impl Device {
                     .then(|| crate::heapapi::HeapMode::load(&instance, physical, raw.handle()))
                     .flatten();
                 caps.descriptor_heap = heap.is_some();
+                let binary = caps
+                    .pipeline_binary
+                    .then(|| crate::binary::Fns::load(&instance, physical, raw.handle()))
+                    .flatten();
+                caps.pipeline_binary = binary.is_some();
                 if let Some(h) = &heap {
                     let p = &h.props;
                     tracing::info!(
@@ -1006,6 +1028,7 @@ impl Device {
                     pipeline_names: Mutex::default(),
                     rings: Mutex::default(),
                     heap,
+                    binary,
                 }))
             }
             Err(e) => {
@@ -1085,6 +1108,7 @@ impl Device {
             opt.checkpoints &= breadcrumbs && !opt.marker;
             let f = query(instance, pd, &opt);
             opt.descriptor_heap &= f.heap.descriptor_heap == vk::TRUE;
+            opt.binary &= f.binary.pipeline_binaries == vk::TRUE;
             lacks.extend(
                 required(&f)
                     .into_iter()
@@ -1158,6 +1182,7 @@ impl Device {
                 subgroup_size_stages: size.required_subgroup_size_stages,
                 vertex_subgroups: sub.supported_stages.contains(vk::ShaderStageFlags::VERTEX),
                 descriptor_heap: opt.descriptor_heap,
+                pipeline_binary: opt.binary,
             };
             let extra: Vec<&CStr> = options
                 .extra_device_extensions
@@ -1258,6 +1283,7 @@ impl Device {
         let mut present_id = f.present_id;
         let mut heap = f.heap;
         heap.descriptor_heap_capture_replay = vk::FALSE;
+        let mut binary = f.binary;
         // (the vendor's binary dump is for its own tools)
         fault.device_fault_vendor_binary = vk::FALSE;
         // (border colors captured for replay are for capture tools)
@@ -1319,6 +1345,9 @@ impl Device {
         }
         if opt.descriptor_heap {
             f2 = f2.push_next(&mut heap);
+        }
+        if opt.binary {
+            f2 = f2.push_next(&mut binary);
         }
         // NVIDIA's Aftermath (asked for by its extension among the extra ones): the driver keeps
         // the shaders' debug information, tracks resources and sets checkpoints itself.

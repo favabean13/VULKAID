@@ -365,13 +365,22 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
     with views (layout `GENERAL`). A device the interposer cannot make is made again with the
     system's loader, Skodar off. Not checked on a card yet. 1.2.2's own Streamline backend, which
     did the same through D3D12 proxies, is gone: `LARP_FG_BACKEND=streamline` chooses Skodar.
-  - Pipelines are kept between runs in a `VkPipelineCache` (`vulkan.cache`, with `vulkan.names`
-    for warming), checked against the device's cache id and dropped whole when the card or driver
-    changed. The D3D12 blob folders of earlier builds are named in the log as deletable.
-    With `warm_up = used` (the default, `LARP_WARM=used`) the start makes compute pipelines and
-    the graphics ones earlier runs drew with (some 7,000 of the title's ~94,000 listed, ~108,000
-    with quad mask variants); the others are made at their first draw, which is skipped meanwhile,
-    and are made at the start from then on. `warm_up = all` makes every listed one at the start.
+  - Title pipelines are kept between runs pipeline by pipeline, as `VK_KHR_pipeline_binary`'s
+    binaries (`larp_vk::binaries`, `larp-gpu` `pipeline/binaries.rs`): `vulkan.bins` holds each
+    one's binaries compressed, `vulkan.bins.idx` where each is (the only part read into memory),
+    `vulkan.bins.id` the card and driver (another one begins them anew). A pipeline is read back
+    when it is made again, after the driver's key for its create info is checked against the
+    one kept with it; nothing of it stays in memory. A `VkPipelineCache` holds every pipeline
+    made into it in the process (601.6 MB for 2,566 in one run, some 20 GB for the title's
+    90,000), so it now keeps only the layer's own, and the whole `vulkan.cache` of before is
+    deleted once binaries are kept. A driver that prefers its own cache
+    (`pipelineBinaryPrefersInternalCache`) is left to keep the code itself. Without the
+    extension (or with `LARP_VK_BINARIES=0`) the `VkPipelineCache` is used as before.
+    With `warm_up = all` (the default) the start makes every listed pipeline (~94,000, ~108,000
+    with quad mask variants), each compiled once and read back at later starts, and a draw whose
+    pipeline is not made yet waits for it (no `LARP_PIPE_SKIP`, `LARP_COMPILE_ASYNC`): a skipped
+    draw can leave lasting state wrong. `warm_up = used` (`LARP_WARM=used`) makes compute
+    pipelines and the graphics ones earlier runs drew with; the others at their first draw.
     The log's `queued` is what the workers were handed, `not_queued_until_drawn` what waits.
   - Ray tracing's structure memory (the title's blocks) is made whole, never reserved: Vulkan
     builds no acceleration structure in a buffer with sparse residency, and a run that did lost

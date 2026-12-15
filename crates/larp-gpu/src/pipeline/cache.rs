@@ -77,6 +77,19 @@ pub(crate) fn prepare_host() {
     if !old.is_empty() {
         tracing::info!(dir = %dir.display(), ?old, "pipeline cache: the D3D12 host's blob folders here are no longer read and can be deleted");
     }
+    // Kept pipeline by pipeline since (`super::binaries`): the cache of before is let go.
+    if super::binaries::used_before(dir) && std::env::var_os("LARP_VK_BINARIES").is_none_or(|v| v != "0") {
+        let size = std::fs::metadata(dir.join(CACHE_FILE)).map_or(0, |m| m.len());
+        if size > 0 {
+            tracing::info!(
+                mb = format_args!("{:.1}", size as f64 / 1e6),
+                "pipeline cache: the whole cache of before is deleted; pipelines are kept one by one now"
+            );
+        }
+        let _ = std::fs::remove_file(dir.join(CACHE_FILE));
+        let _ = std::fs::remove_file(dir.join(NAMES_FILE));
+        return;
+    }
     let Ok(data) = std::fs::read(dir.join(CACHE_FILE)) else {
         return;
     };
@@ -220,9 +233,21 @@ thread_local! {
 /// pipeline made at the menu only to warm the cache (`super::make`).
 pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
     WARMING.set((warming, false));
+    ASKED_NAME.take();
     let made = make();
     let (_, passed) = WARMING.replace((false, false));
     (made, passed)
+}
+
+thread_local! {
+    /// The name of the pipeline [`pipeline`] was last asked for on this thread.
+    static ASKED_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The name of the pipeline [`pipeline`] was last asked for on this thread, since the last
+/// [`unless_on_disk`].
+pub(crate) fn asked_name() -> Option<String> {
+    ASKED_NAME.take()
 }
 
 /// Whether [`pipeline`] passed over the creation it was last asked for on this thread
@@ -277,7 +302,9 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl FnOnce() -> windows::core::Result<Pso>,
 ) -> windows::core::Result<Pso> {
-    let held = known().contains(name);
+    ASKED_NAME.set(Some(name.to_owned()));
+    let binaries = super::binaries::on();
+    let held = if binaries { super::binaries::has(name) } else { known().contains(name) };
     if held && WARMING.get().0 && kind != "compute" {
         WARMING.set((true, true));
         PASSED_OVER.fetch_add(1, Relaxed);
@@ -291,9 +318,29 @@ pub(crate) fn pipeline(
         .unwrap_or(KINDS.len() - 1);
     let _marked = crate::parwaits::marked(crate::parwaits::M_PIPES);
     let began = Instant::now();
-    let pso = {
+    let (pso, held) = {
         let _call = call(name);
-        create()?
+        match crate::host::host().filter(|_| binaries) {
+            Some(host) => {
+                let from = held.then(|| super::binaries::get(name)).flatten();
+                let (pso, made) = larp_vk::binaries(host.device.vk(), from, create);
+                let pso = pso?;
+                let loaded = match made {
+                    larp_vk::Made::Captured(bins) => {
+                        super::binaries::put(name, &bins);
+                        false
+                    }
+                    larp_vk::Made::Internal if !held => {
+                        super::binaries::put(name, &larp_vk::PipelineBinaries::default());
+                        false
+                    }
+                    larp_vk::Made::Internal | larp_vk::Made::Loaded => true,
+                    larp_vk::Made::Plain => held,
+                };
+                (pso, loaded)
+            }
+            None => (create()?, held),
+        }
     };
     let took = began.elapsed();
     // Its programs, by hash: the breadcrumbs name the draws and dispatches it runs.
@@ -307,7 +354,7 @@ pub(crate) fn pipeline(
         FROM_CACHE[kind].add(took);
     } else {
         COMPILED[kind].add(took);
-        if DIR.get().is_some() {
+        if DIR.get().is_some() && !binaries {
             NEW_NAMES
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -476,7 +523,12 @@ pub(crate) fn rate() {
         compile_ms_mean = format_args!("{:.0}", us as f64 / 1e3 / compiled.max(1) as f64),
         longest_so_far_ms = format_args!("{:.0}", COMPILED.iter().map(|t| t.0[2].load(Relaxed)).max().unwrap_or(0) as f64 / 1e3),
         waiting = super::making(),
-        "pipelines the last 5 s"
+        binaries_kept = super::binaries::WRITTEN.load(Relaxed),
+        binaries_kept_mb = format_args!("{:.0}", super::binaries::WRITTEN_BYTES.load(Relaxed) as f64 / 1e6),
+        shaders_mb = format_args!("{:.0}", super::kept()[1] as f64 / 1e6),
+        translations = super::kept()[2],
+        translations_mb = format_args!("{:.0}", super::kept()[3] as f64 / 1e6),
+        "pipelines the last 5 s (binaries kept on disk this run; the title's shaders and their translations in memory)"
     );
 }
 
@@ -508,8 +560,11 @@ fn say(at: &str) {
         compiled = %by_kind(&COMPILED),
         saves = %SAVES.text(),
         saved_mb = format_args!("{:.1}", SAVED_BYTES.load(Relaxed) as f64 / 1e6),
+        binaries_read = super::binaries::READ.load(Relaxed),
+        binaries_written = super::binaries::WRITTEN.load(Relaxed),
+        binaries_written_mb = format_args!("{:.1}", super::binaries::WRITTEN_BYTES.load(Relaxed) as f64 / 1e6),
         "pipeline cache since the start: pipelines made, those the saved cache held, those not made at the warming \
-         because it held them, creation times by kind, and the cache's saves"
+         because it held them, creation times by kind, the cache's saves, and binaries read back and kept"
     );
 }
 

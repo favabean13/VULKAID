@@ -145,7 +145,20 @@ impl Pending {
         // again at its first draw and drawn whole with its base pipeline until then (dithered clouds flickering).
         let quad = self.base.is_some();
         let warming = !self.computes() && !quad && self.asked.load(Ordering::Relaxed) == u64::MAX;
-        let (mut made, passed) = super::cache::unless_on_disk(warming, host);
+        // bandaid: one kept on disk at an earlier start of this build is passed over before its shaders are
+        // translated (`super::binaries::warmed`): with every listed pipeline warmed, translating them all again to
+        // name them took most of each start.
+        let (mut made, passed) = if warming && super::binaries::warmed(&self.key) {
+            (None, true)
+        } else {
+            let (made, passed) = super::cache::unless_on_disk(warming, host);
+            if warming && (passed || made.is_some()) {
+                if let Some(name) = super::cache::asked_name() {
+                    super::binaries::note_warmed(&self.key, &name);
+                }
+            }
+            (made, passed)
+        };
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());

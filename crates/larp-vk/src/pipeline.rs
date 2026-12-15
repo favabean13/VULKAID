@@ -286,10 +286,14 @@ fn wave_size_fits(device: &Device, stage: vk::ShaderStageFlags, w: u32) -> Resul
     Ok(false)
 }
 
-/// The flags of a pipeline made with descriptor heaps (its layout null).
-fn heap_flags() -> vk::PipelineCreateFlags2CreateInfoKHR<'static> {
-    vk::PipelineCreateFlags2CreateInfoKHR::default()
-        .flags(crate::heapapi::PIPELINE_CREATE_2_DESCRIPTOR_HEAP)
+/// The `VkPipelineCreateFlags2` of a pipeline bound as `root` lays out: made with descriptor
+/// heaps (its layout null), where it is.
+fn heap_flags(root: &RootLayout) -> vk::PipelineCreateFlags2KHR {
+    if root.heap.is_some() {
+        crate::heapapi::PIPELINE_CREATE_2_DESCRIPTOR_HEAP
+    } else {
+        vk::PipelineCreateFlags2KHR::empty()
+    }
 }
 
 impl Pipeline {
@@ -330,19 +334,27 @@ impl Pipeline {
         if let Some(m) = &mut mapping {
             stage = stage.push_next(m);
         }
-        let mut flags = heap_flags();
-        let mut info = vk::ComputePipelineCreateInfo::default()
+        let info = vk::ComputePipelineCreateInfo::default()
             .stage(stage)
             .layout(root.layout);
-        if root.heap.is_some() {
-            info = info.push_next(&mut flags);
-        }
-        let made = unsafe {
-            device
-                .raw
-                .create_compute_pipelines(device.pipeline_cache, &[info], None)
-        };
-        let raw = made.map_err(|(_, e)| vk_err("vkCreateComputePipelines")(e))?[0];
+        let raw = crate::binary::make(
+            device,
+            heap_flags(root),
+            info.p_next,
+            "vkCreateComputePipelines",
+            |cache, next| {
+                let mut info = info;
+                info.p_next = next;
+                unsafe { device.raw.create_compute_pipelines(cache, &[info], None) }
+                    .map(|p| p[0])
+                    .map_err(|(_, e)| e)
+            },
+            |next, key| {
+                let mut info = info;
+                info.p_next = next;
+                key((&raw mut info).cast())
+            },
+        )?;
         Ok(Self {
             device: device.clone(),
             raw,
@@ -698,21 +710,29 @@ impl Pipeline {
             .dynamic_state(&dynamic)
             .layout(root.layout)
             .push_next(&mut rendering);
-        let mut flags = heap_flags();
-        if root.heap.is_some() {
-            info = info.push_next(&mut flags);
-        }
         if !mesh {
             info = info
                 .vertex_input_state(&vertex_input)
                 .input_assembly_state(&input_assembly);
         }
-        let made = unsafe {
-            device
-                .raw
-                .create_graphics_pipelines(device.pipeline_cache, &[info], None)
-        };
-        let raw = made.map_err(|(_, e)| vk_err("vkCreateGraphicsPipelines")(e))?[0];
+        let raw = crate::binary::make(
+            device,
+            heap_flags(root),
+            info.p_next,
+            "vkCreateGraphicsPipelines",
+            |cache, next| {
+                let mut info = info;
+                info.p_next = next;
+                unsafe { device.raw.create_graphics_pipelines(cache, &[info], None) }
+                    .map(|p| p[0])
+                    .map_err(|(_, e)| e)
+            },
+            |next, key| {
+                let mut info = info;
+                info.p_next = next;
+                key((&raw mut info).cast())
+            },
+        )?;
         Ok(Self {
             device: device.clone(),
             raw,

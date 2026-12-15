@@ -14,7 +14,7 @@ pub const KEYS: [(&str, &str); 14] = [
     ("ds_triggers", "auto"),
     ("ds_lightbar", "default"),
     ("stream_budget", "default"),
-    ("warm_up", "used"),
+    ("warm_up", "all"),
     ("mfg_unlocker", "off"),
     ("cache_dir", "default"),
     ("data_dir", "default"),
@@ -101,10 +101,10 @@ monitor = main
 ; textures load and drop in turn. A number at or above the game's own changes nothing.
 stream_budget = default
 
-; Which compiled pipelines the start prepares: used (those earlier runs drew with, about 5,000:
-; a quick start, others are made the first time they are drawn, which can stutter once) or all
-; (every pipeline the game is known to make, about 100,000: a longer first start, no compiling in play).
-warm_up = used
+; Which compiled pipelines the start prepares: all (every pipeline the game is known to make, about
+; 90,000: a long first start, then each is read back from disk; no compiling in play) or used (those
+; earlier runs drew with: a quicker first start, the others are made the first time they are drawn).
+warm_up = all
 
 ; MFG Unlocker (a third party's winmm.dll, github.com/dashdogy/MFG-Unlocker; not shipped):
 ; on loads it, from bin\\winmm.dll, bin\\mfg\\winmm.dll or mfg\\winmm.dll, for DLSS frame generation on
