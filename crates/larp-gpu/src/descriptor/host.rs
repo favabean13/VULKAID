@@ -364,6 +364,13 @@ pub(crate) struct Slots {
     /// GPU address and mapping, [`larp_shader::emit::SLOT_STRIDES_COUNT`]
     /// dwords, each the host slot of the title's (`end` where none).
     table: (crate::res::Res, u64, usize),
+    /// The map shaders read for every access but a typed buffer one
+    /// (`larp_shader::emit::SLOT_SLOTS_RAW`), as `table`: `table`'s slot,
+    /// or where the title slot holds a typed buffer view, its twin's
+    /// (`crate::rawtwin`).
+    raw: (crate::res::Res, u64, usize),
+    /// Per title slot, the host slot of its raw twin plus one (0: none).
+    twin: Box<[std::sync::atomic::AtomicU32]>,
 }
 // SAFETY: D3D12 objects are free-threaded; the mapping is written a dword at a time.
 unsafe impl Send for Slots {}
@@ -377,7 +384,47 @@ impl Slots {
             // SAFETY: inside the mapping; shaders read it while we write (a
             // dword, either value is a slot the title's had).
             unsafe { (self.table.2 as *mut u32).add(index as usize).write_volatile(slot) };
+            if self.twin.get(index as usize).is_none_or(|t| t.load(std::sync::atomic::Ordering::Acquire) == 0) {
+                self.show_raw(index, slot);
+            }
         }
+    }
+
+    /// Title slot `index` reads host slot `slot` raw from now on.
+    fn show_raw(&self, index: u32, slot: u32) {
+        if index < larp_shader::emit::SLOT_STRIDES_COUNT {
+            // SAFETY: as in `show`.
+            unsafe { (self.raw.2 as *mut u32).add(index as usize).write_volatile(slot) };
+        }
+    }
+
+    /// A host slot for a title slot's raw twin, if one is left: one given
+    /// back, else the next below those looked at yet. (Never a title
+    /// slot's own: that is kept for it.)
+    fn take_twin(&self) -> Option<u32> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+        let claim = |slot: u32| self.owner[slot as usize].compare_exchange(0, TWIN_OWNER, AcqRel, Relaxed).is_ok();
+        let slot = 'found: {
+            loop {
+                let given = self.free.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                match given {
+                    Some(slot) if claim(slot) => break 'found slot,
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+            let mut at = self.cursor.load(Acquire);
+            while at > 0 {
+                match self.cursor.compare_exchange(at, at - 1, AcqRel, Acquire) {
+                    Ok(_) if claim(at - 1) => break 'found at - 1,
+                    Ok(_) => at -= 1,
+                    Err(now) => at = now,
+                }
+            }
+            return None;
+        };
+        self.used.fetch_add(1, Relaxed);
+        Some(slot)
     }
 
     /// A host slot for title slot `index`, if one is left: its own where
@@ -416,6 +463,10 @@ impl Slots {
         Some(slot)
     }
 }
+
+/// The owner a twin host slot is claimed with ([`Slots::take_twin`]): no
+/// title slot's (title slots are fewer than 2^21).
+const TWIN_OWNER: u32 = u32::MAX;
 
 /// A host slot a title slot gave back, handed out again when dropped: once
 /// the submissions running when it was given back have finished
@@ -581,14 +632,16 @@ impl HostHeap {
         // slots, the staged views, null to the end.
         let title_null = if sampler || null == 0 { count } else { title_end(size) };
         let slots = (!sampler && null != 0 && larp_shader::emit::view_map())
-            .then(|| table("host view heap slots by title slot"))
+            .then(|| table("host view heap slots by title slot").zip(table("host raw view heap slots by title slot")))
             .flatten()
-            .map(|table| {
+            .map(|(table, raw)| {
                 let none = |_| std::sync::atomic::AtomicU32::new(0);
-                // SAFETY: the table's whole mapping, `SLOT_STRIDES_COUNT` dwords.
+                // SAFETY: the tables' whole mappings, `SLOT_STRIDES_COUNT` dwords each.
                 unsafe {
-                    std::slice::from_raw_parts_mut(table.2 as *mut u32, larp_shader::emit::SLOT_STRIDES_COUNT as usize)
-                        .fill(title_null)
+                    for t in [&table, &raw] {
+                        std::slice::from_raw_parts_mut(t.2 as *mut u32, larp_shader::emit::SLOT_STRIDES_COUNT as usize)
+                            .fill(title_null)
+                    }
                 };
                 tracing::info!(
                     title = count,
@@ -605,6 +658,8 @@ impl HostHeap {
                     most: Default::default(),
                     refused: Default::default(),
                     table,
+                    raw,
+                    twin: (0..count).map(none).collect(),
                 })
             });
         let sink = slots.as_ref().and_then(|_| {
@@ -1379,6 +1434,7 @@ impl HostHeap {
                 self.set_null_kind(index, NULL_KIND_DEFAULT_SRV);
             }
         }
+        self.drop_twin(index);
         self.keep(index, None);
     }
 
@@ -1538,6 +1594,7 @@ impl HostHeap {
         } else if let Some(at) = self.cpu_made(index) {
             null_view(at);
         }
+        self.drop_twin(index);
         self.set_shift(index, 0);
         #[cfg(feature = "diagnostics")]
         self.set_null_why(index, 0);
@@ -1763,6 +1820,81 @@ impl HostHeap {
         self.host_slot(index, false).unwrap_or(self.title_null)
     }
 
+    /// Title slot `index`, made of `view` (`made`: a host view was made of
+    /// it), as programs that read it raw see it (`crate::rawtwin`): a typed
+    /// buffer view's raw twin in a host slot of its own, which the raw map
+    /// names for it, with its shift and the view's stride; any other view
+    /// as it is (its twin, if it had one, given back).
+    fn make_twin(&self, index: u32, view: &View, made: bool) {
+        let Some(slots) = &self.slots else { return };
+        let Some(cell) = slots.twin.get(index as usize) else { return };
+        let Some(twin_view) = made.then(|| crate::rawtwin::of(view)).flatten() else {
+            self.drop_twin(index);
+            return;
+        };
+        let twin = match cell.load(std::sync::atomic::Ordering::Acquire).checked_sub(1) {
+            Some(twin) => twin,
+            None => {
+                let Some(twin) = slots.take_twin() else {
+                    crate::rawtwin::add(crate::rawtwin::NO_SLOT, 1);
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        tracing::warn!(
+                            "host view heap: no host slot left for a typed buffer view's raw twin, it is read raw as typed"
+                        )
+                    });
+                    return;
+                };
+                cell.store(twin + 1, std::sync::atomic::Ordering::Release);
+                twin
+            }
+        };
+        // (The twin shows the buffer the title slot's view keeps.)
+        match make(&twin_view, self.at(twin)) {
+            Some((_, shift)) => {
+                write_shift(self.shifts.as_ref().map(|s| &*s.2), twin, shift);
+                self.write_stride(twin, view_stride(view).unwrap_or(0));
+                slots.show_raw(index, twin);
+                crate::rawtwin::add(crate::rawtwin::HEAP, 1);
+            }
+            None => self.drop_twin(index),
+        }
+    }
+
+    /// The host slot a list shows a program that reads host slot `word` raw
+    /// (`crate::rawtwin`): the raw twin of the title slot `word` is the host
+    /// slot of, `word` itself where that has none (or `word` is a twin).
+    /// None where `word` is no title slot's (a view made for a draw, or no
+    /// map of title slots): the list's view is looked at instead.
+    pub(crate) fn raw_word(&self, word: u32) -> Option<u32> {
+        use std::sync::atomic::Ordering::Acquire;
+        let slots = self.slots.as_ref()?;
+        let owner = slots.owner.get(word as usize)?.load(Acquire);
+        if owner == TWIN_OWNER {
+            return Some(word);
+        }
+        let twin = slots.twin.get(owner.checked_sub(1)? as usize)?.load(Acquire);
+        Some(twin.checked_sub(1).unwrap_or(word))
+    }
+
+    /// Gives back title slot `index`'s raw twin, if it has one: the raw map
+    /// names the slot's own host slot again, and the twin goes back once
+    /// the submissions running now have run.
+    fn drop_twin(&self, index: u32) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let Some(slots) = &self.slots else { return };
+        let Some(twin) = slots.twin.get(index as usize).and_then(|t| t.swap(0, AcqRel).checked_sub(1)) else {
+            return;
+        };
+        let own = slots.host.get(index as usize).and_then(|h| h.load(Acquire).checked_sub(1)).unwrap_or(self.title_null);
+        slots.show_raw(index, own);
+        null_view(self.at(twin));
+        write_shift(self.shifts.as_ref().map(|s| &*s.2), twin, 0);
+        self.write_stride(twin, 0);
+        crate::rawtwin::add(crate::rawtwin::GIVEN_BACK, 1);
+        crate::host::retire(Freed(slots.clone(), twin, TWIN_OWNER));
+    }
+
     /// Title slot `index` holds no view of its own any more (made null): its
     /// host slot, nulled, goes back once the submissions running now have
     /// run, and the slot reads the null slot.
@@ -1771,6 +1903,7 @@ impl HostHeap {
         let Some(entry) = slots.host.get(index as usize) else { return };
         let had = entry.swap(0, std::sync::atomic::Ordering::AcqRel);
         let Some(slot) = had.checked_sub(1) else { return };
+        self.drop_twin(index);
         slots.show(index, self.title_null);
         write_shift(self.shifts.as_ref().map(|s| &*s.2), slot, 0);
         self.write_stride(slot, 0);
@@ -1796,8 +1929,8 @@ impl HostHeap {
 
     /// The map of the title's slots onto the host's shaders read
     /// (`larp_shader::emit::SLOT_SLOTS`): its GPU address and buffer.
-    pub(crate) fn slots_table(&self) -> Option<(u64, &crate::res::Res)> {
-        self.slots.as_ref().map(|s| (s.table.1, &s.table.0))
+    pub(crate) fn slots_table(&self, raw: bool) -> Option<(u64, &crate::res::Res)> {
+        self.slots.as_ref().map(|s| if raw { (s.raw.1, &s.raw.0) } else { (s.table.1, &s.table.0) })
     }
 
     /// Makes host slot `index` from the record the title has at `handle`
@@ -2181,6 +2314,7 @@ impl HostHeap {
                 }
             }
             self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
+            self.make_twin(index, &view, kept.is_some());
             let kept = kept.map(|k| k.0);
             // A title slot keeps why it reads nothing for the draws that
             // read it later; a texture not copied yet is copied by then.

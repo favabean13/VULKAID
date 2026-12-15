@@ -97,6 +97,7 @@ mod fillclose;
 mod formatviews;
 mod gbuffer;
 mod halves;
+mod rawtwin;
 mod hotcount;
 pub mod hdr;
 pub mod hud_layout;

@@ -44,6 +44,15 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 /// the slots it writes a view in take one of the host's.
 pub const SLOT_SLOTS: u8 = 247;
 
+/// The root SRV `t<SLOT_SLOTS_RAW>` in [`ROOT_CBV_SPACE`]: [`SLOT_SLOTS`]
+/// for every access but a typed buffer one. The console reads any buffer
+/// descriptor raw (words at byte offsets), whatever format it names; a host
+/// descriptor of a typed buffer view is not a raw one. So at a title slot
+/// that holds a typed buffer view this map names a host slot holding a raw
+/// view of the same bytes (its shift and stride in [`SLOT_SHIFTS`] and
+/// [`SLOT_STRIDES`] at that slot), and is [`SLOT_SLOTS`] everywhere else.
+pub const SLOT_SLOTS_RAW: u8 = 246;
+
 /// The root SRV `t<SLOT_SHIFTS>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads a buffer through a descriptor from a table or the view heap: a raw
 /// buffer of [`SLOT_STRIDES_COUNT`] dwords the host keeps, dword `i` the

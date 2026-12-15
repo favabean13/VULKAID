@@ -133,7 +133,7 @@ pub use rect::{rect_list_gs, rect_list_gs_for};
 pub use bitcode::to_spirv::{PIXEL_SHIFT, PIXEL_USER_DATA_BINDING};
 pub use interphigh::{InterpHigh, interp_high_half, interp_high_half_setting, summary as interp_high_half_summary};
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_SLOTS, SLOT_STRIDES,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_SLOTS, SLOT_SLOTS_RAW, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, heap_view_slot, set_view_heap_limit, set_view_map, set_view_title_limit, view_heap_limit, view_map, view_title_limit,
 };
@@ -413,6 +413,14 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// The table entries (root parameter, entry) the program reads or
+    /// writes raw (as words at byte offsets, `buffer_load_dword` and
+    /// atomics), [`EVERY_ENTRY`] as in [`Self::slot_views`]. The console
+    /// reads any buffer descriptor so, whatever format it names; a host
+    /// descriptor of a typed buffer view is not a raw one, so the host
+    /// shows the program a raw view of the same bytes at such an entry
+    /// whose view is typed.
+    pub raw_views: Vec<(u8, u32)>,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -585,6 +593,7 @@ pub fn translate_native_spirv(native: &NativeProgram) -> Result<HostShader, Shad
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        raw_views: l.raw_views,
     })
 }
 
@@ -671,6 +680,7 @@ fn quad_mask_ps_of(outputs: Vec<SigElement>) -> Result<HostShader, ShaderError> 
         half_accesses: 0,
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        raw_views: Vec::new(),
         lds_meetings: [0; 2],
     })
 }
@@ -1318,6 +1328,7 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        raw_views: l.raw_views,
     };
     Ok((shader, wave_size))
 }

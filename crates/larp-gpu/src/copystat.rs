@@ -1384,6 +1384,7 @@ pub(crate) fn log(frames: f64) {
     crate::texevents::report(frames);
     crate::formatviews::report(frames);
     crate::halves::report(frames);
+    crate::rawtwin::line();
     crate::copyback::report(frames);
     // What is compared after submissions, largest first, and how much of
     // it shaders had written.

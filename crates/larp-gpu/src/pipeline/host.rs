@@ -427,6 +427,11 @@ pub(crate) struct TablePlan {
     /// view's bytes may be named by their place.
     pub(crate) slot_bits: Vec<u64>,
     pub(crate) every_slot: bool,
+    /// The entries the shader reads or writes raw (`raw_views`), in order;
+    /// `raw_every`: any entry of the table. A typed buffer view there is
+    /// shown to it as its raw twin (`crate::rawtwin`).
+    pub(crate) raw: Vec<u32>,
+    pub(crate) raw_every: bool,
     /// The constant views in the table the shader reads (`constant_reads`):
     /// dword of the view, end of its reads at fixed offsets, reads at
     /// computed ones. Diagnostics builds.
@@ -501,6 +506,13 @@ impl Plan {
                         bits
                     },
                     every_slot: host.slot_views.contains(&(slot, larp_shader::emit::EVERY_ENTRY)),
+                    raw: host
+                        .raw_views
+                        .iter()
+                        .filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY)
+                        .map(|v| v.1)
+                        .collect(),
+                    raw_every: host.raw_views.contains(&(slot, larp_shader::emit::EVERY_ENTRY)),
                     #[cfg(feature = "diagnostics")]
                     constant_reads: host
                         .constant_reads

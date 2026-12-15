@@ -93,7 +93,8 @@ pub use signature::{
     StaticSampler, UAV, param_type, view_class,
 };
 pub use slot::{
-    Desc, INCREMENT, Kept, Slot, SlotHeap, copy_slots, described, read_slot, slot, write_slot,
+    Desc, INCREMENT, Kept, Slot, SlotHeap, copy_slots, described, read_slot, slot, typed_buffer,
+    write_slot,
 };
 pub use sparse::{TILE, TileRange};
 pub use structure::{

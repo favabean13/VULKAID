@@ -442,6 +442,26 @@ pub unsafe fn read_slot(ptr: usize) -> Desc {
         .clone()
 }
 
+/// Whether the slot at handle `ptr` holds a typed buffer view (a texel buffer descriptor),
+/// which a shader that reads the slot as a raw buffer does not read as one.
+///
+/// # Safety
+/// As [`slot`].
+pub unsafe fn typed_buffer(ptr: usize) -> bool {
+    // SAFETY: the caller's.
+    let desc = unsafe { slot(ptr) }
+        .desc
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    matches!(
+        &*desc,
+        Desc::View {
+            view: View::Texel { .. } | View::UniformTexel(_) | View::StorageTexel(_),
+            ..
+        }
+    )
+}
+
 /// Whether the slot at handle `ptr` is written by description ([`View::Image`],
 /// [`View::Texel`]): a slot of a shader-visible heap, with descriptor heaps.
 ///

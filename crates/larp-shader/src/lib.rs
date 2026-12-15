@@ -40,6 +40,13 @@ pub enum ShaderError {
     Spirv(String),
 }
 
+/// The version of what the translator makes: translations kept on disk
+/// (`larp-gpu` `shader_cache`) are kept by it, not by the translator's
+/// sources, so a rebuild that changes no translation keeps them (as
+/// vodka's converters do). Raised by every change that changes a
+/// translation or what a [`emit::HostShader`] says of it.
+pub const TRANSLATION_VERSION: u32 = 1;
+
 /// The translator's own sources, by which translations kept on disk tell
 /// whether this translator made them (`larp-gpu` `shader_cache`): a
 /// rebuild that changed no file here keeps them (the fork larp-amd,

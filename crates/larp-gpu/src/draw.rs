@@ -404,7 +404,7 @@ pub(crate) struct State {
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
     /// asked the list about: a bind of the same takes no lock of the list's.
     /// (bandaid: with the title heaps bound then, for `LARP_FAST_HEAP_TABLES=1`.)
-    heap_tables: [(u64, [usize; 2], u64); 3],
+    heap_tables: [(u64, [usize; 2], u64); 4],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -2565,7 +2565,7 @@ impl State {
         *host_heaps = [0; 2];
         // (what binds left for a draw that never came: the list is another now)
         sent.pending.clear();
-        *heap_tables = [(0, [0; 2], 0); 3];
+        *heap_tables = [(0, [0; 2], 0); 4];
         dynamic.reuse();
         held.reuse();
         live.end();
@@ -3827,10 +3827,12 @@ impl State {
                         }
                         continue;
                     }
-                    if srv && slot == larp_shader::emit::SLOT_SLOTS {
+                    if srv && (slot == larp_shader::emit::SLOT_SLOTS || slot == larp_shader::emit::SLOT_SLOTS_RAW) {
                         // Ours: the host slot of each title view slot, for
-                        // the indices a shader computes into the view heap.
-                        match self.view_slots(list) {
+                        // the indices a shader computes into the view heap
+                        // (raw: with typed buffer views' raw twins,
+                        // `crate::rawtwin`).
+                        match self.view_slots(list, slot == larp_shader::emit::SLOT_SLOTS_RAW) {
                             // SAFETY: an open list; the list holds the table.
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
                             None => once!("view heap: a shader maps slots through one that is not set"),
@@ -4118,9 +4120,10 @@ impl State {
     /// For a shader that indexes the view heap by a slot it computes: the
     /// GPU address of the bound view heap's map from title slots to host
     /// slots (`larp_shader::emit::SLOT_SLOTS`), held by `list`.
-    fn view_slots(&mut self, list: &HostList) -> Option<u64> {
+    fn view_slots(&mut self, list: &HostList, raw: bool) -> Option<u64> {
+        let at = if raw { 3 } else { 2 };
         if fast_heap_tables() {
-            let (id, heaps, gpu) = self.heap_tables[2];
+            let (id, heaps, gpu) = self.heap_tables[at];
             if gpu != 0 && id == list.id() && heaps == self.heaps {
                 return Some(gpu);
             }
@@ -4132,13 +4135,13 @@ impl State {
             .map(|&h| crate::descriptor::heap(h as This))
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
-        let (gpu, buffer) = host.slots_table()?;
+        let (gpu, buffer) = host.slots_table(raw)?;
         let asked = (list.id(), self.heaps, gpu);
-        if (self.heap_tables[2].0, self.heap_tables[2].2) == (asked.0, asked.2) {
-            self.heap_tables[2] = asked;
+        if (self.heap_tables[at].0, self.heap_tables[at].2) == (asked.0, asked.2) {
+            self.heap_tables[at] = asked;
             return Some(gpu);
         }
-        self.heap_tables[2] = asked;
+        self.heap_tables[at] = asked;
         // The list may outlive the title's heap object, which owns the table.
         if list.first_use(std::sync::Arc::as_ptr(&buffer) as usize) {
             list.keep_res(buffer);
@@ -5905,11 +5908,20 @@ impl State {
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
             // The entries at which the shader is shown the unsigned twin of
             // a 16-bit float or signed view (`crate::halves`).
-            let twins = if table_plan.half_dwords.is_empty() {
+            let mut twins = if table_plan.half_dwords.is_empty() {
                 Vec::new()
             } else {
                 half_twins(heap, &self.live, table, &table_plan.half_dwords)
             };
+            // And the entries it reads raw whose view is typed: shown their
+            // raw twins (`crate::rawtwin`).
+            let mut swaps = Vec::new();
+            if table_plan.raw_every || !table_plan.raw.is_empty() {
+                let words = &self.built_ref(compute, at).words;
+                let every = 0..if table_plan.raw_every { words.len() as u32 } else { 0 };
+                let entries = table_plan.raw.iter().copied().chain(every);
+                raw_twins(heap, &self.live, host, table, words, entries, &mut twins, &mut swaps);
+            }
             let built = self.built_ref(compute, at);
             let len = built.words.len();
             // The entries named by their bytes' place that the stage reads
@@ -5924,7 +5936,7 @@ impl State {
                 })
                 .filter_map(|&k| Some((k, entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
                 .collect();
-            if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+            if twins.is_empty() && swaps.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
                 if reach > built.count {
@@ -5939,6 +5951,11 @@ impl State {
                 let start = words.len();
                 words.extend_from_slice(&built.words);
                 words.resize(start + len.max(reach as usize), host.title_null());
+                for &(k, raw) in &swaps {
+                    if let Some(w) = words.get_mut(start + k as usize) {
+                        *w = raw;
+                    }
+                }
                 // Each twin made readable as the kind the layout names its
                 // entry as. A place the layout does not name has no twin:
                 // the title wrote no record there, and it reads the null
@@ -7643,6 +7660,66 @@ fn half_twins(
         }
     }
     twins
+}
+
+/// The entries of `entries` (of the table at `table`, whose list's words
+/// are `words`) whose word is a host slot holding a typed buffer view, with
+/// that view and its raw twin (`crate::rawtwin`), added to `twins` (an
+/// entry once); or, where the word is a title slot's host slot, the host
+/// slot of its raw twin in the heap, added to `swaps`.
+#[allow(clippy::too_many_arguments)]
+fn raw_twins(
+    heap: &crate::descriptor::Heap,
+    live: &crate::descriptor::stage::Live,
+    host: &crate::descriptor::host::HostHeap,
+    table: u64,
+    words: &[u32],
+    entries: impl Iterator<Item = u32>,
+    twins: &mut Vec<(u32, View, View)>,
+    swaps: &mut Vec<(u32, u32)>,
+) {
+    for k in entries {
+        let Some(&word) = words.get(k as usize) else {
+            continue;
+        };
+        // (Bytes named by their place are raw already; the null slot holds no view.)
+        if word & larp_shader::emit::BYTES_IN_HEAP != 0
+            || word == host.title_null()
+            || twins.iter().any(|w| w.0 == k)
+            || swaps.iter().any(|w| w.0 == k)
+        {
+            continue;
+        }
+        // A title slot's view: its raw twin is in the heap already (made
+        // with the view), the entry names it. Nothing is made per draw.
+        if let Some(raw) = host.raw_word(word) {
+            if raw != word {
+                crate::rawtwin::add(crate::rawtwin::TABLE, 1);
+                swaps.push((k, raw));
+            }
+            continue;
+        }
+        // SAFETY: a list's word is a host slot of the live heap.
+        if !unsafe { larp_vk::typed_buffer(host.at(word).ptr) } {
+            continue;
+        }
+        let handle = table + u64::from(k) * 32;
+        let view = if heap.index(handle).is_none() {
+            None
+        } else if let Some(r) = crate::descriptor::staged_record(handle)
+            && let Some(taken) = crate::descriptor::stage::find(&r, live)
+        {
+            Some(taken.view().clone())
+        } else {
+            crate::descriptor::view(handle)
+        };
+        if let Some(view) = view
+            && let Some(twin) = crate::rawtwin::of(&view)
+        {
+            crate::rawtwin::add(crate::rawtwin::TABLE, 1);
+            twins.push((k, view, twin));
+        }
+    }
 }
 
 /// The kind a list's entry is made readable as: its class in the table's

@@ -75,6 +75,8 @@ pub(crate) struct Lowered {
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
     /// See [`super::HostShader::slot_views`].
     pub slot_views: Vec<(u8, u32)>,
+    /// See [`super::HostShader::raw_views`].
+    pub raw_views: Vec<(u8, u32)>,
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
     pub user_data: Vec<UserData>,
@@ -306,6 +308,9 @@ struct Lower<'a> {
     /// entry of a table ([`super::EVERY_ENTRY`]) where one was made at a
     /// place the code does not fix. ([`super::HostShader::slot_views`].)
     slot_entries: std::collections::BTreeSet<(u8, u32)>,
+    /// Table entries the code reads or writes raw, as `slot_entries`
+    /// ([`super::HostShader::raw_views`]).
+    raw_entries: std::collections::BTreeSet<(u8, u32)>,
     /// [`Self::places_read_as_halves`], found before the code is lowered.
     halves_only: std::collections::BTreeSet<(u8, u32)>,
     samplers: Vec<[u32; 4]>,
@@ -321,8 +326,14 @@ struct Lower<'a> {
     /// ([`super::shader::SLOT_SHIFTS`]), by block and descriptor load.
     shifts: HashMap<(usize, Site, u8), V>,
     /// Host slots read from the host's map of the title's
-    /// ([`super::shader::SLOT_SLOTS`]), by block and title slot.
-    mapped: HashMap<(usize, V), V>,
+    /// ([`super::shader::SLOT_SLOTS`]), by block, title slot and whether
+    /// the map is the one of typed buffer accesses (else
+    /// [`super::shader::SLOT_SLOTS_RAW`]).
+    mapped: HashMap<(usize, V, bool), V>,
+    /// Whether the heap index being computed is a typed buffer access's
+    /// ([`Self::heap_slot`] reads [`super::shader::SLOT_SLOTS`] for it,
+    /// [`super::shader::SLOT_SLOTS_RAW`] for every other).
+    typed_pick: bool,
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
@@ -2774,6 +2785,7 @@ impl<'a> Lower<'a> {
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
             slot_entries: Default::default(),
+            raw_entries: Default::default(),
             halves_only: Default::default(),
             samplers: Vec::new(),
             descriptors: x
@@ -2803,6 +2815,7 @@ impl<'a> Lower<'a> {
             strides: HashMap::new(),
             shifts: HashMap::new(),
             mapped: HashMap::new(),
+            typed_pick: false,
             constants: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -3632,6 +3645,7 @@ impl<'a> Lower<'a> {
             lds_meetings: self.lds_counts,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
+            raw_views: std::mem::take(&mut self.raw_entries).into_iter().collect(),
             dxil,
             spirv,
             user_data,
@@ -8723,6 +8737,23 @@ impl<'a> Lower<'a> {
         sampler: bool,
         props: (u32, u32),
     ) -> Result<V, Why> {
+        // A typed buffer access picks from the heap through the map of the
+        // title's views as they are; every other through the map of raw
+        // views (`SLOT_SLOTS_RAW`).
+        let was = std::mem::replace(&mut self.typed_pick, !sampler && props.0 & 0xFFF == 10);
+        let made = self.handle_picked(site, src, sampler, props);
+        self.typed_pick = was;
+        made
+    }
+
+    /// [`Self::handle`], with [`Self::typed_pick`] set for it.
+    fn handle_picked(
+        &mut self,
+        site: Site,
+        src: &Source,
+        sampler: bool,
+        props: (u32, u32),
+    ) -> Result<V, Why> {
         match src {
             Source::Loaded { load, first } => {
                 let key = (self.cur, *load, *first, sampler, props);
@@ -8909,6 +8940,11 @@ impl<'a> Lower<'a> {
         if sampler {
             return index;
         }
+        if props.0 & 0xFFF == 11 {
+            for place in self.table_entries(src) {
+                self.raw_entries.insert(place);
+            }
+        }
         if props != (11, 0) {
             self.note_slot(src);
             return index;
@@ -8952,6 +8988,17 @@ impl<'a> Lower<'a> {
     /// from a fixed place; every entry of the table where the place is not
     /// fixed (an offset the code computes, a lane's own entry).
     fn note_slot(&mut self, src: &Source) {
+        for place in self.table_entries(src) {
+            self.slot_entries.insert(place);
+        }
+    }
+
+    /// The table entries (root parameter, entry) `src` may name: the entry
+    /// the code loads from a fixed place; [`super::EVERY_ENTRY`] of the
+    /// table where the place is not fixed (an offset the code computes, a
+    /// lane's own entry).
+    fn table_entries(&self, src: &Source) -> Vec<(u8, u32)> {
+        let mut out = Vec::new();
         for leaf in src.leaves() {
             let (Source::Loaded { load, first } | Source::Fetched { load, first }) = leaf else {
                 continue;
@@ -8969,8 +9016,9 @@ impl<'a> Lower<'a> {
                 && a.dynamic.is_none()
                 && !self.x.res.waterfall.loads.contains(load);
             let entry = if fixed { (a.offset / 4 + u32::from(*first)) / 8 } else { super::EVERY_ENTRY };
-            self.slot_entries.insert((rp.slot, entry));
+            out.push((rp.slot, entry));
         }
+        out
     }
 
     /// A table list's word `entry` read either way, in the current block:
@@ -9553,7 +9601,8 @@ impl<'a> Lower<'a> {
                 self.as_int(f)
             }
             RootType::ResourceHeap if super::shader::view_map() => {
-                if let Some(&v) = self.mapped.get(&(c, index)) {
+                let typed = self.typed_pick;
+                if let Some(&v) = self.mapped.get(&(c, index, typed)) {
                     return v;
                 }
                 // The title's slot, inside the map whatever it is (its
@@ -9563,7 +9612,8 @@ impl<'a> Lower<'a> {
                 let title = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
                 let two = self.s.m.i32(2);
                 let byte = self.s.m.bin(c, Bin::Shl, title, two);
-                let h = self.s.root_srv_handle(super::shader::SLOT_SLOTS);
+                let map = if typed { super::shader::SLOT_SLOTS } else { super::shader::SLOT_SLOTS_RAW };
+                let h = self.s.root_srv_handle(map);
                 let iu = self.s.m.undef(i32t);
                 let mask = self.s.m.i8(1);
                 let align = self.s.m.i32(4);
@@ -9577,7 +9627,7 @@ impl<'a> Lower<'a> {
                 );
                 let f = self.s.m.extract(c, r, 0);
                 let v = self.as_int(f);
-                self.mapped.insert((c, index), v);
+                self.mapped.insert((c, index, typed), v);
                 v
             }
             RootType::ResourceHeap => match super::shader::view_title_limit() {
