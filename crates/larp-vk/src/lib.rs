@@ -21,6 +21,7 @@
 //! on any system with a Vulkan driver (a software one does: Mesa's lavapipe).
 
 mod adapter;
+mod addresses;
 mod alloc;
 mod binary;
 mod bind;

@@ -152,6 +152,7 @@ impl Pending {
         // translated (`super::binaries::warmed`): with every listed pipeline warmed, translating them all again to
         // name them took most of each start.
         let (mut made, passed) = if warming && (super::binaries::warmed(&self.key) || super::warmed::has(&self.key)) {
+            PASSED_WARMED.fetch_add(1, Ordering::Relaxed);
             (None, true)
         } else {
             let (made, passed) = super::cache::unless_on_disk(warming, host);
@@ -1658,6 +1659,15 @@ fn workers() -> bool {
 /// make, and making them (of which the translations' and the host's are
 /// `TRANSLATION_NS` and the blobs' counts). Read by [`say_drained`].
 static WORKER_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Pipelines passed over because an earlier start warmed them ([`Pending::make`]).
+static PASSED_WARMED: AtomicU64 = AtomicU64::new(0);
+
+/// For the 5 s line (`super::cache::rate`): the workers' ns spent making, and the pipelines
+/// passed over as warmed, since the start.
+pub(super) fn worker_counts() -> [u64; 2] {
+    [WORKER_NS[1].load(Ordering::Relaxed), PASSED_WARMED.load(Ordering::Relaxed)]
+}
 
 /// The most pipelines waiting at once since the workers last ran out.
 static PEAK: AtomicU64 = AtomicU64::new(0);

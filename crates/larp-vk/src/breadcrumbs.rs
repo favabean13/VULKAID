@@ -395,6 +395,14 @@ impl Device {
         for a in &addresses {
             let (low, high) = range(a);
             text.push_str(&format!("; {:?} at {low:#x}..{high:#x}", a.address_type));
+            // (with breadcrumbs: which object held it, `crate::addresses`; the program's own
+            // address says nothing)
+            if a.address_type != vk::DeviceFaultAddressTypeEXT::INSTRUCTION_POINTER_UNKNOWN
+                && a.address_type != vk::DeviceFaultAddressTypeEXT::INSTRUCTION_POINTER_INVALID
+                && a.address_type != vk::DeviceFaultAddressTypeEXT::INSTRUCTION_POINTER_FAULT
+            {
+                text.push_str(&crate::addresses::owner(low));
+            }
         }
         for v in &vendors {
             let what = v

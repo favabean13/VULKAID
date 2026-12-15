@@ -510,18 +510,29 @@ pub(crate) fn save_soon() {
 /// With the frame line (every 5 s), while pipelines were made since the last: how many, how
 /// many the saved cache held, and the compiles' mean and longest time.
 pub(crate) fn rate() {
-    static LAST: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static LAST: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
     let sum = |t: &[Timed; 3], i: usize| t.iter().map(|t| t.0[i].load(Relaxed)).sum::<u64>();
+    let (hits, misses) = crate::shader_cache::counts();
+    let [busy_ns, warmed] = super::make::worker_counts();
     let now = [
         MADE.load(Relaxed),
         LOADED.load(Relaxed),
         sum(&COMPILED, 0),
         sum(&COMPILED, 1),
+        hits,
+        misses,
+        warmed,
+        busy_ns / 1000,
+        super::TRANSLATION_NS[0].load(Relaxed) / 1000,
+        super::TRANSLATION_NS[1].load(Relaxed) / 1000,
+        sum(&COMPILED, 1) + sum(&FROM_CACHE, 1),
     ];
-    let [made, loaded, compiled, us] = std::array::from_fn(|i| now[i] - LAST[i].swap(now[i], Relaxed));
-    if made == 0 {
+    let [made, loaded, compiled, us, hits, misses, warmed, busy, translating, waiting, creating] =
+        std::array::from_fn(|i| now[i] - LAST[i].swap(now[i], Relaxed));
+    if made == 0 && warmed == 0 && hits + misses == 0 {
         return;
     }
+    let s = |us: u64| format!("{:.1}", us as f64 / 1e6);
     tracing::info!(
         made,
         from_the_cache = loaded,
@@ -534,7 +545,15 @@ pub(crate) fn rate() {
         shaders_mb = format_args!("{:.0}", super::kept()[1] as f64 / 1e6),
         translations = super::kept()[2],
         translations_mb = format_args!("{:.0}", super::kept()[3] as f64 / 1e6),
-        "pipelines the last 5 s (binaries kept on disk this run; the title's shaders and their translations in memory)"
+        passed_over_warmed = warmed,
+        shaders_from_disk = hits,
+        shaders_translated = misses,
+        workers_busy_s = %s(busy),
+        translating_s = %s(translating),
+        waiting_for_translations_s = %s(waiting),
+        creating_s = %s(creating),
+        "pipelines the last 5 s (binaries kept on disk this run; the title's shaders and their translations in memory; \
+         the workers' seconds: busy, of it translating, waiting for another thread's translation, creating)"
     );
 }
 

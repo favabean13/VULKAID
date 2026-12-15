@@ -270,6 +270,9 @@ pub struct Device {
     pub(crate) resources: crate::resource::Registry,
     pub(crate) count_dispatch: Mutex<Option<crate::indirect::CountDispatch>>,
     debug: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
+    /// With breadcrumbs: the messenger told each range of addresses bound and unbound
+    /// (`crate::addresses`).
+    bindings: Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>,
     /// Debug labels and object names, where the instance has `VK_EXT_debug_utils`.
     pub(crate) labels: Option<ash::ext::debug_utils::Device>,
     /// Validation messages of error severity so far (with validation on).
@@ -395,6 +398,8 @@ struct Optional {
     descriptor_heap: bool,
     /// (on with `LARP_VK_BINARIES=1`)
     binary: bool,
+    /// `VK_EXT_device_address_binding_report` (with breadcrumbs alone): `crate::addresses`.
+    address_report: bool,
 }
 
 impl Optional {
@@ -438,6 +443,7 @@ impl Optional {
                 && std::env::var_os("LARP_VK_HEAPS").is_none_or(|v| v != "0"),
             binary: has(crate::binary::NAME)
                 && std::env::var_os("LARP_VK_BINARIES").is_some_and(|v| v == "1"),
+            address_report: has(ash::ext::device_address_binding_report::NAME),
         }
     }
 
@@ -491,6 +497,10 @@ impl Optional {
         add(self.calibrated.is_some(), self.calibrated.as_slice());
         add(self.descriptor_heap, &[crate::heapapi::NAME]);
         add(self.binary, &[crate::binary::NAME]);
+        add(
+            self.address_report,
+            &[ash::ext::device_address_binding_report::NAME],
+        );
         add(
             self.swapchain && self.hdr_metadata,
             &[ash::ext::hdr_metadata::NAME],
@@ -878,6 +888,32 @@ impl Device {
         } else {
             None
         };
+        // With breadcrumbs: each range of the card's addresses bound and unbound, told to
+        // `crate::addresses` (the device asks for the report where it has it, `Self::open`).
+        let bindings = (labels && breadcrumbs_asked(options))
+            .then(|| {
+                let du = ash::ext::debug_utils::Instance::new(&entry, &instance);
+                let info = vk::DebugUtilsMessengerCreateInfoEXT::default()
+                    .message_severity(
+                        vk::DebugUtilsMessageSeverityFlagsEXT::INFO
+                            | vk::DebugUtilsMessageSeverityFlagsEXT::VERBOSE
+                            | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING
+                            | vk::DebugUtilsMessageSeverityFlagsEXT::ERROR,
+                    )
+                    .message_type(vk::DebugUtilsMessageTypeFlagsEXT::DEVICE_ADDRESS_BINDING)
+                    .pfn_user_callback(Some(crate::addresses::report));
+                match unsafe { du.create_debug_utils_messenger(&info, None) } {
+                    Ok(m) => {
+                        crate::addresses::start();
+                        Some((du, m))
+                    }
+                    Err(e) => {
+                        tracing::warn!("no address binding reports: {e}");
+                        None
+                    }
+                }
+            })
+            .flatten();
         match Self::open(&entry, &instance, options) {
             Ok(Opened {
                 physical,
@@ -1024,6 +1060,7 @@ impl Device {
                     resources: Default::default(),
                     count_dispatch: Mutex::default(),
                     debug,
+                    bindings,
                     labels,
                     validation_errors,
                     crumb_lists: Mutex::default(),
@@ -1035,7 +1072,7 @@ impl Device {
             }
             Err(e) => {
                 unsafe {
-                    if let Some((du, m)) = debug {
+                    for (du, m) in [debug, bindings].into_iter().flatten() {
                         du.destroy_debug_utils_messenger(m, None);
                     }
                     instance.destroy_instance(None);
@@ -1104,10 +1141,16 @@ impl Device {
                 .surface_extensions
                 .iter()
                 .any(|e| e.as_c_str() == ash::khr::surface::NAME);
-            let breadcrumbs = options.breadcrumbs
-                || std::env::var_os("LARP_VK_BREADCRUMBS").is_some_and(|v| v != "0");
+            let breadcrumbs = breadcrumbs_asked(options);
             opt.marker &= breadcrumbs;
             opt.checkpoints &= breadcrumbs && !opt.marker;
+            opt.address_report &= breadcrumbs && crate::addresses::on();
+            if opt.address_report {
+                let mut report = vk::PhysicalDeviceAddressBindingReportFeaturesEXT::default();
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut report);
+                unsafe { instance.get_physical_device_features2(pd, &mut f2) };
+                opt.address_report = report.report_address_binding == vk::TRUE;
+            }
             let f = query(instance, pd, &opt);
             opt.descriptor_heap &= f.heap.descriptor_heap == vk::TRUE;
             opt.binary &= f.binary.pipeline_binaries == vk::TRUE;
@@ -1350,6 +1393,11 @@ impl Device {
         }
         if opt.binary {
             f2 = f2.push_next(&mut binary);
+        }
+        let mut report = vk::PhysicalDeviceAddressBindingReportFeaturesEXT::default()
+            .report_address_binding(true);
+        if opt.address_report {
+            f2 = f2.push_next(&mut report);
         }
         // NVIDIA's Aftermath (asked for by its extension among the extra ones): the driver keeps
         // the shaders' debug information, tracks resources and sets checkpoints itself.
@@ -1645,7 +1693,10 @@ impl Drop for Device {
                 self.raw.destroy_sampler(s, None);
             }
             self.raw.destroy_device(None);
-            if let Some((du, m)) = self.debug.take() {
+            for (du, m) in [self.debug.take(), self.bindings.take()]
+                .into_iter()
+                .flatten()
+            {
                 du.destroy_debug_utils_messenger(m, None);
             }
             self.instance.destroy_instance(None);
@@ -1730,6 +1781,11 @@ fn plan_queues(families: &[vk::QueueFamilyProperties], spare: SpareQueues) -> Re
         spare,
         counts,
     })
+}
+
+/// Whether crash breadcrumbs are asked for ([`DeviceOptions::breadcrumbs`], `LARP_VK_BREADCRUMBS`).
+fn breadcrumbs_asked(options: &DeviceOptions) -> bool {
+    options.breadcrumbs || std::env::var_os("LARP_VK_BREADCRUMBS").is_some_and(|v| v != "0")
 }
 
 unsafe extern "system" fn debug_message(

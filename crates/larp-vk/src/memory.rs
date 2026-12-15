@@ -488,6 +488,19 @@ impl Image {
         }
         .map_err(vk_err("vkCreateImage"))?;
         let req = unsafe { device.raw.get_image_memory_requirements(raw) };
+        crate::addresses::describe(vk::Handle::as_raw(raw), || {
+            format!(
+                "{:?} {:?} {}x{}x{}, {} mips, {} bytes at {offset:#x} of a heap of {} bytes",
+                desc.dim,
+                desc.format,
+                desc.width,
+                desc.height,
+                desc.depth_or_layers,
+                desc.mips,
+                req.size,
+                heap.size
+            )
+        });
         let bound = heap.check(&req, offset, "an image").and_then(|()| {
             unsafe { device.raw.bind_image_memory(raw, heap.raw, offset) }
                 .map_err(vk_err("vkBindImageMemory"))
