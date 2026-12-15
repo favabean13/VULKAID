@@ -729,6 +729,21 @@ impl List {
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         unsafe { self.device.raw.begin_command_buffer(self.raw, &info) }
             .map_err(vk_err("vkBeginCommandBuffer"))?;
+        // What the lists submitted before this one wrote, it reads, as on D3D12 (resources
+        // decay to `COMMON` between submissions, where nothing is left in a cache): Vulkan
+        // orders submissions on a queue but makes no write of one visible to the next without
+        // a barrier, which a barrier's first scope reaches across command buffers.
+        let earlier = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+        unsafe {
+            self.device.raw.cmd_pipeline_barrier2(
+                self.raw,
+                &vk::DependencyInfo::default().memory_barriers(&earlier),
+            )
+        };
         self.bound = None;
         // (a ring of the last recording may be gone, and its handle another buffer's now)
         self.user_cache = None;

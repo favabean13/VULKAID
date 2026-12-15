@@ -270,8 +270,12 @@ fn a_heap_index_goes_through_the_slot_map() {
     let shader = larp_shader::emit::translate_native_spirv(&native);
     larp_shader::emit::set_view_map(false);
     let shader = shader.expect("translates");
+    // (a raw store: the map of raw access, `SLOT_SLOTS_RAW`, which names typed buffer views'
+    // raw twins)
     assert!(
-        shader.root_srvs.contains(&larp_shader::emit::SLOT_SLOTS),
+        shader
+            .root_srvs
+            .contains(&larp_shader::emit::SLOT_SLOTS_RAW),
         "{:?}",
         shader.root_srvs
     );
@@ -321,7 +325,7 @@ fn a_heap_index_goes_through_the_slot_map() {
         .root_srvs
         .iter()
         .map(|&s| {
-            let b = if s == larp_shader::emit::SLOT_SLOTS {
+            let b = if s == larp_shader::emit::SLOT_SLOTS_RAW {
                 &slots
             } else {
                 &zeros
