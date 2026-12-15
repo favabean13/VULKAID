@@ -55,8 +55,14 @@ fn view_types(device: &Device) -> &'static [vk::DescriptorType] {
 #[derive(Clone, Default)]
 pub enum View {
     /// A null view: reads give zeros, writes are dropped (`robustness2`'s null descriptors).
+    /// A sampled image's null: for a slot no shader reads as another kind (see [`View::NullOf`]).
     #[default]
     Null,
+    /// A null view of a kind, for a slot a shader reads as that kind: with descriptor heaps a
+    /// descriptor is read as the shader's kind whatever it was written as, and the driver's
+    /// null of one kind is not another's (a storage image written through a sampled image's
+    /// null writes wherever its bytes say).
+    NullOf(NullKind),
     /// A texture SRV.
     Sampled(Arc<ImageView>),
     /// A texture UAV.
@@ -111,10 +117,41 @@ impl View {
     }
 }
 
+/// The kind of a null view ([`View::NullOf`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NullKind {
+    Sampled,
+    Storage,
+    UniformTexel,
+    StorageTexel,
+    Bytes,
+}
+
+impl NullKind {
+    const ALL: [Self; 5] = [
+        Self::Sampled,
+        Self::Storage,
+        Self::UniformTexel,
+        Self::StorageTexel,
+        Self::Bytes,
+    ];
+
+    fn ty(self) -> vk::DescriptorType {
+        match self {
+            Self::Sampled => vk::DescriptorType::SAMPLED_IMAGE,
+            Self::Storage => vk::DescriptorType::STORAGE_IMAGE,
+            Self::UniformTexel => vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+            Self::StorageTexel => vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+            Self::Bytes => vk::DescriptorType::STORAGE_BUFFER,
+        }
+    }
+}
+
 impl std::fmt::Debug for View {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Null => f.write_str("Null"),
+            Self::NullOf(k) => write!(f, "Null({k:?})"),
             Self::Sampled(v) => write!(f, "Sampled({:?})", v.raw),
             Self::Storage(v) => write!(f, "Storage({:?})", v.raw),
             Self::UniformTexel(v) => write!(f, "UniformTexel({:?})", v.raw),
@@ -194,8 +231,10 @@ struct HeapMemory {
     memory: vk::DeviceMemory,
     views: Region,
     samplers: Region,
-    /// A null view's bytes, copied into slots made null.
+    /// A null view's bytes, copied into slots made null: a sampled image's, and each kind's
+    /// ([`View::NullOf`], by [`NullKind`]).
     null: Box<[u8]>,
+    nulls: [Box<[u8]>; 5],
     /// With breadcrumbs: what each view slot was last written with ([`slots_near`]).
     notes: Option<Arc<Notes>>,
 }
@@ -580,6 +619,19 @@ impl DescriptorHeaps {
             View::Null => write
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .image_info(&images),
+            &View::NullOf(kind) => match kind {
+                NullKind::Sampled | NullKind::Storage => {
+                    write.descriptor_type(kind.ty()).image_info(&images)
+                }
+                NullKind::UniformTexel | NullKind::StorageTexel => {
+                    texels = [vk::BufferView::null()];
+                    write.descriptor_type(kind.ty()).texel_buffer_view(&texels)
+                }
+                NullKind::Bytes => {
+                    buffers = [vk::DescriptorBufferInfo::default().range(vk::WHOLE_SIZE)];
+                    write.descriptor_type(kind.ty()).buffer_info(&buffers)
+                }
+            },
             View::Sampled(v) => {
                 images = image(v.raw, vk::ImageLayout::GENERAL);
                 write
@@ -920,28 +972,55 @@ impl HeapMemory {
             mode.sampler_stride,
             samplers - 1,
         );
-        // the null view's bytes, from the driver
-        let mut null = vec![0u8; mode.view_stride as usize].into_boxed_slice();
-        let info = h::ResourceDescriptorInfo {
-            s_type: h::st::RESOURCE_DESCRIPTOR_INFO,
-            p_next: std::ptr::null(),
-            ty: vk::DescriptorType::SAMPLED_IMAGE,
-            data: h::ResourceDescriptorData {
-                image: std::ptr::null(),
-            },
+        // each kind's null view's bytes, from the driver
+        let null_of = |kind: NullKind| {
+            let mut null = vec![0u8; mode.view_stride as usize].into_boxed_slice();
+            let info = h::ResourceDescriptorInfo {
+                s_type: h::st::RESOURCE_DESCRIPTOR_INFO,
+                p_next: std::ptr::null(),
+                ty: kind.ty(),
+                data: h::ResourceDescriptorData {
+                    image: std::ptr::null(),
+                },
+            };
+            let range = h::HostAddressRange {
+                address: null.as_mut_ptr().cast(),
+                size: null.len(),
+            };
+            // SAFETY: one description, one range of `null`.
+            let r = unsafe { (mode.fns.write_resources)(d.handle(), 1, &info, &range) };
+            (r == vk::Result::SUCCESS).then_some(null).ok_or(r)
         };
-        let range = h::HostAddressRange {
-            address: null.as_mut_ptr().cast(),
-            size: null.len(),
-        };
-        // SAFETY: one description, one range of `null`.
-        let r = unsafe { (mode.fns.write_resources)(d.handle(), 1, &info, &range) };
-        if r != vk::Result::SUCCESS {
+        let null = null_of(NullKind::Sampled).unwrap_or_else(|r| {
             tracing::warn!(
                 ?r,
                 "the null view's descriptor was not written: zeros stand in"
             );
-        }
+            vec![0u8; mode.view_stride as usize].into_boxed_slice()
+        });
+        let nulls = NullKind::ALL.map(|k| {
+            null_of(k).unwrap_or_else(|r| {
+                tracing::warn!(?r, kind = ?k, "a null view's descriptor was not written: a sampled image's stands in");
+                null.clone()
+            })
+        });
+        let differ: Vec<_> = NullKind::ALL
+            .iter()
+            .zip(&nulls)
+            .filter(|(_, n)| **n != null)
+            .map(|(k, _)| format!("{k:?}"))
+            .collect();
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "descriptor heaps: the null views whose bytes are not a sampled image's: {}",
+                if differ.is_empty() {
+                    "none".to_string()
+                } else {
+                    differ.join(", ")
+                }
+            )
+        });
         let notes = crate::addresses::on().then(|| {
             let notes = Arc::new(Notes {
                 at: views_region.at as usize,
@@ -960,6 +1039,7 @@ impl HeapMemory {
             views: views_region,
             samplers: samplers_region,
             null,
+            nulls,
             notes,
         })
     }
@@ -971,14 +1051,18 @@ impl HeapMemory {
         }
         let range: h::DeviceAddressRange;
         let (ty, data) = match view {
-            View::Null => {
+            View::Null | View::NullOf(_) => {
+                let null = match view {
+                    &View::NullOf(k) => &self.nulls[k as usize],
+                    _ => &self.null,
+                };
                 // SAFETY: a slot of the region (the caller bounds it); the null's bytes, a
                 // slot's size at most.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
-                        self.null.as_ptr(),
+                        null.as_ptr(),
                         self.views.at.add(slot as usize * self.views.stride),
-                        self.null.len(),
+                        null.len(),
                     )
                 };
                 return;

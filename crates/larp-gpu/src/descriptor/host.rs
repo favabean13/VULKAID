@@ -1685,7 +1685,7 @@ impl HostHeap {
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
         self.keep(index, None);
         self.set_shift(index, 0);
-        crate::views::null(self.cpu(index), true);
+        crate::views::null_of(self.cpu(index), larp_vk::NullKind::Bytes, true);
         crate::shows::wrote(self.cpu(index), None, "null");
     }
 
@@ -3895,7 +3895,11 @@ pub(crate) mod texture_check {
 /// Writes to it are dropped, reads give zeros: a Vulkan null descriptor
 /// reads as a view of any dimension, buffer or texture.
 pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    // (a UAV's null of the kind shaders write it as: a buffer's or a texture's)
+    const BUFFER: u32 = 1;
     match view {
+        View::Placed(true, resource, _) if resource[0] == BUFFER => crate::views::null_of(at, larp_vk::NullKind::Bytes, true),
+        View::Unordered(..) if view.is_buffer() => crate::views::null_of(at, larp_vk::NullKind::Bytes, true),
         View::Unordered(..) | View::Placed(true, ..) => crate::views::null(at, true),
         View::Constant(..) => crate::views::empty(at),
         _ => crate::views::null(at, false),

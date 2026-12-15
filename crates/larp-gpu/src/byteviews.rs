@@ -68,7 +68,12 @@ fn write(
                     format = format.0,
                     "a buffer view of an unknown format: a null view made"
                 );
-                return crate::views::null(at, storage);
+                let kind = if storage {
+                    larp_vk::NullKind::StorageTexel
+                } else {
+                    larp_vk::NullKind::UniformTexel
+                };
+                return crate::views::null_of(at, kind, storage);
             }
         }
     };

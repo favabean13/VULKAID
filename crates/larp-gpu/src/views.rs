@@ -144,6 +144,11 @@ pub(crate) fn null(at: D3D12_CPU_DESCRIPTOR_HANDLE, uav: bool) {
     put(at, Desc::null(uav));
 }
 
+/// A null view in the slot `at` of the kind shaders read it as (`larp_vk::View::NullOf`).
+pub(crate) fn null_of(at: D3D12_CPU_DESCRIPTOR_HANDLE, kind: larp_vk::NullKind, uav: bool) {
+    put(at, Desc::null_of(kind, uav));
+}
+
 /// A D3D12 sampler description as larp-vk's.
 pub(crate) fn sampler_desc(d: &crate::d3d12::D3D12_SAMPLER_DESC) -> larp_vk::SamplerDesc {
     larp_vk::SamplerDesc {

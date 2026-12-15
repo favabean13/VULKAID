@@ -66,7 +66,7 @@ pub use binary::{Binary, Made, PipelineBinaries, binaries, uncached};
 pub use bind::{Resolve, RootArg, RootMap, Target, UserFrom};
 pub use breadcrumbs::Breadcrumbs;
 pub use copy::{Box3, Placed, Subresource, subresource};
-pub use descriptor::{DescriptorHeaps, HeapBind, View};
+pub use descriptor::{DescriptorHeaps, HeapBind, NullKind, View};
 pub use device::{
     Caps, Device, DeviceOptions, Handles, MemoryBudget, Queue, QueueKind, SpareQueues,
 };

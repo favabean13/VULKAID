@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use ash::vk;
 
 use crate::{
-    Buffer, BufferView, DescriptorHeaps, Device, Error, ImageView, Resource, Result, Structure,
-    TexView, View, ViewUse,
+    Buffer, BufferView, DescriptorHeaps, Device, Error, ImageView, NullKind, Resource, Result,
+    Structure, TexView, View, ViewUse,
 };
 
 /// A Vulkan object a view made, kept by its resource.
@@ -49,10 +49,22 @@ pub enum Desc {
 }
 
 impl Desc {
-    /// A null view: reads zeros, writes go nowhere.
+    /// A null texture view: reads zeros, writes go nowhere.
     pub fn null(uav: bool) -> Self {
+        Self::null_of(
+            if uav {
+                NullKind::Storage
+            } else {
+                NullKind::Sampled
+            },
+            uav,
+        )
+    }
+
+    /// A null view of the kind a shader reads it as ([`View::NullOf`]).
+    pub fn null_of(kind: NullKind, uav: bool) -> Self {
         Self::View {
-            view: View::Null,
+            view: View::NullOf(kind),
             uav,
             kept: None,
         }
