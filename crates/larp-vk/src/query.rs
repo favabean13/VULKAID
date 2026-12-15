@@ -203,6 +203,18 @@ impl List {
         to: &Buffer,
         offset: u64,
     ) {
+        // (the heap's queries and the buffer's room alone: past either, left out)
+        let room = to.size.saturating_sub(offset) / 8;
+        let count = count
+            .min(heap.count.saturating_sub(first))
+            .min(u32::try_from(room).unwrap_or(u32::MAX));
+        if count == 0 || !offset.is_multiple_of(8) {
+            crate::list::said_once(
+                &crate::list::CUT[3],
+                "query results: a resolve past its heap or its buffer left out",
+            );
+            return;
+        }
         self.flush_barriers();
         self.crumb("ResolveQueryData");
         self.end_pass();

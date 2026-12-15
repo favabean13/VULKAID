@@ -237,6 +237,15 @@ impl List {
         from_sub: Subresource,
         region: Option<Box3>,
     ) -> Result<()> {
+        // (a subresource either texture has not: left out, as the debug layer refuses it)
+        if !has_subresource(to, to_sub, at) || !has_subresource(from, from_sub, Default::default())
+        {
+            crate::list::said_once(
+                &crate::list::CUT[2],
+                "copies: a texture region outside its texture or past its buffer's end left out",
+            );
+            return Ok(());
+        }
         self.flush_barriers();
         self.crumb("CopyTextureRegion");
         self.end_pass();
@@ -267,6 +276,17 @@ impl List {
             r.bottom - r.top,
             r.back - r.front,
         );
+        // (and what the destination's mip has from `at`, where texels are the same blocks in
+        // both: a copy between block sizes keeps the source's)
+        let block = |t: &dyn Texture, a| crate::format::texel(t.desc().format, a).map(|t| t.1);
+        let extent = if block(to, to_sub.2) == block(from, from_sub.2) {
+            within(to, to_sub.0, at, extent.width, extent.height, extent.depth)
+        } else {
+            extent
+        };
+        if extent.width == 0 || extent.height == 0 || extent.depth == 0 {
+            return Ok(());
+        }
         if is_color(to_sub.2) != is_color(from_sub.2) {
             return self.copy_through_buffer(to, to_sub, at, from, from_sub, from_offset, extent);
         }
@@ -407,4 +427,17 @@ impl List {
         }
         Ok(())
     }
+}
+
+/// Whether `image` has the mip and layer of `sub` (a 3D image's one layer), with `at` in it.
+fn has_subresource(image: &dyn Texture, (mip, layer, _): Subresource, at: vk::Offset3D) -> bool {
+    let desc = image.desc();
+    let volume = desc.dim == vk::ImageType::TYPE_3D;
+    let layers = if volume { 1 } else { desc.depth_or_layers };
+    mip < desc.mips
+        && layer < layers
+        && at.x >= 0
+        && at.y >= 0
+        && at.z >= 0
+        && (volume || at.z == 0)
 }

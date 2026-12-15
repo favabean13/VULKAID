@@ -1450,6 +1450,19 @@ impl List {
         from_offset: u64,
         bytes: u64,
     ) {
+        // (a region past either buffer's end is cut to what both hold: the copy engine would
+        // write past the destination's memory, which D3D12's debug layer refuses and a host
+        // copy smaller than the title's memory meets)
+        let bytes = bytes
+            .min(to.size.saturating_sub(to_offset))
+            .min(from.size.saturating_sub(from_offset));
+        if bytes == 0 {
+            said_once(
+                &CUT[0],
+                "copies: a buffer region past a buffer's end left out",
+            );
+            return;
+        }
         self.flush_barriers();
         self.crumb("CopyBufferRegion");
         self.end_pass();
@@ -1469,6 +1482,15 @@ impl List {
     /// Fills `bytes` bytes at `offset` of `buffer` with `word` (`ClearUnorderedAccessViewUint`
     /// of a raw buffer).
     pub fn fill(&mut self, buffer: &Buffer, offset: u64, bytes: u64, word: u32) {
+        // (within the buffer, in whole words, as vkCmdFillBuffer takes them)
+        let bytes = bytes.min(buffer.size.saturating_sub(offset)) & !3;
+        if bytes == 0 || !offset.is_multiple_of(4) {
+            said_once(
+                &CUT[1],
+                "clears: a raw buffer clear past its buffer's end or off a word left out",
+            );
+            return;
+        }
         self.flush_barriers();
         self.crumb("ClearUnorderedAccessViewUint");
         self.end_pass();
@@ -2001,10 +2023,12 @@ impl List {
         (mip, layer, aspect): (u32, u32, vk::ImageAspectFlags),
         at: vk::Offset3D,
     ) -> Result<()> {
+        let Some(region) = copy_region(from, to, footprint, (mip, layer, aspect), at)? else {
+            return Ok(());
+        };
         self.flush_barriers();
         self.crumb("CopyTextureRegion");
         self.end_pass();
-        let region = copy_region(from, footprint, (mip, layer, aspect), at)?;
         let block = crate::format::texel(from.desc().format, aspect).map_or(1, |t| t.1);
         let slice = footprint.slice_height.max(footprint.height).div_ceil(block);
         let rows = slice * (footprint.depth.max(1) - 1) + footprint.height.div_ceil(block);
@@ -2032,10 +2056,12 @@ impl List {
         from: &Buffer,
         footprint: Footprint,
     ) -> Result<()> {
+        let Some(region) = copy_region(to, from, footprint, (mip, layer, aspect), at)? else {
+            return Ok(());
+        };
         self.flush_barriers();
         self.crumb("CopyTextureRegion");
         self.end_pass();
-        let region = copy_region(to, footprint, (mip, layer, aspect), at)?;
         self.transfer_write(Written::Image(to.image(), mip, layer));
         unsafe {
             self.device.raw.cmd_copy_buffer_to_image(
@@ -2070,10 +2096,11 @@ fn clip(r: vk::Rect2D, extent: vk::Extent2D) -> vk::Rect2D {
 /// which Vulkan copies only as far as the mip reaches).
 fn copy_region(
     image: &dyn Texture,
+    buffer: &Buffer,
     f: Footprint,
     (mip, layer, aspect): (u32, u32, vk::ImageAspectFlags),
     at: vk::Offset3D,
-) -> Result<vk::BufferImageCopy> {
+) -> Result<Option<vk::BufferImageCopy>> {
     let (bytes, block) = crate::format::texel(image.desc().format, aspect).ok_or_else(|| {
         crate::Error::Other(format!("a copy of {:?} texels", image.desc().format))
     })?;
@@ -2083,7 +2110,39 @@ fn copy_region(
             f.row_pitch
         )));
     }
-    Ok(vk::BufferImageCopy {
+    let desc = image.desc();
+    let volume = desc.dim == vk::ImageType::TYPE_3D;
+    let layers = if volume { 1 } else { desc.depth_or_layers };
+    let extent = within(image, mip, at, f.width, f.height, f.depth.max(1));
+    let extent = vk::Extent3D {
+        depth: if volume { extent.depth } else { 1 },
+        ..extent
+    };
+    // (the buffer bytes the copy reaches: its last texel block's end)
+    let (w, h) = (extent.width.div_ceil(block), extent.height.div_ceil(block));
+    let row = u64::from(f.row_pitch);
+    let slice = row * u64::from(f.slice_height.max(f.height).div_ceil(block));
+    let end = f.offset
+        + slice * u64::from(extent.depth.saturating_sub(1))
+        + row * u64::from(h.saturating_sub(1))
+        + u64::from(w * bytes);
+    // (a subresource the image has not, a region outside it or past the buffer's end is left
+    // out, as the debug layer refuses it: the copy engine would write past the memory)
+    if mip >= desc.mips
+        || layer >= layers
+        || (!volume && at.z != 0)
+        || w == 0
+        || h == 0
+        || extent.depth == 0
+        || end > buffer.size
+    {
+        said_once(
+            &CUT[2],
+            "copies: a texture region outside its texture or past its buffer's end left out",
+        );
+        return Ok(None);
+    }
+    Ok(Some(vk::BufferImageCopy {
         buffer_offset: f.offset,
         buffer_row_length: f.row_pitch / bytes * block,
         buffer_image_height: f.slice_height.max(f.height).div_ceil(block) * block,
@@ -2094,8 +2153,18 @@ fn copy_region(
             layer_count: 1,
         },
         image_offset: at,
-        image_extent: within(image, mip, at, f.width, f.height, f.depth.max(1)),
-    })
+        image_extent: extent,
+    }))
+}
+
+/// Copies and clears cut or left out because they reach past their resources: said once each.
+pub(crate) static CUT: [std::sync::atomic::AtomicBool; 4] =
+    [const { std::sync::atomic::AtomicBool::new(false) }; 4];
+
+pub(crate) fn said_once(said: &std::sync::atomic::AtomicBool, what: &str) {
+    if !said.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!("{what} (said once)");
+    }
 }
 
 /// `width` x `height` x `depth` from `at` in mip `mip` of `image`, as far as the mip reaches.
