@@ -87,10 +87,19 @@ fn build() -> &'static [u8; 32] {
             }
             hash.update(&[0]);
         }
+        // And whether ray sites count their lanes (a diagnostics build's translations of
+        // them differ: `larp_shader::emit::sites::counted`).
+        hash.update(&[u8::from(larp_shader::emit::sites::counted())]);
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
     })
+}
+
+/// What identifies this translator and its settings ([`build`]), as text: the same in every
+/// executable built from the same sources (with or without diagnostics).
+pub(crate) fn build_id() -> String {
+    blake3::Hash::from(*build()).to_hex()[..32].to_owned()
 }
 
 /// The translation of a console shader container, from the cache when

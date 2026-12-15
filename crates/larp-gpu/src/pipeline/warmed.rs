@@ -4,18 +4,22 @@
 //! disk, so a draw that asks for one later makes it from there, and nothing of it stays in the
 //! process: the device's cache, held whole in memory, keeps only the pipelines drawn with.
 //!
-//! `vulkan.warmed` in the cache folder (`super::cache::dir`) lists the title pipelines made so,
-//! by the title's key (`super::make::key_of`), after a first line that names this build and the
-//! card and driver. A start of the same build on the same driver passes over a listed one
-//! before its shaders are translated; any other start begins the list anew. A pipeline the
-//! driver's cache let go since is compiled at its first draw, as one not warmed is.
+//! `vulkan.warmed-<id>` in the cache folder (`super::cache::dir`) lists the title pipelines made
+//! so, by the title's key (`super::make::key_of`), after a first line that names the translator
+//! (`crate::shader_cache::build_id`: its sources and settings, not the executable) and the card
+//! and driver; `<id>` is a hash of that line, so the plain and the capture build (whose
+//! translations differ where it counts ray sites) each keep their own list and do not begin the
+//! other's anew. A start with the same translator on the same driver passes over a listed one
+//! before its shaders are translated. A pipeline the driver's cache let go since is compiled at
+//! its first draw, as one not warmed is.
 
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::sync::{Mutex, OnceLock};
 
-const FILE: &str = "vulkan.warmed";
+/// The list's name before it named its translator (deleted).
+const OLD_FILE: &str = "vulkan.warmed";
 
 /// The title pipelines warmed, by key, and the list, appended to.
 struct Warmed {
@@ -49,12 +53,14 @@ fn list() -> Option<&'static Mutex<Warmed>> {
         if super::binaries::on() {
             return None;
         }
-        let path = super::cache::dir()?.join(FILE);
+        let dir = super::cache::dir()?;
+        let _ = std::fs::remove_file(dir.join(OLD_FILE));
         let head = format!(
-            "{} {}",
-            super::binaries::build(),
+            "translator {} {}",
+            crate::shader_cache::build_id(),
             super::binaries::identity(host.device.vk()).trim_end()
         );
+        let path = dir.join(format!("vulkan.warmed-{}", &blake3::hash(head.as_bytes()).to_hex()[..16]));
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         let mut lines = text.lines();
         let warmed = if lines.next() == Some(head.as_str()) {
@@ -73,7 +79,7 @@ fn list() -> Option<&'static Mutex<Warmed>> {
         tracing::info!(
             warmed = warmed.keys.len(),
             "pipelines: every listed one made at the start without the device's pipeline cache, the driver's \
-             own cache on disk keeping it, and released; those warmed at an earlier start of this build passed \
+             own cache on disk keeping it, and released; those warmed at an earlier start with this translator and driver passed \
              over (LARP_WARM=all)"
         );
         Some(Mutex::new(warmed))
