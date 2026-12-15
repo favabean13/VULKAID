@@ -148,10 +148,17 @@ impl Pending {
         let unasked = self.asked.load(Ordering::Relaxed) == u64::MAX;
         let quad = self.base.is_some() && !(unasked && super::warmed::on());
         let warming = !self.computes() && !quad && unasked;
+        // A compute pipeline nothing has asked for (`LARP_WARM=all`) is made at the menu and kept, and listed as
+        // warmed: a later start of this translator on this driver passes over it as over a warmed graphics one,
+        // and its first dispatch makes it from the driver's disk cache. Made and kept at every start, the some
+        // 41,000 of them took most of each start where the driver's cache did not hold them all.
+        let compute_warming = self.computes() && unasked && super::warmed::on();
         // bandaid: one kept on disk at an earlier start of this build is passed over before its shaders are
         // translated (`super::binaries::warmed`): with every listed pipeline warmed, translating them all again to
         // name them took most of each start.
-        let (mut made, passed) = if warming && (super::binaries::warmed(&self.key) || super::warmed::has(&self.key)) {
+        let (mut made, passed) = if (warming || compute_warming)
+            && (super::binaries::warmed(&self.key) || super::warmed::has(&self.key))
+        {
             PASSED_WARMED.fetch_add(1, Ordering::Relaxed);
             (None, true)
         } else {
@@ -163,6 +170,9 @@ impl Pending {
                 if made.is_some() {
                     super::warmed::note(&self.key);
                 }
+            }
+            if compute_warming && made.is_some() {
+                super::warmed::note(&self.key);
             }
             (made, passed)
         };
