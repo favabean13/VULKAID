@@ -2,6 +2,7 @@
 # and waits for it to end. Started by series-x.cmd (the game sees an Xbox Series X) and series-s.cmd
 # (which passes -SeriesS); both hand on -Intro, which keeps the game's intro video. series-s-debug.cmd
 # passes -Diagnostics too: crash diagnostics on (the GPU's breadcrumbs, every barrier in the log).
+# series-s-crash.cmd passes -Crumbs: the breadcrumbs alone, at close to the game's own speed.
 # series-s-validate.cmd passes -Validation as well: the Khronos validation layer (the Vulkan SDK's)
 # checks every Vulkan call, and what it finds goes to the log. -TextMenu (given to any of them, as
 # `series-s-debug.cmd -TextMenu`) draws the F9 panel and the F10 menu as text panels, not with ImGui.
@@ -14,7 +15,7 @@
 # both in this folder, at each launch. The log is logs\play.log here (written anew at each launch).
 # The shader cache and the game's saves and settings go where options.ini says: by default larp's
 # own folders (%LOCALAPPDATA%\larp\cache and \data), so a cache larp made is used as it is.
-param([switch]$Intro, [switch]$SeriesS, [switch]$Diagnostics, [switch]$Validation, [switch]$TextMenu, [switch]$Profile, [switch]$Capture, [switch]$Exposure, [string]$Shaders, [string]$DrawBytes)
+param([switch]$Intro, [switch]$SeriesS, [switch]$Diagnostics, [switch]$Crumbs, [switch]$Validation, [switch]$TextMenu, [switch]$Profile, [switch]$Capture, [switch]$Exposure, [string]$Shaders, [string]$DrawBytes)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $PSScriptRoot
 # A release keeps bandaid.exe beside this script (bin\); a source tree builds it into target\release.
@@ -149,6 +150,11 @@ if ($Diagnostics) {
     $env:LARP_VK_BREADCRUMBS = '1'
     $env:LARP_VK_BARRIER_LOG = '1'
     Write-Host 'diagnostics: on (LARP_VK_BREADCRUMBS, LARP_VK_BARRIER_LOG); the game runs slower'
+}
+# -Crumbs: how far each GPU job ran when the device is lost, without the barrier log's cost.
+if ($Crumbs) {
+    $env:LARP_VK_BREADCRUMBS = '1'
+    Write-Host 'breadcrumbs: on (LARP_VK_BREADCRUMBS)'
 }
 # -Profile: where each frame's processor time goes (each part of a draw's translation and binding,
 # by thread) and the card's time, in logs\play.log every few seconds.

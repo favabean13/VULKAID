@@ -25,6 +25,8 @@ This repository is source only. Build it as described under "Building", then:
    validation layer (install the Vulkan SDK from vulkan.lunarg.com first),
    which checks every Vulkan call and writes what it finds to the log: much
    slower, for finding what crashes the GPU.
+   `series-s-crash.cmd` turns on the breadcrumbs alone, so the game runs
+   close to its own speed: for a crash that the slower runs do not reach.
    `series-s-profile.cmd` writes where each frame's time goes (each part of
    a draw's translation and binding, by thread, and the card's time) to the
    log every few seconds: for finding what to make faster.
