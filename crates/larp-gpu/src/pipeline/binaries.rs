@@ -60,6 +60,27 @@ pub(crate) fn on() -> bool {
     store().is_some()
 }
 
+/// Deletes the binaries kept in `dir` (they are kept with `LARP_VK_BINARIES=1` alone), saying
+/// how much they held.
+pub(crate) fn remove(dir: &Path) {
+    let files = [PACK, INDEX, ID, WARM].map(|f| dir.join(f));
+    let size: u64 = files
+        .iter()
+        .filter_map(|f| std::fs::metadata(f).ok())
+        .map(|m| m.len())
+        .sum();
+    if !files.iter().any(|f| f.exists()) {
+        return;
+    }
+    for f in &files {
+        let _ = std::fs::remove_file(f);
+    }
+    tracing::info!(
+        mb = format_args!("{:.1}", size as f64 / 1e6),
+        "pipeline binaries: those kept by an earlier run are deleted (they are kept with LARP_VK_BINARIES=1 alone)"
+    );
+}
+
 /// Whether the binaries of the last run were this folder's: then the whole pipeline cache of
 /// before them is neither given to the device nor kept (`super::cache::prepare_host`).
 pub(crate) fn used_before(dir: &Path) -> bool {

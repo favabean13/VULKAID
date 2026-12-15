@@ -157,9 +157,9 @@ under "Default switches".
   submission (`LARP_TEX_AHEAD`).
 - Mesh pipelines made in play are drawn with once on the worker that made
   them, so the driver's compile does not land in a frame (`LARP_MESH_WARM`).
-- A draw whose pipeline is not made yet waits for it (every pipeline is made
-  at the start); `LARP_PIPE_SKIP=wide` or `LARP_COMPILE_ASYNC=1` skip such a
-  draw instead, which can leave state the title carries from frame to frame wrong.
+- A draw whose pipeline is not made yet is skipped while it is made (one that
+  writes depth too, unless it is a pass over the screen or an occlusion query),
+  and that pipeline goes to the front of the queue (`LARP_PIPE_SKIP=wide`).
 - The pipelines asked for in play are written down and made at the next
   start's menu (`LARP_PIPE_PRELOAD`).
 - The view table's growth in long play is held back (`LARP_VIEW_LEAKS`), and
@@ -292,8 +292,8 @@ Every change is behind its switch; "on" means `series-x.cmd` and
 | Pieces | A submission takes pieces' copies without waiting for a making | `LARP_PIECES_TAKE=apart` | on |
 | Textures | A mip handle's texture is made where its reads land, ahead of the submission | `LARP_TEX_AHEAD` | on |
 | Pipelines | Pipelines made in play are drawn with once on the worker that made them, so the driver's compile does not land in a frame | `LARP_MESH_WARM` | on |
-| Pipelines | A draw is skipped while its pipeline is made, and that pipeline jumps the queue: one that writes colour, or depth or stencil too (not a pass over the screen, an occlusion query, compute, or a draw that stores through memory, which still wait); `colour` skips colour-only draws alone | `LARP_PIPE_SKIP=wide` | off |
-| Pipelines | Any draw whose pipeline is not made yet is skipped while it is made, whatever it writes (the culling chain, compute, bakes and passes over the screen still wait); wider than `LARP_PIPE_SKIP=wide` | `LARP_COMPILE_ASYNC=1` | off |
+| Pipelines | A draw is skipped while its pipeline is made, and that pipeline jumps the queue: one that writes colour, or depth or stencil too (not a pass over the screen, an occlusion query, compute, or a draw that stores through memory, which still wait); `colour` skips colour-only draws alone | `LARP_PIPE_SKIP=wide` | on |
+| Pipelines | Any draw whose pipeline is not made yet is skipped while it is made, whatever it writes (the culling chain, compute, bakes and passes over the screen still wait); wider than `LARP_PIPE_SKIP=wide` | `LARP_COMPILE_ASYNC=1` | on |
 | Pipelines | Pipelines asked for in play are written down and made at the next start's menu | `LARP_PIPE_PRELOAD` | on |
 | Pipelines | A pipeline the title creates in play is made at once, ahead of the queue, and kept, so its first draw does not wait for it | `LARP_FIRST_DRAW=1` | off |
 | Pipelines | The runtime's background shader work is off | `LARP_D3D12_BACKGROUND=0` | on |
@@ -337,16 +337,15 @@ Every change is behind its switch; "on" means `series-x.cmd` and
 `LARP_EXEC_HELP=1`, `LARP_COPY_FAST=1`, `LARP_VIEW_LEAKS=1`,
 `LARP_VIEW_FINISH_GUARD=1`, `LARP_AUDIO_MIX_UNLOCK=1`, `LARP_APU_AHEAD=1`,
 `LARP_DSP_AHEAD=1`, `LARP_MADE_YIELD=1`, `LARP_CARD_MARKS=lists`,
-`LARP_MESH_WARM=1`, `LARP_INPLACE=1`,
+`LARP_MESH_WARM=1`, `LARP_PIPE_SKIP=wide`, `LARP_COMPILE_ASYNC=1`, `LARP_INPLACE=1`,
 `LARP_CONTROLS=mnk`, `LARP_MOUSE_THREAD=1`, `LARP_MENU=imgui`, and `LARP_PIPE_PRELOAD`, the list of pipelines
 made in play, kept with the other caches (`%LOCALAPPDATA%\larp\cache\pipelines`, or
 `LARP_CACHE_DIR`) and made at the next start's menu.
 
 Also on by default, each with a way to turn it off:
 
-- `LARP_AUDIO_HELPER=fast`, every known pipeline made at the start and kept on disk one by one
-  (`warm_up = used` in options.ini, or the launcher's Pipeline warm-up row, makes only those earlier
-  runs drew with), `LARP_BACKBUFFER_BUDGET=fit`,
+- `LARP_AUDIO_HELPER=fast`, `LARP_WARM=used` (`warm_up = all` in options.ini, or the launcher's Pipeline
+  warm-up row, makes every known pipeline at the start instead), `LARP_BACKBUFFER_BUDGET=fit`,
   `LARP_DRIVER_CACHE_TRIM=1`.
 - Dynamic weather and season fixes (from larp-dilih, by sov87): `LARP_WEATHER_FIX=0` turns them off.
 - GPU breadcrumbs for one start after a device-removed crash (from larp-dilih), so a repeat names the

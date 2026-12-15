@@ -86,9 +86,11 @@ pub struct Caps {
     /// ([`crate::descriptor`]), lifting the limit of one descriptor set (NVIDIA's 1,048,576
     /// views, less what a mutable slot counts against every kind).
     pub descriptor_heap: bool,
-    /// `VK_KHR_pipeline_binary` (unless `LARP_VK_BINARIES=0`): a pipeline's compiled code is
-    /// given out and taken back pipeline by pipeline ([`crate::binaries`]), not held in one
-    /// pipeline cache for the whole process.
+    /// `VK_KHR_pipeline_binary`, with `LARP_VK_BINARIES=1`: a pipeline's compiled code is given
+    /// out and taken back pipeline by pipeline ([`crate::binaries`]), not held in one pipeline
+    /// cache for the whole process. Off by default: on NVIDIA (621.47) a translated pipeline's
+    /// binaries were some 1.8 MB compressed, and capturing them bypassed the driver's own disk
+    /// cache, so every pipeline was compiled cold (6 to 10 s each, against some 40 ms from it).
     pub pipeline_binary: bool,
     /// The smallest and largest subgroups the device runs (`VK_EXT_subgroup_size_control`).
     pub subgroup_sizes: (u32, u32),
@@ -391,7 +393,7 @@ struct Optional {
     calibrated: Option<&'static CStr>,
     /// (off with `LARP_VK_HEAPS=0`)
     descriptor_heap: bool,
-    /// (off with `LARP_VK_BINARIES=0`)
+    /// (on with `LARP_VK_BINARIES=1`)
     binary: bool,
 }
 
@@ -435,7 +437,7 @@ impl Optional {
             descriptor_heap: has(crate::heapapi::NAME)
                 && std::env::var_os("LARP_VK_HEAPS").is_none_or(|v| v != "0"),
             binary: has(crate::binary::NAME)
-                && std::env::var_os("LARP_VK_BINARIES").is_none_or(|v| v != "0"),
+                && std::env::var_os("LARP_VK_BINARIES").is_some_and(|v| v == "1"),
         }
     }
 

@@ -78,7 +78,10 @@ pub(crate) fn prepare_host() {
         tracing::info!(dir = %dir.display(), ?old, "pipeline cache: the D3D12 host's blob folders here are no longer read and can be deleted");
     }
     // Kept pipeline by pipeline since (`super::binaries`): the cache of before is let go.
-    if super::binaries::used_before(dir) && std::env::var_os("LARP_VK_BINARIES").is_none_or(|v| v != "0") {
+    let binaries = std::env::var_os("LARP_VK_BINARIES").is_some_and(|v| v == "1");
+    if !binaries {
+        super::binaries::remove(dir);
+    } else if super::binaries::used_before(dir) {
         let size = std::fs::metadata(dir.join(CACHE_FILE)).map_or(0, |m| m.len());
         if size > 0 {
             tracing::info!(

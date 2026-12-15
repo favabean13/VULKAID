@@ -250,7 +250,7 @@ impl Fns {
             internal_cache = p.internal_cache == vk::TRUE,
             prefers_internal_cache = p.prefers_internal_cache == vk::TRUE,
             compressed = p.compressed_data == vk::TRUE,
-            "pipeline binaries (VK_KHR_pipeline_binary; LARP_VK_BINARIES=0 for the pipeline cache)"
+            "pipeline binaries (VK_KHR_pipeline_binary; LARP_VK_BINARIES=1)"
         );
         Some(fns)
     }
