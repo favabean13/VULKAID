@@ -14,13 +14,21 @@
 # both in this folder, at each launch. The log is logs\play.log here (written anew at each launch).
 # The shader cache and the game's saves and settings go where options.ini says: by default larp's
 # own folders (%LOCALAPPDATA%\larp\cache and \data), so a cache larp made is used as it is.
-param([switch]$Intro, [switch]$SeriesS, [switch]$Diagnostics, [switch]$Validation, [switch]$TextMenu, [switch]$Profile, [switch]$Capture, [string]$Shaders, [string]$DrawBytes)
+param([switch]$Intro, [switch]$SeriesS, [switch]$Diagnostics, [switch]$Validation, [switch]$TextMenu, [switch]$Profile, [switch]$Capture, [switch]$Exposure, [string]$Shaders, [string]$DrawBytes)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $PSScriptRoot
 # A release keeps bandaid.exe beside this script (bin\); a source tree builds it into target\release.
 $exe = Join-Path $PSScriptRoot 'bandaid.exe'
 if (-not (Test-Path $exe)) { $exe = Join-Path $here 'target\release\bandaid.exe' }
 if (-not (Test-Path $exe)) { throw "no $exe`: build it first (cargo build --release -p larp)" }
+# -Exposure (series-s-exposure.cmd): -Capture for the auto-exposure passes alone: their shaders and,
+# in the frame F5 saves, the bytes they read, without the frames' pictures or targets (a few MB).
+if ($Exposure) {
+    $Capture = $true
+    $exposureChain = '5e436c09,92298455,d511f57a,214cae4f,e622b718,414c1700,00fae014,7affbd5b,23d507cb,b0095eb5'
+    if (-not $Shaders) { $Shaders = $exposureChain }
+    if (-not $DrawBytes) { $DrawBytes = '214cae4f,e622b718,23d507cb,b0095eb5,00fae014,5e436c09,92298455,d511f57a' }
+}
 # -Capture: the build with diagnostics beside it (cargo build --release -p larp --features diagnostics).
 if ($Capture) {
     $exe = Join-Path (Split-Path -Parent $exe) 'bandaid-capture.exe'
@@ -168,8 +176,13 @@ if ($Capture) {
     if (Test-Path $captureDir) { Remove-Item -Recurse -Force $captureDir }
     New-Item -ItemType Directory -Force $captureDir | Out-Null
     $env:LARP_CAPTURE = $captureDir
-    $env:LARP_CAPTURE_WORLD = '1'
-    Write-Host "capture: on, to $captureDir; press F5 in the world to save every target of a frame"
+    if ($Exposure) {
+        $env:LARP_CAPTURE_BYTES_ONLY = '1'
+        Write-Host "capture: the exposure passes, to $captureDir; outdoors in daylight press F5 once, wait 10 s, then quit"
+    } else {
+        $env:LARP_CAPTURE_WORLD = '1'
+        Write-Host "capture: on, to $captureDir; press F5 in the world to save every target of a frame"
+    }
 }
 # -Shaders <hash>[,...]: those shaders as the game gave them and as translated, to logs\shaders
 # (logs\capture\shaders with -Capture), for a bug report about them.

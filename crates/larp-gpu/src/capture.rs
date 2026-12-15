@@ -239,8 +239,18 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     }
 }
 
+/// `LARP_CAPTURE_BYTES_ONLY=1` (series-s-exposure.cmd): a captured frame saves the bytes its
+/// draws read (`LARP_DUMP_DRAW_BYTES`) and its operations alone: no targets, no pictures.
+fn bytes_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_CAPTURE_BYTES_ONLY").is_ok_and(|v| v == "1"))
+}
+
 /// Whether frame `n` is saved.
 pub(crate) fn wanted(n: u64) -> bool {
+    if bytes_only() {
+        return false;
+    }
     // Before the world, with `LARP_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).
     let before_world = world_on() && n.is_multiple_of(16) && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;
@@ -441,7 +451,7 @@ pub(crate) fn note_target(resource: crate::object::This) {
 pub(crate) fn dump_targets(frame: u64) {
     let targets = std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
     let Some(host) = crate::host::host() else { return };
-    for (i, (resource, copy)) in targets.iter().enumerate() {
+    for (i, (resource, copy)) in targets.iter().enumerate().filter(|_| !bytes_only()) {
         let texture = &copy.texture;
         let d = texture.d3d();
         // (1D textures as one row, 3D ones as their slices one below the other: the tone

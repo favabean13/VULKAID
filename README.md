@@ -28,6 +28,9 @@ This repository is source only. Build it as described under "Building", then:
    `series-s-profile.cmd` writes where each frame's time goes (each part of
    a draw's translation and binding, by thread, and the card's time) to the
    log every few seconds: for finding what to make faster.
+   `series-s-exposure.cmd` saves what the game's auto-exposure passes read
+   (their shaders, and on F5 the bytes of each of their dispatches) to
+   `logs\capture`, a few MB with no pictures: for the over-bright picture.
 
 Or use the launcher, `target\release\bandaid-launcher.exe` (built with
 `cargo build --release -p bandaid-launcher`): a window drawn like the in-game
