@@ -344,8 +344,9 @@ made in play, kept with the other caches (`%LOCALAPPDATA%\larp\cache\pipelines`,
 
 Also on by default, each with a way to turn it off:
 
-- `LARP_AUDIO_HELPER=fast`, `LARP_WARM=used` (`warm_up = all` in options.ini, or the launcher's Pipeline
-  warm-up row, makes every known pipeline at the start instead), `LARP_BACKBUFFER_BUDGET=fit`,
+- `LARP_AUDIO_HELPER=fast`, `LARP_WARM=all`: every known pipeline is built while the menu waits, and the
+  driver's own disk cache keeps it (`warm_up = used` in options.ini, or the launcher's Pipeline warm-up
+  row, builds only those earlier runs drew with), `LARP_BACKBUFFER_BUDGET=fit`,
   `LARP_DRIVER_CACHE_TRIM=1`.
 - Dynamic weather and season fixes (from larp-dilih, by sov87): `LARP_WEATHER_FIX=0` turns them off.
 - GPU breadcrumbs for one start after a device-removed crash (from larp-dilih), so a repeat names the

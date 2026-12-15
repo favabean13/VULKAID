@@ -143,18 +143,24 @@ impl Pending {
         // bandaid (hederbrian, larpcity/larp d241fd198, as larp-dilih 1.2.3 carries it): a quad mask
         // variant is kept once made, as a compute pipeline is: released after the menu's warming, each was made
         // again at its first draw and drawn whole with its base pipeline until then (dithered clouds flickering).
-        let quad = self.base.is_some();
-        let warming = !self.computes() && !quad && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        // bandaid (`LARP_WARM=all`, `super::warmed`): every variant is queued then, and one nothing has
+        // asked for is warmed and released as a graphics pipeline is, not kept.
+        let unasked = self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let quad = self.base.is_some() && !(unasked && super::warmed::on());
+        let warming = !self.computes() && !quad && unasked;
         // bandaid: one kept on disk at an earlier start of this build is passed over before its shaders are
         // translated (`super::binaries::warmed`): with every listed pipeline warmed, translating them all again to
         // name them took most of each start.
-        let (mut made, passed) = if warming && super::binaries::warmed(&self.key) {
+        let (mut made, passed) = if warming && (super::binaries::warmed(&self.key) || super::warmed::has(&self.key)) {
             (None, true)
         } else {
             let (made, passed) = super::cache::unless_on_disk(warming, host);
             if warming && (passed || made.is_some()) {
                 if let Some(name) = super::cache::asked_name() {
                     super::binaries::note_warmed(&self.key, &name);
+                }
+                if made.is_some() {
+                    super::warmed::note(&self.key);
                 }
             }
             (made, passed)

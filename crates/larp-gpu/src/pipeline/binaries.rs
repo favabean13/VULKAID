@@ -113,7 +113,7 @@ fn store() -> Option<&'static Store> {
 }
 
 /// The card and driver binaries are for.
-fn identity(device: &larp_vk::Device) -> String {
+pub(super) fn identity(device: &larp_vk::Device) -> String {
     let p = &device.props;
     let uuid: String = p
         .pipeline_cache_uuid
@@ -185,7 +185,7 @@ fn open(dir: &Path, id: &str) -> std::io::Result<Store> {
 }
 
 /// This build: the executable's size and time.
-fn build() -> String {
+pub(super) fn build() -> String {
     let meta = std::env::current_exe().and_then(std::fs::metadata);
     let (size, time) = meta.map_or((0, 0), |m| {
         let time = m

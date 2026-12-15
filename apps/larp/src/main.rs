@@ -212,7 +212,7 @@ const DEFAULT_SWITCHES: &[(&str, &str)] = &[
     ("LARP_CONTROLS", "mnk"),
     ("LARP_MOUSE_THREAD", "1"),
     ("LARP_AUDIO_HELPER", "fast"),
-    ("LARP_WARM", "used"),
+    ("LARP_WARM", "all"),
     ("LARP_BACKBUFFER_BUDGET", "fit"),
     ("LARP_DRIVER_CACHE_TRIM", "1"),
 ];

@@ -151,6 +151,38 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// Its SPIR-V module compressed ([`Translated::pack`]), `host.spirv` then empty; empty where
+    /// the module is kept as it is. Every shader the title lists is translated with
+    /// `warm_up = all`, some 19,000 modules of 0.25 MB on average, read only when a pipeline is
+    /// made ([`code`]).
+    packed: Box<[u8]>,
+}
+
+impl Translated {
+    /// Keeps its module compressed: the uncompressed length in words, then zlib's compression
+    /// of its bytes. As it is where compression fails.
+    fn pack(&mut self) {
+        let words = &self.host.spirv;
+        if words.is_empty() {
+            return;
+        }
+        let raw = bytes(words);
+        let mut out = vec![0u8; 4 + zlib_rs::compress_bound(raw.len())];
+        let (packed, rc) = zlib_rs::compress_slice(&mut out[4..], raw, zlib_rs::DeflateConfig::new(4));
+        if rc != zlib_rs::ReturnCode::Ok {
+            return;
+        }
+        let n = 4 + packed.len();
+        out[..4].copy_from_slice(&(words.len() as u32).to_le_bytes());
+        out.truncate(n);
+        self.packed = out.into_boxed_slice();
+        self.host.spirv = Vec::new();
+    }
+
+    /// The bytes it keeps of its module.
+    fn code_kept(&self) -> usize {
+        if self.packed.is_empty() { size_of_val(self.host.spirv.as_slice()) } else { self.packed.len() }
+    }
 }
 
 impl Shader {
@@ -189,7 +221,7 @@ impl Shader {
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
                     if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.spv")), code(&t.host));
+                        let _ = std::fs::write(dir.join(format!("{stem}.spv")), bytes(&t.host.spirv));
                     }
                 }
                 // Our own code for the program in place of the translation's, its bindings the
@@ -205,8 +237,9 @@ impl Shader {
                     }
                     Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
                 }
-                if let Ok(t) = &done {
+                if let Ok(t) = &mut done {
                     crate::halves::translated(&self.hash, self.stage, &t.host);
+                    t.pack();
                     #[cfg(feature = "diagnostics")]
                     if let [made, left] = t.host.lds_meetings
                         && made + left > 0
@@ -224,7 +257,7 @@ impl Shader {
                         );
                     }
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(code(&t.host).len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(t.code_kept() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
                     Ok(t) => tracing::trace!(
@@ -299,7 +332,8 @@ impl Shader {
                 let done = translate(&self.container, true);
                 drop(zone);
                 match done {
-                    Ok(t) => {
+                    Ok(mut t) => {
+                        t.pack();
                         let first = depth_first(&self.container);
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
@@ -391,6 +425,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        packed: Box::default(),
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -417,9 +452,20 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
     Some(native_half(host, programs))
 }
 
-/// A translation's SPIR-V module as the bytes a pipeline takes.
-pub(crate) fn code(host: &larp_shader::emit::HostShader) -> &[u8] {
-    bytes(&host.spirv)
+/// A translation's SPIR-V module as the bytes a pipeline takes (uncompressed if it is kept
+/// compressed, [`Translated::pack`]; empty if that does not read back).
+pub(crate) fn code(t: &Translated) -> std::borrow::Cow<'_, [u8]> {
+    let Some(words) = t.packed.get(..4) else {
+        return std::borrow::Cow::Borrowed(bytes(&t.host.spirv));
+    };
+    let n = u32::from_le_bytes([words[0], words[1], words[2], words[3]]) as usize * 4;
+    let mut raw = vec![0u8; n];
+    let (out, rc) = zlib_rs::decompress_slice(&mut raw, &t.packed[4..], zlib_rs::InflateConfig::default());
+    if rc != zlib_rs::ReturnCode::Ok || out.len() != n {
+        tracing::warn!("shader: its module kept compressed does not read back");
+        return std::borrow::Cow::Owned(Vec::new());
+    }
+    std::borrow::Cow::Owned(raw)
 }
 
 /// A SPIR-V module's words as their bytes.
@@ -467,7 +513,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, packed: Box::default() }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -965,6 +1011,7 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod binaries;
+mod warmed;
 mod cache;
 mod created;
 pub(crate) mod host;

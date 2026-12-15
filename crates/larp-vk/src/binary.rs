@@ -293,6 +293,29 @@ thread_local! {
     static ASKED: RefCell<Option<Option<PipelineBinaries>>> = const { RefCell::new(None) };
     /// What it was made from.
     static MADE: RefCell<Made> = const { RefCell::new(Made::Plain) };
+    /// Whether pipelines made on this thread now are made without the device's pipeline cache
+    /// ([`uncached`]).
+    static UNCACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `make` with every pipeline made on this thread meanwhile made without the device's
+/// pipeline cache: the driver's own cache on disk keeps it, and the device's (held whole in
+/// memory and saved) does not grow by it. For pipelines made only so that the driver has
+/// compiled them, and released.
+pub fn uncached<T>(make: impl FnOnce() -> T) -> T {
+    let was = UNCACHED.replace(true);
+    let made = make();
+    UNCACHED.set(was);
+    made
+}
+
+/// The pipeline cache pipelines made on this thread now are made with ([`uncached`]).
+fn cache_of(device: &Device) -> vk::PipelineCache {
+    if UNCACHED.get() {
+        vk::PipelineCache::null()
+    } else {
+        device.pipeline_cache
+    }
 }
 
 /// Runs `make`, which makes one pipeline of `device` (the first made on this thread meanwhile;
@@ -334,10 +357,10 @@ pub(crate) fn make(
     let asked = ASKED.take();
     let (Some(fns), Some(from)) = (device.binary, asked) else {
         if flags.is_empty() {
-            return create(device.pipeline_cache, rest).map_err(err);
+            return create(cache_of(device), rest).map_err(err);
         }
         let f = chained(flags, rest);
-        return create(device.pipeline_cache, (&raw const f).cast()).map_err(err);
+        return create(cache_of(device), (&raw const f).cast()).map_err(err);
     };
     let raw = device.raw.handle();
     let plain = |cache| {
@@ -409,7 +432,7 @@ pub(crate) fn make(
                 &UNCAPTURED,
                 "pipeline binaries: a pipeline not made with its data captured is made without",
             );
-            return plain(device.pipeline_cache).map_err(err);
+            return plain(cache_of(device)).map_err(err);
         }
     };
     let captured = capture(raw, &fns, p);

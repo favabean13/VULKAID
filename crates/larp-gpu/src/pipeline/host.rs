@@ -825,14 +825,15 @@ impl HostPipeline {
         };
         // Only names the pipelines from here on (`super::cache::name`).
         root_blob.extend(places);
+        // (modules kept compressed are read here, once each)
+        let codes: Vec<std::borrow::Cow<[u8]>> = stages
+            .iter()
+            .map(|&(s, _, quad)| translation(s, quad).map(crate::pipeline::code).unwrap_or_default())
+            .collect();
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| {
-                    let code = crate::pipeline::code(&t.host);
-                    D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() }
-                },
-            )
+            codes.get(i).filter(|c| !c.is_empty()).map_or(D3D12_SHADER_BYTECODE::default(), |code| {
+                D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() }
+            })
         };
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {

@@ -321,6 +321,8 @@ pub(crate) fn pipeline(
         .unwrap_or(KINDS.len() - 1);
     let _marked = crate::parwaits::marked(crate::parwaits::M_PIPES);
     let began = Instant::now();
+    // A graphics or mesh pipeline made only to warm (`super::warmed`): not in the device's cache.
+    let uncached = kind != 0 && WARMING.get().0 && super::warmed::on();
     let (pso, held) = {
         let _call = call(name);
         match crate::host::host().filter(|_| binaries) {
@@ -342,6 +344,7 @@ pub(crate) fn pipeline(
                 };
                 (pso, loaded)
             }
+            None if uncached => (larp_vk::uncached(create)?, held),
             None => (create()?, held),
         }
     };
@@ -357,7 +360,7 @@ pub(crate) fn pipeline(
         FROM_CACHE[kind].add(took);
     } else {
         COMPILED[kind].add(took);
-        if DIR.get().is_some() && !binaries {
+        if DIR.get().is_some() && !binaries && !uncached {
             NEW_NAMES
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

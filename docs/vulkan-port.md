@@ -368,13 +368,20 @@ GPU). From milestone 3 on, each needs Windows, a GPU and the game to check.
   - Pipelines are kept between runs in a `VkPipelineCache` (`vulkan.cache`, with `vulkan.names`
     for warming), checked against the device's cache id and dropped whole when the card or driver
     changed; below it the driver keeps compiled code in its own disk cache, which is what makes a
-    pipeline seen before quick (some 40 ms). With `warm_up = used` (the default, `LARP_WARM=used`)
-    the start makes compute pipelines and the graphics ones earlier runs drew with (some 4,000 of
-    the title's ~84,000 listed, ~90,000 with quad mask variants); the others are made at their
-    first draw, which is skipped meanwhile, and are made at the start from then on.
-    `warm_up = all` makes every listed one at the start: not practical yet, as a pipeline the
-    driver has not seen takes 6 to 10 s to compile on an RTX 3080 (621.47), some 10 hours of
-    18 threads for all of them.
+    pipeline seen before quick. The device's cache is held whole in memory (601.6 MB for 2,566
+    pipelines), so it keeps only the pipelines drawn with and compute pipelines.
+    With `warm_up = all` (the default, `LARP_WARM=all`) the start makes every listed pipeline
+    (the title's ~84,000, ~90,000 with quad mask variants) while the menu is held: a graphics
+    pipeline (or variant) no draw has asked for is made without the device's cache
+    (`larp_vk::uncached`), so only the driver's disk cache keeps it, and released; `vulkan.warmed`
+    lists those made so for this build and driver, and the next start passes over them
+    (`larp-gpu` `pipeline/warmed.rs`). A draw that asks for one later makes it again from the
+    driver's cache, skipped meanwhile. Translations are kept compressed in memory (zlib level 4,
+    about 3.4 times smaller) and read back when a pipeline is made. Compiles in the normal path took
+    some 40 to 70 ms (mean of 5 s) on an RTX 3080 (621.47); the 6 to 10 s compiles seen with
+    pipeline binaries were the capture's. `warm_up = used` (`LARP_WARM=used`) makes compute
+    pipelines and the graphics ones earlier runs drew with (some 4,000) and the rest at their
+    first draw.
   - `LARP_VK_BINARIES=1` keeps title pipelines pipeline by pipeline as `VK_KHR_pipeline_binary`'s
     binaries (`larp_vk::binaries`, `larp-gpu` `pipeline/binaries.rs`: `vulkan.bins`,
     `.idx`, `.id`, `.warm`), given back only to a create info with the driver's same global key.

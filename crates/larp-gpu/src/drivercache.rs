@@ -45,9 +45,11 @@ fn every() -> u64 {
 }
 
 /// Whether a mapped file is the driver's shader cache, by its path as the
-/// system gives it (`\Device\HarddiskVolume3\Users\...\NVIDIA\DXCache\x.nvph`).
+/// system gives it (`\Device\HarddiskVolume3\Users\...\NVIDIA\DXCache\x.nvph`; a Vulkan
+/// driver's may be under `NVIDIA\GLCache` instead).
 fn is_driver_cache(path: &str) -> bool {
-    path.to_ascii_lowercase().contains("\\nvidia\\dxcache\\")
+    let path = path.to_ascii_lowercase();
+    path.contains("\\nvidia\\dxcache\\") || path.contains("\\nvidia\\glcache\\")
 }
 
 /// Starts the thread once (the frame line's second calls this).
@@ -204,6 +206,9 @@ mod tests {
         ));
         assert!(is_driver_cache(
             r"\Device\HarddiskVolume3\Users\x\AppData\Local\NVIDIA\DxCache\0002a91c.nvph"
+        ));
+        assert!(is_driver_cache(
+            r"\Device\HarddiskVolume3\Users\x\AppData\Local\NVIDIA\GLCache\9a1c\5f2e\b0.bin"
         ));
         assert!(!is_driver_cache(
             r"\Device\HarddiskVolume3\Users\x\AppData\Local\D3DSCache\31ef\a.dxcache-shm"
