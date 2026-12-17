@@ -1966,6 +1966,17 @@ fn create() -> windows::core::Result<Host> {
         let (min, max) = device.vk().caps.subgroup_sizes;
         tracing::info!(min, max, "host device: wave lanes");
         larp_shader::emit::set_host_max_wave(max);
+        // and the execution modes every translated program asks for, where the device takes them
+        let caps = &device.vk().caps;
+        let modes = if caps.maximal_reconvergence { larp_shader::emit::MODE_RECONVERGE } else { 0 }
+            | if caps.nan_preserve32 { larp_shader::emit::MODE_NAN_PRESERVE32 } else { 0 };
+        larp_shader::emit::set_host_spirv_modes(modes);
+        tracing::info!(
+            reconverge = caps.maximal_reconvergence,
+            nan_preserve = caps.nan_preserve32,
+            list_restart = caps.list_restart,
+            "host device: programs' execution modes"
+        );
         // bandaid (`crate::front`): the card scheduler's class of the process is logged (and asked for with
         // LARP_GPU_CLASS).
         crate::front::start();

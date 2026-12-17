@@ -866,6 +866,22 @@ impl Cx<'_> {
                 Bin::Xor => op::BITWISE_XOR,
             }
         };
+        // A divisor that may be 0: D3D gives all ones for the quotient and the remainder (SPIR-V
+        // leaves it undefined, and NVIDIA's compiler optimizes on that). Constant divisors need
+        // nothing.
+        if matches!(o, Bin::UDiv | Bin::SDiv | Bin::URem)
+            && matches!(self.m.types[t.0 as usize], TypeDef::Int(8..))
+            && self.m.int_value(b).is_none_or(|d| d == 0)
+        {
+            let bt = self.boolt();
+            let zero = self.int_const(t, 0)?;
+            let is0 = self.e(op::I_EQUAL, bt, &[y, zero]);
+            let safe = self.int_const(t, if o == Bin::SDiv { 1 } else { -1 })?;
+            let d = self.e(op::SELECT, ty, &[is0, safe, y]);
+            let r = self.e(opc, ty, &[x, d]);
+            let ones = self.int_const(t, -1)?;
+            return Ok(self.e(op::SELECT, ty, &[is0, ones, r]));
+        }
         Ok(self.e(opc, ty, &[x, y]))
     }
 
@@ -1206,8 +1222,14 @@ impl Cx<'_> {
                         vec![lo, hi]
                     }
                     43 => {
-                        let q = self.e(op::U_DIV, u, &[x, y]);
-                        let r = self.e(op::U_MOD, u, &[x, y]);
+                        // (by 0: all ones for both, as D3D has it; see `bin`)
+                        let (bt, zero, ones) = (self.boolt(), self.cu(0), self.cu(u32::MAX));
+                        let is0 = self.e(op::I_EQUAL, bt, &[y, zero]);
+                        let d = self.e(op::SELECT, u, &[is0, ones, y]);
+                        let q = self.e(op::U_DIV, u, &[x, d]);
+                        let r = self.e(op::U_MOD, u, &[x, d]);
+                        let q = self.e(op::SELECT, u, &[is0, ones, q]);
+                        let r = self.e(op::SELECT, u, &[is0, ones, r]);
                         vec![q, r]
                     }
                     _ => {
@@ -3394,6 +3416,18 @@ impl Cx<'_> {
             }
         };
         self.b.entry_point(model, main, "main", &interface);
+        // As the console's code and NVIDIA's D3D12 compiler had it: a wave's lanes together again
+        // where their branches and loops end, before the next lane-crossing operation; and NaNs,
+        // infinities and signed zeros kept, so the code's guards against them stay.
+        let modes = crate::emit::host_spirv_modes();
+        if modes & crate::emit::MODE_RECONVERGE != 0 {
+            self.b.extension("SPV_KHR_maximal_reconvergence");
+            self.b.execution_mode(main, exec::MODE_MAXIMALLY_RECONVERGES_KHR, &[]);
+        }
+        if modes & crate::emit::MODE_NAN_PRESERVE32 != 0 {
+            self.b.capability(cap::SIGNED_ZERO_INF_NAN_PRESERVE);
+            self.b.execution_mode(main, exec::MODE_SIGNED_ZERO_INF_NAN_PRESERVE, &[32]);
+        }
         if let Some(n) = self.io.wave_size {
             self.b.processed(&format!("larp.wave_size={n}"));
         }
@@ -3803,6 +3837,39 @@ mod tests {
         check("group_memory_cs", &words);
         let bytes = spirv::bytes(&words);
         assert!(bytes.windows(18).any(|w| w == b"larp.wave_size=32\0"), "no wave size note");
+    }
+
+    /// The device's execution modes (lanes regrouped, NaNs kept) and a division by a number
+    /// that may be 0, guarded as D3D has it.
+    #[test]
+    fn the_host_modes_and_a_guarded_division_write_valid_spirv() {
+        use crate::emit::bitcode::{Attr, Term};
+        let mut s = Shader::new(false);
+        s.threads = Some([32, 1, 1]);
+        let b = s.entry;
+        let i32t = s.t.i32;
+        let zero = s.m.i32(0);
+        let tid = s.op(b, "threadIdInGroup.i32", Attr::ReadNone, i32t, 95, &[zero]);
+        let seven = s.m.i32(7);
+        let q = s.m.bin(b, Bin::UDiv, seven, tid);
+        let r = s.m.bin(b, Bin::URem, q, tid);
+        let raw = s.root_uav_handle(2);
+        let two = s.m.i32(2);
+        let byte = s.m.bin(b, Bin::Shl, tid, two);
+        let iu = s.m.undef(i32t);
+        let args = [raw, byte, iu, r, iu, iu, iu, s.m.i8(1), s.m.i32(4)];
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &args);
+        s.m.terminate(b, Term::Ret);
+        crate::emit::set_host_spirv_modes(crate::emit::MODE_RECONVERGE | crate::emit::MODE_NAN_PRESERVE32);
+        let words = s.finish_spirv();
+        crate::emit::set_host_spirv_modes(0);
+        let words = words.unwrap();
+        check("host_modes_cs", &words);
+        // OpExecutionMode (16, 3 or 4 words) with MaximallyReconvergesKHR, SignedZeroInfNanPreserve 32
+        let modes: Vec<u32> = words.windows(3).filter(|w| w[0] & 0xffff == 16).map(|w| w[2]).collect();
+        assert!(modes.contains(&6023) && modes.contains(&4461), "modes {modes:?}");
+        let selects = words.iter().filter(|&&w| w == (4 << 16 | 169) || w == (6 << 16 | 169)).count();
+        assert!(selects >= 4, "the divisions are not guarded");
     }
 
     /// A vertex program reading attributes and its vertex and instance numbers.

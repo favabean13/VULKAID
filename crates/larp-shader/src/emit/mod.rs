@@ -127,6 +127,25 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{host_uses_wave32, set_host_max_wave};
+
+/// [`host_spirv_modes`]: programs ask that a subgroup's lanes regroup where branches and loops
+/// end (`MaximallyReconvergesKHR`).
+pub const MODE_RECONVERGE: u8 = 1;
+/// [`host_spirv_modes`]: programs keep 32-bit NaNs, infinities and signed zeros
+/// (`SignedZeroInfNanPreserve`).
+pub const MODE_NAN_PRESERVE32: u8 = 2;
+static HOST_SPIRV_MODES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The execution modes the host's device takes ([`MODE_RECONVERGE`], [`MODE_NAN_PRESERVE32`]),
+/// written into every translated program; set once the device is made, before any translation.
+pub fn set_host_spirv_modes(modes: u8) {
+    HOST_SPIRV_MODES.store(modes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What [`set_host_spirv_modes`] set.
+pub fn host_spirv_modes() -> u8 {
+    HOST_SPIRV_MODES.load(std::sync::atomic::Ordering::Relaxed)
+}
 pub use rect::{rect_list_gs, rect_list_gs_for};
 /// Where the SPIR-V translation binds the pixel stage's user data (set 0; every other stage's is at
 /// binding 0).

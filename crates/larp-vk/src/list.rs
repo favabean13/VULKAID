@@ -138,9 +138,14 @@ impl State {
                 A::ACCELERATION_STRUCTURE_READ_KHR | A::ACCELERATION_STRUCTURE_WRITE_KHR,
                 L::GENERAL,
             ),
+            // (the translated programs read vertices, indices and constants as buffers too)
             State::VertexIndexConstant => (
                 S::VERTEX_INPUT | shaders,
-                A::VERTEX_ATTRIBUTE_READ | A::INDEX_READ | A::UNIFORM_READ,
+                A::VERTEX_ATTRIBUTE_READ
+                    | A::INDEX_READ
+                    | A::UNIFORM_READ
+                    | A::SHADER_STORAGE_READ
+                    | A::SHADER_SAMPLED_READ,
                 L::GENERAL,
             ),
             State::GenericRead => (S::ALL_COMMANDS, A::MEMORY_READ, L::GENERAL),
@@ -1910,7 +1915,23 @@ impl List {
                         | T::TRIANGLE_STRIP_WITH_ADJACENCY
                 );
                 d.cmd_set_primitive_topology(cb, s.topology);
-                d.cmd_set_primitive_restart_enable(cb, s.strip_cut && strip);
+                let list_cut = s.strip_cut && !strip;
+                if list_cut {
+                    static SAID: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        tracing::info!(
+                            topology = ?s.topology,
+                            cut = self.device.caps.list_restart,
+                            "a list draw whose pipeline has a strip cut value (said once): an index of all \
+                             ones cuts it only with LARP_LIST_RESTART=1"
+                        );
+                    }
+                }
+                d.cmd_set_primitive_restart_enable(
+                    cb,
+                    s.strip_cut && (strip || self.device.caps.list_restart),
+                );
                 // Every slot the pipeline reads, a null buffer (zeros, as D3D12 reads) where none
                 // is set; one call for each run of slots.
                 let mut buffers = [vk::Buffer::null(); 32];

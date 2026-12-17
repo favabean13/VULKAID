@@ -307,6 +307,7 @@ pub mod builtin {
 /// Capabilities.
 #[allow(dead_code)]
 pub mod cap {
+    pub const SIGNED_ZERO_INF_NAN_PRESERVE: u32 = 4466;
     pub const MATRIX: u32 = 0;
     pub const SHADER: u32 = 1;
     pub const GEOMETRY: u32 = 2;

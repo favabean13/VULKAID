@@ -245,9 +245,14 @@ pub fn barrier_sync(bits: u32) -> vk::PipelineStageFlags2 {
 /// the transfer write of the fill that clear records.
 pub fn barrier_scope(sync: u32, access: u32) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
     use vk::AccessFlags2 as A;
-    let (stages, mut accesses) = (barrier_sync(sync), barrier_access(access));
+    use vk::PipelineStageFlags2 as S;
+    let (mut stages, mut accesses) = (barrier_sync(sync), barrier_access(access));
     if sync & 0x8000 != 0 && accesses.contains(A::SHADER_STORAGE_WRITE) {
         accesses |= A::TRANSFER_WRITE;
+    }
+    // Index data in the index-input sync alone: the mesh programs that read it are shaders.
+    if access & 0x4 != 0 && sync & !0x4 == 0 && sync != 0 {
+        stages |= S::PRE_RASTERIZATION_SHADERS;
     }
     (stages, accesses)
 }
@@ -262,10 +267,14 @@ pub fn barrier_access(bits: u32) -> vk::AccessFlags2 {
     if bits & 0x8000_0000 != 0 {
         return A::NONE;
     }
+    // (the translated vertex and mesh programs fetch vertices, indices and table constants
+    // themselves, as shader reads of buffers: a barrier to those accesses makes the writes
+    // before it visible to such reads as well, as D3D12's drivers did for them)
+    const READS: u64 = A::SHADER_STORAGE_READ.as_raw() | A::SHADER_SAMPLED_READ.as_raw();
     let pairs: [(u32, A); 15] = [
-        (0x1, A::VERTEX_ATTRIBUTE_READ),
-        (0x2, A::UNIFORM_READ),
-        (0x4, A::INDEX_READ),
+        (0x1, A::from_raw(A::VERTEX_ATTRIBUTE_READ.as_raw() | READS)),
+        (0x2, A::from_raw(A::UNIFORM_READ.as_raw() | READS)),
+        (0x4, A::from_raw(A::INDEX_READ.as_raw() | READS)),
         (
             0x8,
             A::from_raw(A::COLOR_ATTACHMENT_READ.as_raw() | A::COLOR_ATTACHMENT_WRITE.as_raw()),

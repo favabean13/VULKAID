@@ -102,6 +102,16 @@ pub struct Caps {
     /// Subgroup operations in vertex programs (every NVIDIA and AMD device the port is for has
     /// them; Mesa's lavapipe does not). A vertex program that uses them needs it.
     pub vertex_subgroups: bool,
+    /// `VK_KHR_shader_maximal_reconvergence`: programs may ask that a subgroup's lanes regroup
+    /// where their branches and loops end, before the next subgroup operation, as NVIDIA's D3D12
+    /// compiler regroups them (`MaximallyReconvergesKHR`).
+    pub maximal_reconvergence: bool,
+    /// `shaderSignedZeroInfNanPreserveFloat32`: programs may ask that 32-bit floats keep NaNs,
+    /// infinities and signed zeros, so the compiler keeps the console code's NaN guards.
+    pub nan_preserve32: bool,
+    /// `VK_EXT_primitive_topology_list_restart`, turned on with `LARP_LIST_RESTART=1`: an index
+    /// of all ones cuts list draws too when the pipeline has a strip cut value.
+    pub list_restart: bool,
 }
 
 /// How to make a [`Device`].
@@ -366,6 +376,8 @@ struct Features {
     min_lod: vk::PhysicalDeviceImageViewMinLodFeaturesEXT<'static>,
     fault: vk::PhysicalDeviceFaultFeaturesEXT<'static>,
     present_id: vk::PhysicalDevicePresentIdFeaturesKHR<'static>,
+    reconvergence: vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR<'static>,
+    list_restart: vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT<'static>,
     heap: crate::heapapi::Features,
     binary: crate::binary::Features,
 }
@@ -408,6 +420,10 @@ struct Optional {
     binary: bool,
     /// `VK_EXT_device_address_binding_report` (with breadcrumbs alone): `crate::addresses`.
     address_report: bool,
+    /// `VK_KHR_shader_maximal_reconvergence`.
+    reconvergence: bool,
+    /// `VK_EXT_primitive_topology_list_restart`.
+    list_restart: bool,
 }
 
 impl Optional {
@@ -453,6 +469,8 @@ impl Optional {
             binary: has(crate::binary::NAME)
                 && std::env::var_os("LARP_VK_BINARIES").is_some_and(|v| v == "1"),
             address_report: has(ash::ext::device_address_binding_report::NAME),
+            reconvergence: has(ash::khr::shader_maximal_reconvergence::NAME),
+            list_restart: has(ash::ext::primitive_topology_list_restart::NAME),
         }
     }
 
@@ -519,6 +537,14 @@ impl Optional {
             self.swapchain && self.low_latency,
             &[ash::nv::low_latency2::NAME, ash::khr::present_id::NAME],
         );
+        add(
+            self.reconvergence,
+            &[ash::khr::shader_maximal_reconvergence::NAME],
+        );
+        add(
+            self.list_restart,
+            &[ash::ext::primitive_topology_list_restart::NAME],
+        );
         v
     }
 }
@@ -546,6 +572,8 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
     let mut min_lod = vk::PhysicalDeviceImageViewMinLodFeaturesEXT::default();
     let mut fault = vk::PhysicalDeviceFaultFeaturesEXT::default();
     let mut present_id = vk::PhysicalDevicePresentIdFeaturesKHR::default();
+    let mut reconvergence = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default();
+    let mut list_restart = vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::default();
     let mut heap = crate::heapapi::Features::default();
     let mut binary = crate::binary::Features::default();
     {
@@ -603,6 +631,12 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
         if opt.binary {
             f2 = f2.push_next(&mut binary);
         }
+        if opt.reconvergence {
+            f2 = f2.push_next(&mut reconvergence);
+        }
+        if opt.list_restart {
+            f2 = f2.push_next(&mut list_restart);
+        }
         unsafe { instance.get_physical_device_features2(pd, &mut f2) };
         f.core = f2.features;
     }
@@ -633,6 +667,8 @@ fn query(instance: &ash::Instance, pd: vk::PhysicalDevice, opt: &Optional) -> Fe
     f.present_id = unlinked(present_id, |t| t.p_next = null);
     f.heap = unlinked(heap, |t| t.p_next = null);
     f.binary = unlinked(binary, |t| t.p_next = null);
+    f.reconvergence = unlinked(reconvergence, |t| t.p_next = null);
+    f.list_restart = unlinked(list_restart, |t| t.p_next = null);
     f
 }
 
@@ -1179,9 +1215,11 @@ impl Device {
             );
             let mut sub = vk::PhysicalDeviceSubgroupProperties::default();
             let mut size = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+            let mut float = vk::PhysicalDeviceFloatControlsProperties::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default()
                 .push_next(&mut sub)
-                .push_next(&mut size);
+                .push_next(&mut size)
+                .push_next(&mut float);
             unsafe { instance.get_physical_device_properties2(pd, &mut p2) };
             if !sub.supported_operations.contains(SUBGROUP_OPS) {
                 lacks.push(format!(
@@ -1246,6 +1284,12 @@ impl Device {
                 vertex_subgroups: sub.supported_stages.contains(vk::ShaderStageFlags::VERTEX),
                 descriptor_heap: opt.descriptor_heap,
                 pipeline_binary: opt.binary,
+                maximal_reconvergence: opt.reconvergence
+                    && f.reconvergence.shader_maximal_reconvergence == vk::TRUE,
+                nan_preserve32: float.shader_signed_zero_inf_nan_preserve_float32 == vk::TRUE,
+                list_restart: opt.list_restart
+                    && f.list_restart.primitive_topology_list_restart == vk::TRUE
+                    && std::env::var("LARP_LIST_RESTART").is_ok_and(|v| v.trim() == "1"),
             };
             let extra: Vec<&CStr> = options
                 .extra_device_extensions
@@ -1345,6 +1389,9 @@ impl Device {
         let mut min_lod = f.min_lod;
         let mut derivatives = f.derivatives;
         let mut present_id = f.present_id;
+        let (mut reconvergence, mut list_restart) = (f.reconvergence, f.list_restart);
+        // (patch lists are not drawn with cuts)
+        list_restart.primitive_topology_patch_list_restart = vk::FALSE;
         let mut heap = f.heap;
         heap.descriptor_heap_capture_replay = vk::FALSE;
         let mut binary = f.binary;
@@ -1415,6 +1462,12 @@ impl Device {
         }
         if opt.binary {
             f2 = f2.push_next(&mut binary);
+        }
+        if opt.reconvergence {
+            f2 = f2.push_next(&mut reconvergence);
+        }
+        if opt.list_restart {
+            f2 = f2.push_next(&mut list_restart);
         }
         let mut report = vk::PhysicalDeviceAddressBindingReportFeaturesEXT::default()
             .report_address_binding(true);
