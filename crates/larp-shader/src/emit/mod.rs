@@ -810,8 +810,8 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
-    // `LARP_INTERP_HIGH_HALF` (report or 1): the program's f16 interpolations counted once.
-    if interphigh::interp_high_half() != interphigh::InterpHigh::Off {
+    // `LARP_INTERP_HIGH_HALF=report`: the program's f16 interpolations counted once.
+    if interphigh::interp_high_half() == interphigh::InterpHigh::Report {
         interphigh::scan(by_hash::hash(c), native.stage, p);
     }
     ir::with_gone(by_hash::stripped_gone(c), || {

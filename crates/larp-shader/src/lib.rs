@@ -45,7 +45,7 @@ pub enum ShaderError {
 /// sources, so a rebuild that changes no translation keeps them (as
 /// vodka's converters do). Raised by every change that changes a
 /// translation or what a [`emit::HostShader`] says of it.
-pub const TRANSLATION_VERSION: u32 = 1;
+pub const TRANSLATION_VERSION: u32 = 2;
 
 /// The translator's own sources, by which translations kept on disk tell
 /// whether this translator made them (`larp-gpu` `shader_cache`): a

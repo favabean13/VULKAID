@@ -9,7 +9,8 @@
 //! switch the lowering wrote the low half whatever op_sel said, and ignored
 //! the instruction's clamp and output modifier.
 //!
-//! Modes (unset, `0`, `off`: today's translation byte for byte):
+//! Modes (`0`, `off`: the old low-half translation byte for byte; unset or
+//! empty: `1`, the console's semantics):
 //! - `report`: translation unchanged; each program translated this run is
 //!   scanned once and its `v_interp_p2_f16` counted (with op_sel[3], with
 //!   clamp, with an output modifier, reading the attribute's high half),
@@ -53,23 +54,23 @@ impl InterpHigh {
     }
 }
 
-/// The mode of a switch value (`None`: unset); the second is the value
-/// when it is none of the known ones (then off).
+/// The mode of a switch value (`None`: unset, then live); the second is the
+/// value when it is none of the known ones (then live).
 fn parse(v: Option<&str>) -> (InterpHigh, Option<String>) {
     let Some(v) = v else {
-        return (InterpHigh::Off, None);
+        return (InterpHigh::Live, None);
     };
     let v = v.trim().to_ascii_lowercase();
     match v.as_str() {
-        "" | "0" | "off" => (InterpHigh::Off, None),
+        "0" | "off" => (InterpHigh::Off, None),
         "report" => (InterpHigh::Report, None),
-        "1" | "on" => (InterpHigh::Live, None),
-        _ => (InterpHigh::Off, Some(v)),
+        "" | "1" | "on" => (InterpHigh::Live, None),
+        _ => (InterpHigh::Live, Some(v)),
     }
 }
 
 /// The switch as set (read once), and the value it was set to when that is
-/// none of the known ones (then off).
+/// none of the known ones (then live).
 pub fn interp_high_half_setting() -> (InterpHigh, Option<&'static str>) {
     static SET: std::sync::OnceLock<(InterpHigh, Option<&'static str>)> = std::sync::OnceLock::new();
     *SET.get_or_init(|| {
@@ -176,13 +177,13 @@ mod tests {
     use super::{InterpHigh, parse};
 
     #[test]
-    fn the_switch_parses_or_stays_off() {
-        assert_eq!(parse(None).0, InterpHigh::Off);
+    fn the_switch_parses_or_stays_live() {
+        assert_eq!(parse(None).0, InterpHigh::Live);
         assert_eq!(parse(Some("0")).0, InterpHigh::Off);
         assert_eq!(parse(Some(" Report ")).0, InterpHigh::Report);
         assert_eq!(parse(Some("1")).0, InterpHigh::Live);
         let (mode, unknown) = parse(Some("yes"));
-        assert_eq!(mode, InterpHigh::Off);
+        assert_eq!(mode, InterpHigh::Live);
         assert_eq!(unknown.as_deref(), Some("yes"));
     }
 }

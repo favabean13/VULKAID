@@ -273,6 +273,8 @@ struct Lower<'a> {
     /// DXIL block per IR block (unreachable: none).
     block: Vec<Option<usize>>,
     cur: usize,
+    /// The vector instruction (IR block, index) being lowered ([`Self::valu`]).
+    at_inst: (usize, usize),
     /// The code of lane booleans by DXIL block, by node of [`Self::reordered`] (`true`)
     /// or of the structurisation's table ([`Self::lowered`]).
     bools: HashMap<(usize, bool, Bool), V>,
@@ -2738,6 +2740,28 @@ impl<'a> Lower<'a> {
                     no_barrier.insert(b);
                 }
             }
+            // A console wave64 mesh program of more than 32 threads on host waves of 32:
+            // lanes 32..63 are another host wave, and LDS the console wave passes between its
+            // own lanes with no barrier (one wave runs in step) needs the two to meet, as a
+            // split compute program's do (`split_lds`). Only where every access is in a block
+            // every lane runs (a barrier elsewhere would hang the group).
+            if x.native.wave64 && ms.threads > 32 && ms.lds_bytes > 0
+                && let Some(all) = all_lane_blocks(x.st)
+            {
+                let within = p.blocks.iter().enumerate().all(|(b, blk)| {
+                    blk.insts.iter().all(|i| {
+                        let n = i.name();
+                        !matches!(i.fields, Fields::Ds { .. })
+                            || n.starts_with("ds_swizzle")
+                            || n.contains("permute")
+                            || all.get(b).copied().unwrap_or(false)
+                    })
+                });
+                if within {
+                    split_lds = true;
+                    lds_left = lds_left_out(p, x.st, &all, None);
+                }
+            }
         }
         let own_bits: super::own_bits::OwnBits = match &exchange {
             Some((_, false, _)) if !LOCAL_WAVES.get() => {
@@ -2768,6 +2792,7 @@ impl<'a> Lower<'a> {
             floats: HashMap::new(),
             block: vec![None; p.blocks.len()],
             cur: 0,
+            at_inst: (usize::MAX, 0),
             bools: HashMap::new(),
             reordered: Reordered::new(&x.st.bools),
             lane_bits: HashMap::new(),
@@ -5096,6 +5121,12 @@ impl<'a> Lower<'a> {
     }
 
     // ---- lane booleans ----
+
+    /// The mask a select of the instruction being lowered reads, as it reads in the lanes
+    /// that run it ([`crate::structure::Structured::read_masks`]); `m` where that is the same.
+    fn read_mask(&self, m: Bool) -> Bool {
+        self.x.st.read_masks.get(&self.at_inst).copied().unwrap_or(m)
+    }
 
     /// The code of lane boolean `b` in DXIL block `at`, made from its form in
     /// [`Reordered`] (where a nested guard is its parent's and one atom more), or as
@@ -9701,6 +9732,7 @@ impl<'a> Lower<'a> {
                 .all(|r| inst.read(r).is_some_and(|x| self.free.contains_key(&x))),
             _ => false,
         };
+        self.at_inst = (b, i);
         let r = self.valu_op(inst, guard);
         self.free_on = false;
         self.src0 = None;
@@ -9825,9 +9857,12 @@ impl<'a> Lower<'a> {
             }
         }
         if let Some((rows, banks)) = masks {
-            // Row (16 lanes) and bank (4 lanes of a row) write masks.
+            // Row (16 lanes) and bank (4 lanes of a row) write masks. The row is the
+            // console's: a console wave64 split over two host waves has rows 2 and 3 in
+            // the second (its host lanes are 0..31 there too).
             let (four, two, three) = (k(self, 4), k(self, 2), k(self, 3));
-            let ri = self.s.m.bin(c, Bin::LShr, lane, four);
+            let row_lane = if self.wave() == 64 && rows != 0xF { self.console_lane() } else { lane };
+            let ri = self.s.m.bin(c, Bin::LShr, row_lane, four);
             let ri = self.s.m.bin(c, Bin::And, ri, three);
             let bi = self.s.m.bin(c, Bin::LShr, lane, two);
             let bi = self.s.m.bin(c, Bin::And, bi, three);
@@ -10167,6 +10202,7 @@ impl<'a> Lower<'a> {
                     .read(Reg::S(crate::ir::VCC))
                     .and_then(|v| self.x.st.masks.get(&v).copied())
                     .ok_or("v_div_fmas_f32 without VCC")?;
+                let m = self.read_mask(m);
                 let vcc = self.boolean(m, c)?;
                 let tmp = self.fmad(a, bb, cc);
                 let ci = self.as_int(cc);
@@ -10519,7 +10555,7 @@ impl<'a> Lower<'a> {
                 if answer.is_none() {
                     self.free_on = false;
                 }
-                let cond = match mask.and_then(|m| self.x.st.masks.get(&m).copied()) {
+                let cond = match mask.and_then(|m| self.x.st.masks.get(&m).copied()).map(|m| self.read_mask(m)) {
                     _ if answer.is_some() => answer.expect("checked"),
                     Some(m) => self.boolean(m, c)?,
                     // A mask the code holds as a number (a constant bit
@@ -10574,6 +10610,7 @@ impl<'a> Lower<'a> {
                     let m = m
                         .and_then(|m| self.x.st.masks.get(&m).copied())
                         .ok_or("a carry-in from an untracked mask")?;
+                    let m = self.read_mask(m);
                     Some(self.boolean(m, c)?)
                 } else {
                     None

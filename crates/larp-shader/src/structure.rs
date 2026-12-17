@@ -593,6 +593,13 @@ pub struct Structured {
     pub reach: Vec<Bool>,
     /// The lane's bit of each lane-mask value, by its low dword's value.
     pub masks: HashMap<Value, Bool>,
+    /// Per vector instruction (block, index) that selects on a mask (`v_cndmask`, a
+    /// carry-in, `v_div_fmas`): the mask as it reads in lanes that run it, simplified
+    /// like a guard against the block's condition and the EXEC there. Only a lane in
+    /// EXEC takes the result, so this is exact, and it keeps a select off the mask
+    /// tests that wrote EXEC before the compare (a chain of selects over them is only
+    /// as exact as the least exact of them). Only where it differs from `masks`.
+    pub read_masks: HashMap<(usize, usize), Bool>,
     /// Exact Wave64 pairs for checking masks at their uses.
     paired_masks: Map<Key, Bool>,
     /// Wave64 masks: low dword's value by the high dword's.
@@ -1165,7 +1172,39 @@ impl<'a> Lanes<'a> {
         if !sites.is_empty() && self.b.overflow {
             return Err(TOO_LARGE);
         }
+        let mut read_masks = HashMap::new();
+        let program = self.p;
+        for (n, block) in program.blocks.iter().enumerate() {
+            for (i, (inst, exec)) in block.insts.iter().zip(&execs[n]).enumerate() {
+                let Fields::Valu(v) = &inst.fields else { continue };
+                let name = inst.name();
+                let code = match v.src.get(2) {
+                    Some(&Operand::Scalar { code, .. })
+                        if name == "v_cndmask_b32" || name.contains("_co_ci_") =>
+                    {
+                        code
+                    }
+                    _ if matches!(name, "v_div_fmas_f32" | "v_div_fmas_f64") => VCC,
+                    _ => continue,
+                };
+                let Some(&m) = self.key(|r| inst.read(r), code).and_then(|k| self.masks.get(&k)) else {
+                    continue;
+                };
+                let known = match *exec {
+                    Some(e) => self.b.and(cond[n], e),
+                    None => cond[n],
+                };
+                let g = self.b.given(m, known);
+                if g != m {
+                    read_masks.insert((n, i), g);
+                }
+            }
+        }
+        if self.b.overflow {
+            return Err(TOO_LARGE);
+        }
         Ok(Structured {
+            read_masks,
             masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
             highs: self
                 .masks

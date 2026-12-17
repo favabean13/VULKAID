@@ -6,8 +6,6 @@
 // entry's bits, with `LARP_SHADER_OPT` on top: for telling a translator fault from a clean-up
 // fault in one program without translating every other again. 0: none.
 &[
-    // The deferred lighting pass (`whole.rs`): flat 8 x 4-pixel blocks in its output, its console
-    // code per lane but for a lane count and a uniform first-lane read. Is it a clean-up pass?
-    // (community patch, nullpaste.org/rAgI_uV_eEkj)
-    (0xf0c91b4d2578f5bf, 0),
+    // (none: an unreviewed entry for the deferred lighting pass that held its clean-up
+    // passes to none was taken out; it cost a full-screen pass its optimisation)
 ]
