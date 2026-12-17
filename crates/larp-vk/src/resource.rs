@@ -356,13 +356,15 @@ impl Drop for Resource {
     }
 }
 
-/// A device's resources: its buffers by address range, and the textures made since lists
-/// last ran.
+/// A device's resources: its buffers by address range, and the textures and card heaps made
+/// since lists last ran.
 #[derive(Default)]
 pub(crate) struct Registry {
     map: RwLock<Ranges>,
     serial: AtomicU64,
     new_textures: Mutex<Vec<Weak<Resource>>>,
+    /// Card heaps whose memory the lanes' next init batch zeroes ([`Device::take_new_heaps`]).
+    new_heaps: Mutex<Vec<Weak<Heap>>>,
     /// Buffer views retired, to be destroyed once what was sent has run.
     pub(crate) unheld: Mutex<Vec<Arc<crate::BufferView>>>,
 }
@@ -426,6 +428,16 @@ impl Registry {
             .unwrap_or_else(|e| e.into_inner())
             .push(Arc::downgrade(r));
     }
+
+    pub(crate) fn add_new_heap(&self, h: &Arc<Heap>) {
+        let mut heaps = self.new_heaps.lock().unwrap_or_else(|e| e.into_inner());
+        // (heaps gone before any lane took them let go of, on a device whose lists are
+        // submitted without lanes)
+        if heaps.len() >= 64 && heaps.len().is_power_of_two() {
+            heaps.retain(|w| w.strong_count() > 0);
+        }
+        heaps.push(Arc::downgrade(h));
+    }
 }
 
 impl Device {
@@ -469,6 +481,29 @@ impl Device {
             &mut *self
                 .resources
                 .new_textures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        taken.iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// Whether card heaps were made since [`Device::take_new_heaps`] last ran.
+    pub(crate) fn has_new_heaps(&self) -> bool {
+        !self
+            .resources
+            .new_heaps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    /// The card heaps made since the last call that are still alive: their memory to be zeroed
+    /// before lists that may use them run ([`crate::memory::zero_heaps`]).
+    pub(crate) fn take_new_heaps(&self) -> Vec<Arc<Heap>> {
+        let taken = std::mem::take(
+            &mut *self
+                .resources
+                .new_heaps
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
         );

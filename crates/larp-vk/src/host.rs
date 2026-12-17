@@ -114,6 +114,8 @@ impl Heap {
             memory_type,
             mapped: at,
             imported: true,
+            // (the title's memory, never zeroed)
+            zero: Vec::new(),
         }))
     }
 }

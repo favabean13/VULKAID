@@ -11,6 +11,8 @@
 //! Textures start in no layout: the first submission after one is made changes them to
 //! `GENERAL` first ([`Device::take_new_textures`]), in a batch of its own that waits only for the
 //! init batch before it and signals the init fence, which batches on other lanes wait for once.
+//! The same batch zeroes the memory of card heaps made since ([`Device::take_new_heaps`]), as
+//! D3D12's heaps start.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
@@ -22,6 +24,7 @@ use crate::device::{Device, Queue, QueueKind};
 use crate::error::{Error, Result};
 use crate::fence::Fence;
 use crate::list::{Barrier, List, State};
+use crate::memory::Heap;
 use crate::view::BufferView;
 
 /// Views no slot holds any more, each batch with the value of every lane then.
@@ -31,7 +34,8 @@ type Retired = VecDeque<(Vec<(Weak<Lane>, u64)>, Vec<Arc<BufferView>>)>;
 /// device is lost, and the fence events.
 pub struct Lanes {
     device: Arc<Device>,
-    /// What every batch waits for: the layouts of the textures made before it.
+    /// What every batch waits for: the layouts of the textures made before it, and the zeros
+    /// of the card heaps.
     init_fence: Fence,
     init_value: Mutex<u64>,
     made: Mutex<Vec<Weak<Lane>>>,
@@ -266,8 +270,10 @@ struct LaneState {
     last_waits: Vec<(Arc<Fence>, u64)>,
     /// The init value this lane's batches have waited for.
     init_seen: u64,
-    /// Lists that changed textures' layouts, and the timeline value their batch signals.
-    init_lists: Vec<(List, u64)>,
+    /// Lists that changed textures' layouts and zeroed heaps, the timeline value of the lane's
+    /// batch after them, and the heaps they zeroed, held until it has run (a heap let go of at
+    /// once would be freed under the fill).
+    init_lists: Vec<(List, u64, Vec<Arc<Heap>>)>,
 }
 
 /// A D3D12 queue: batches on a Vulkan queue of its own, in order, with the waits asked for.
@@ -319,23 +325,39 @@ impl Lane {
         lanes.alive()?;
         lanes.retire();
         let mut s = lock(&self.state);
-        // Textures made since a batch last did: changed to their first layout by a batch of
-        // their own, before the lists. It waits for nothing but the init batch before it (on
-        // whichever lane), so the init fence's value only rises (a timeline set back is
-        // undefined) and always comes: carried with the title's `Wait`s, a batch on another
-        // lane that waits for it would wait for those too, and a lane whose later batch
-        // signals what they wait for would wait for itself (a stall with no list running).
+        // (heaps an init batch zeroed, let go of once it has run)
+        if s.init_lists.iter().any(|(_, _, h)| !h.is_empty()) {
+            let done = lanes.check(self.timeline.completed())?;
+            for (_, v, h) in &mut s.init_lists {
+                if *v <= done {
+                    h.clear();
+                }
+            }
+        }
+        // Card heaps and textures made since a batch last did: zeroed and changed to their
+        // first layout by a batch of their own, before the lists. It waits for nothing but the
+        // init batch before it (on whichever lane), so the init fence's value only rises (a
+        // timeline set back is undefined) and always comes: carried with the title's `Wait`s,
+        // a batch on another lane that waits for it would wait for those too, and a lane whose
+        // later batch signals what they wait for would wait for itself (a stall with no list
+        // running). They are taken under the init value's lock, held through the submission:
+        // a batch on another lane that finds none taken then reads the value of the batch that
+        // took them, and waits for it.
+        let mut init = lock(&lanes.init_value);
+        let heaps = device.take_new_heaps();
         let pending = device.take_new_textures();
-        let init_now = if pending.is_empty() {
-            *lock(&lanes.init_value)
+        let init_now = if heaps.is_empty() && pending.is_empty() {
+            *init
         } else {
             let done = lanes.check(self.timeline.completed())?;
-            let reuse = s.init_lists.iter().position(|(_, v)| *v <= done);
+            let reuse = s.init_lists.iter().position(|(_, v, _)| *v <= done);
             let mut l = match reuse {
                 Some(i) => s.init_lists.swap_remove(i).0,
                 None => lanes.check(List::new(device, self.kind))?,
             };
             lanes.check(l.begin())?;
+            // (the zeros first: the layout changes below come after them)
+            crate::memory::zero_heaps(device, l.raw, &heaps);
             let barriers: Vec<_> = pending
                 .iter()
                 .filter_map(|r| r.texture())
@@ -351,8 +373,7 @@ impl Lane {
             lanes.check(l.end())?;
             // (under the lock through the submission: init batches are submitted in the order
             // of their values)
-            let mut v = lock(&lanes.init_value);
-            let value = *v + 1;
+            let value = *init + 1;
             let before = [(&lanes.init_fence, value - 1)];
             let r = self.queue.submit(
                 device,
@@ -360,13 +381,15 @@ impl Lane {
                 if value > 1 { &before } else { &[] },
                 &[(&lanes.init_fence, value)],
             );
-            // (the list is reused once the lane's next batch, which waits for it, has run)
+            // (the list is reused, and the heaps let go of, once the lane's next batch, which
+            // waits for it, has run)
             let next = s.value + 1;
-            s.init_lists.push((l, next));
+            s.init_lists.push((l, next, heaps));
             lanes.check(r)?;
-            *v = value;
+            *init = value;
             value
         };
+        drop(init);
         let mut waits: Vec<(&Fence, u64)> = Vec::with_capacity(s.waits.len() + 2);
         waits.extend(s.waits.iter().map(|(f, v)| (&**f, *v)));
         if s.value > 0 {
@@ -391,10 +414,11 @@ impl Lane {
     }
 
     /// The value of the lane's last batch, once what its next would carry (`Wait`s, textures'
-    /// first layouts) is submitted: what a present waits for.
+    /// first layouts, heaps' zeros) is submitted: what a present waits for.
     pub fn flushed(&self) -> Result<u64> {
         let s = lock(&self.state);
-        if s.waits.is_empty() && !self.lanes.device.has_new_textures() {
+        let device = &self.lanes.device;
+        if s.waits.is_empty() && !device.has_new_textures() && !device.has_new_heaps() {
             return Ok(s.value);
         }
         drop(s);

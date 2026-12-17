@@ -73,6 +73,9 @@ pub struct Heap {
     /// The process's own memory, imported (`crate::host`): not mapped by Vulkan, and only
     /// buffers made for it are placed in it.
     pub imported: bool,
+    /// A card heap's buffers over all of its memory, which the lanes' init batch fills with
+    /// zeros ([`zero_heaps`]); none for a heap the CPU zeroes or one imported.
+    pub(crate) zero: Vec<vk::Buffer>,
 }
 
 // (the mapping is plain memory; the heap is used by one owner at a time or read-only)
@@ -140,12 +143,109 @@ pub(crate) fn buffer_usage(device: &Device) -> vk::BufferUsageFlags {
     u
 }
 
+/// The most bytes one buffer that zeroes a heap covers: the least `maxBufferSize` Vulkan 1.3
+/// allows.
+const ZERO_MOST: u64 = 1 << 30;
+
+/// Buffers over the whole of a card heap's memory (`raw`, `size` bytes of `memory_type`), one
+/// per GiB, for the lanes' init batch to fill with zeros ([`zero_heaps`]). A part no buffer can
+/// be bound over (a driver that rounds a buffer's size past the heap's end) keeps what the
+/// driver gave, said once.
+fn zero_buffers(
+    device: &Device,
+    raw: vk::DeviceMemory,
+    memory_type: u32,
+    size: u64,
+) -> Vec<vk::Buffer> {
+    let mut buffers = Vec::new();
+    let mut at = 0;
+    while at < size {
+        let room = size - at;
+        let mut len = room.min(ZERO_MOST);
+        let mut made = None;
+        // (once more in whole units of the buffer's alignment, where its size was rounded up)
+        for _ in 0..2 {
+            let info = device.shared_buffer(
+                vk::BufferCreateInfo::default()
+                    .size(len)
+                    .usage(vk::BufferUsageFlags::TRANSFER_DST),
+            );
+            let Ok(b) = (unsafe { device.raw.create_buffer(&info, None) }) else {
+                break;
+            };
+            let req = unsafe { device.raw.get_buffer_memory_requirements(b) };
+            let usable = req.memory_type_bits >> memory_type & 1 != 0;
+            if usable
+                && req.size <= room
+                && unsafe { device.raw.bind_buffer_memory(b, raw, at) }.is_ok()
+            {
+                made = Some(b);
+                break;
+            }
+            unsafe { device.raw.destroy_buffer(b, None) };
+            len -= len % req.alignment.max(4);
+            if !usable || len == 0 {
+                break;
+            }
+        }
+        let Some(b) = made else {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    size,
+                    at,
+                    "a card heap's memory past {at} is not zeroed: no buffer fits over it (said once)"
+                );
+            });
+            break;
+        };
+        buffers.push(b);
+        at += len;
+        if len < ZERO_MOST {
+            break;
+        }
+    }
+    buffers
+}
+
+/// Records into `cmd`, the lanes' init batch, the zeroing of new card heaps' memory, and a
+/// barrier after it: what any later command reads or writes there is the zeros (other queues'
+/// batches, through the init fence the batch signals).
+pub(crate) fn zero_heaps(device: &Device, cmd: vk::CommandBuffer, heaps: &[Arc<Heap>]) {
+    let mut any = false;
+    for &b in heaps.iter().flat_map(|h| &h.zero) {
+        unsafe { device.raw.cmd_fill_buffer(cmd, b, 0, vk::WHOLE_SIZE, 0) };
+        any = true;
+    }
+    if !any {
+        return;
+    }
+    let after = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+    unsafe {
+        device
+            .raw
+            .cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&after))
+    };
+}
+
 impl Heap {
     pub fn device(&self) -> &Arc<Device> {
         &self.device
     }
 
-    /// `CreateHeap`: `size` bytes of `kind`.
+    /// `CreateHeap`: `size` bytes of `kind`, zeroed as D3D12 zeroes a heap or committed
+    /// resource made without `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED` (always: the flag does not
+    /// reach here). Drivers hand out memory freed before, and what was in it shows where a
+    /// title reads what it never wrote. A heap the CPU maps is zeroed by the CPU at once (a
+    /// zeroing on the card would come after the CPU's first writes); a card heap by the lanes'
+    /// next init batch, which every lane's lists after it wait for (`crate::lanes`). A texture
+    /// placed in it then reads the zeros where its first layout leaves the memory as it is
+    /// (D3D12 asks render targets and depth buffers to be cleared, discarded or copied to
+    /// before they are read anyway).
     pub fn new(device: &Arc<Device>, kind: HeapKind, size: u64) -> Result<Arc<Self>> {
         // The memory types a buffer and a sampled, stored, rendered 2D image can both use.
         let probe = device.shared_buffer(
@@ -206,7 +306,12 @@ impl Heap {
                     .raw
                     .map_memory(raw, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
             } {
-                Ok(p) => p.cast(),
+                Ok(p) => {
+                    let p: *mut u8 = p.cast();
+                    // SAFETY: the mapping of all `size` bytes, which nothing else sees yet.
+                    unsafe { std::ptr::write_bytes(p, 0, size as usize) };
+                    p
+                }
                 Err(e) => {
                     unsafe { device.raw.free_memory(raw, None) };
                     return Err(vk_err("vkMapMemory")(e));
@@ -215,7 +320,12 @@ impl Heap {
         } else {
             std::ptr::null_mut()
         };
-        Ok(Arc::new(Self {
+        let zero = if kind.mapped() {
+            Vec::new()
+        } else {
+            zero_buffers(device, raw, memory_type, size)
+        };
+        let heap = Arc::new(Self {
             device: device.clone(),
             raw,
             size,
@@ -223,7 +333,12 @@ impl Heap {
             memory_type,
             mapped,
             imported: false,
-        }))
+            zero,
+        });
+        if !heap.zero.is_empty() {
+            device.resources.add_new_heap(&heap);
+        }
+        Ok(heap)
     }
 
     /// The CPU's view of the heap's bytes (heaps other than [`HeapKind::Default`]).
@@ -256,6 +371,9 @@ impl Heap {
 impl Drop for Heap {
     fn drop(&mut self) {
         unsafe {
+            for &b in &self.zero {
+                self.device.raw.destroy_buffer(b, None);
+            }
             if !self.mapped.is_null() && !self.imported {
                 self.device.raw.unmap_memory(self.raw);
             }
