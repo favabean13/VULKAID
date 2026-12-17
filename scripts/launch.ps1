@@ -15,7 +15,7 @@
 # both in this folder, at each launch. The log is logs\play.log here (written anew at each launch).
 # The shader cache and the game's saves and settings go where options.ini says: by default larp's
 # own folders (%LOCALAPPDATA%\larp\cache and \data), so a cache larp made is used as it is.
-param([switch]$Intro, [switch]$SeriesS, [switch]$Diagnostics, [switch]$Crumbs, [switch]$Validation, [switch]$TextMenu, [switch]$Profile, [switch]$Capture, [switch]$Exposure, [string]$Shaders, [string]$DrawBytes)
+param([switch]$Intro, [switch]$SeriesS, [switch]$Diagnostics, [switch]$Crumbs, [switch]$Validation, [switch]$Sync, [switch]$TextMenu, [switch]$Profile, [switch]$Capture, [switch]$Exposure, [string]$Shaders, [string]$DrawBytes)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $PSScriptRoot
 # A release keeps bandaid.exe beside this script (bin\); a source tree builds it into target\release.
@@ -174,6 +174,15 @@ if ($Validation) {
     } else {
         Write-Host 'validation: asked for, but no Vulkan SDK found (https://vulkan.lunarg.com): the layer may not load'
     }
+}
+# -Sync: the layer's synchronization checks alone (reads of memory a copy or draw is still writing),
+# the other checks off: for flashing geometry and data races. Slower still than -Validation's.
+if ($Sync) {
+    $env:VK_KHRONOS_VALIDATION_VALIDATE_SYNC = 'true'
+    $env:VK_KHRONOS_VALIDATION_VALIDATE_CORE = 'false'
+    $env:VK_KHRONOS_VALIDATION_CHECK_IMAGE_LAYOUT = 'false'
+    $env:VK_KHRONOS_VALIDATION_DUPLICATE_MESSAGE_LIMIT = '3'
+    Write-Host 'validation: synchronization checks only'
 }
 # -Capture: pictures of the frames in logs\capture (each 8th in the world, every 16th before it), and
 # on F5 every target the next frame draws to, with its operations.
