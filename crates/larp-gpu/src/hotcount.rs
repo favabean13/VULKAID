@@ -4,8 +4,11 @@
 //! threads do not pass one line between their cores. A report sums the
 //! lanes. Off, every thread adds to lane 0: one line, as before.
 
+#[cfg(feature = "diagnostics")]
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+#[cfg(feature = "diagnostics")]
+use std::sync::atomic::AtomicUsize;
 
 /// Lanes of a counter: threads past this many share them.
 const LANES: usize = 16;
@@ -24,9 +27,14 @@ impl Counter {
         Self([const { Lane(AtomicU64::new(0)) }; LANES])
     }
 
+    /// Nothing without diagnostics: the counts are only read by its reports, and every
+    /// translating thread adding at every view it makes is a cost for nothing.
     #[inline]
     pub(crate) fn add(&self, by: u64) {
+        #[cfg(feature = "diagnostics")]
         self.0[lane()].0.fetch_add(by, Relaxed);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = by;
     }
 
     /// The count since the last take, and from 0 again.
@@ -43,6 +51,7 @@ impl Counter {
 }
 
 /// `LARP_HOT_COUNTERS=split`, read once.
+#[cfg(feature = "diagnostics")]
 fn split() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -55,6 +64,7 @@ fn split() -> bool {
 }
 
 /// The calling thread's lane: given at its first add, in turn.
+#[cfg(feature = "diagnostics")]
 #[inline]
 fn lane() -> usize {
     if !split() {
@@ -71,6 +81,7 @@ fn lane() -> usize {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "diagnostics")]
     #[test]
     fn lanes_sum() {
         static C: Counter = Counter::new();

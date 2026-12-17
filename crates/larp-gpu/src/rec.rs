@@ -387,10 +387,11 @@ pub(crate) fn barrier(list: &crate::cmd::List, bars: &[Bar<'_>]) {
     /// Barriers converted at once on the stack.
     const AT_ONCE: usize = 16;
     // (COMMON and PRESENT are one: the back buffers are ordinary images)
-    let state = |s: crate::d3d12::D3D12_RESOURCE_STATES| match larp_vk::State::from_d3d12(s.0 as u32) {
-        larp_vk::State::Present => larp_vk::State::Common,
-        s => s,
-    };
+    let state =
+        |s: crate::d3d12::D3D12_RESOURCE_STATES| match larp_vk::State::from_d3d12(s.0 as u32) {
+            larp_vk::State::Present => larp_vk::State::Common,
+            s => s,
+        };
     on(list, "a barrier", |l| {
         for chunk in bars.chunks(AT_ONCE) {
             let mut out = [larp_vk::Barrier::Uav; AT_ONCE];
@@ -490,7 +491,7 @@ pub(crate) fn viewports(list: &crate::cmd::List, viewports: &[crate::d3d12::D3D1
         };
     }
     let n = viewports.len().min(VIEWPORTS);
-    list.with_vk(|l| l.set_viewports(&v[..n]));
+    list.with_state(|l| l.set_viewports(&v[..n]));
 }
 
 /// `RSSetScissorRects`.
@@ -500,30 +501,30 @@ pub(crate) fn scissors(list: &crate::cmd::List, rects: &[crate::d3d12::RECT]) {
         *to = rect(from);
     }
     let n = rects.len().min(VIEWPORTS);
-    list.with_vk(|l| l.set_scissors(&r[..n]));
+    list.with_state(|l| l.set_scissors(&r[..n]));
 }
 
 /// `IASetPrimitiveTopology` of a D3D topology.
 pub(crate) fn topology(list: &crate::cmd::List, topology: u32) {
     if let Some((t, _)) = larp_vk::d3d12::topology(topology) {
-        list.with_vk(|l| l.set_topology(t));
+        list.with_state(|l| l.set_topology(t));
     }
 }
 
 /// `OMSetBlendFactor` (none: ones).
 pub(crate) fn blend_factor(list: &crate::cmd::List, factor: Option<&[f32; 4]>) {
     let factor = factor.copied().unwrap_or([1.0; 4]);
-    list.with_vk(|l| l.set_blend_factor(factor));
+    list.with_state(|l| l.set_blend_factor(factor));
 }
 
 /// `OMSetStencilRef`.
 pub(crate) fn stencil_ref(list: &crate::cmd::List, reference: u32) {
-    list.with_vk(|l| l.set_stencil_ref(reference));
+    list.with_state(|l| l.set_stencil_ref(reference));
 }
 
 /// `OMSetDepthBounds`.
 pub(crate) fn depth_bounds(list: &crate::cmd::List, min: f32, max: f32) {
-    list.with_vk(|l| l.set_depth_bounds(min, max));
+    list.with_state(|l| l.set_depth_bounds(min, max));
 }
 
 /// `OMSetRenderTargets`: the views in the slots `targets` (`count` of them; with `single`, a
@@ -565,7 +566,7 @@ pub(crate) fn targets_of(
         .and_then(|d| view(unsafe { (*d).ptr }));
     let refs: [Option<&larp_vk::ImageView>; TARGETS] =
         std::array::from_fn(|i| colors[i].as_deref());
-    list.with_vk(|l| l.set_targets(&refs[..n], depth.as_ref().map(|(v, ro)| (&**v, *ro))));
+    list.with_state(|l| l.set_targets(&refs[..n], depth.as_ref().map(|(v, ro)| (&**v, *ro))));
 }
 
 /// `IASetVertexBuffers` from slot `start`: each a buffer, the offset in it, the bytes and the
@@ -580,18 +581,19 @@ pub(crate) fn vertex_buffers(
         let &(r, o, s, st) = views.get(i)?.as_ref()?;
         Some((r.buffer()?, o, s, st))
     });
-    list.with_vk(|l| l.set_vertex_buffers(start, &refs[..views.len()]));
+    list.with_state(|l| l.set_vertex_buffers(start, &refs[..views.len()]));
 }
 
-/// `IASetIndexBuffer`: a buffer, the offset in it and whether its indices are 16-bit.
-pub(crate) fn index_buffer(list: &crate::cmd::List, view: (&crate::res::Res, u64, bool)) {
-    let (r, offset, short) = view;
+/// `IASetIndexBuffer`: a buffer, the offset in it, the view's bytes and whether its indices
+/// are 16-bit.
+pub(crate) fn index_buffer(list: &crate::cmd::List, view: (&crate::res::Res, u64, u64, bool)) {
+    let (r, offset, size, short) = view;
     let ty = if short {
         larp_vk::vk::IndexType::UINT16
     } else {
         larp_vk::vk::IndexType::UINT32
     };
-    list.with_vk(|l| l.set_index_buffer(r.buffer().map(|b| (b, offset, ty))));
+    list.with_state(|l| l.set_index_buffer(r.buffer().map(|b| (b, offset, size, ty))));
 }
 
 /// `ClearRenderTargetView`: the target in the slot `at` (an integer format's as integers).

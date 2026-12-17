@@ -1950,8 +1950,9 @@ fn view_bias(
 /// Brings a root shader resource view at `address` in `shadow` up to date
 /// for a draw: with a `size` from the engine's setter (`crate::rootsize`)
 /// that many bytes, copied whole at submission with nothing asked of the
-/// guards (`Shadow::refresh_exact`); without one `len` bytes from there,
-/// as root views always were. Counted either way (diagnostics).
+/// guards (`Shadow::refresh_exact`), and the rest of the view as an unsized one;
+/// without one `len` bytes from there, as root views always were. Counted either
+/// way (diagnostics).
 fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, size: u64, len: u64) {
     let left = shadow.left(address);
     if size != 0 {
@@ -1962,6 +1963,12 @@ fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shad
             crate::finals::view_bound(address as usize, len as usize);
         }
         shadow.refresh_exact(list, address, len, Ask::sized(Who::RootSrvSized, size));
+        // A console root view has no bound: a shader that reads past the engine's size
+        // must not find bytes of an earlier refresh there (stale streams: stretched
+        // triangles). The rest is brought up to date as an unsized view is.
+        if left > len {
+            shadow.refresh(list, address + len, left - len, Ask::sizeless(Who::RootSrv));
+        }
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -3513,7 +3520,7 @@ impl State {
             };
             shadow.refresh(list, v.address, u64::from(v.size), Ask::sized(Who::Index, u64::from(v.size)));
             // (DXGI_FORMAT_R16_UINT: 16-bit indices)
-            crate::rec::index_buffer(l, (&shadow.buffer, shadow.in_buffer(v.address), v.format == 57));
+            crate::rec::index_buffer(l, (&shadow.buffer, shadow.in_buffer(v.address), u64::from(v.size), v.format == 57));
             self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
             self.input_index = Some(index_key);
         }

@@ -515,7 +515,7 @@ impl Ui {
         }]);
         list.bind(pipeline, &self.heaps);
         list.set_vertex_buffers(0, &[Some((vb, vb_at, vertex_bytes, 20))]);
-        list.set_index_buffer(Some((ib, ib_at, vk::IndexType::UINT16)));
+        list.set_index_buffer(Some((ib, ib_at, vk::WHOLE_SIZE, vk::IndexType::UINT16)));
         let (mut base_vertex, mut base_index, mut n) = (0u32, 0u32, 0u64);
         let mut missing = 0;
         for l in frame.lists {

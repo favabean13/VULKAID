@@ -144,7 +144,10 @@ impl State {
                 L::GENERAL,
             ),
             State::GenericRead => (S::ALL_COMMANDS, A::MEMORY_READ, L::GENERAL),
-            State::Undefined => (S::NONE, A::NONE, L::UNDEFINED),
+            // (behind all earlier work on the queue: memory taken over from an aliased
+            // resource may still be in use there, and a layout change from undefined may
+            // write the image's metadata; D3D12 orders it by the title's aliasing barriers)
+            State::Undefined => (S::ALL_COMMANDS, A::NONE, L::UNDEFINED),
         }
     }
 }
@@ -341,7 +344,7 @@ struct DrawState {
     scissor_count: u8,
     /// Per slot: buffer, offset, bytes, stride.
     vertex: [Option<(vk::Buffer, u64, u64, u64)>; 32],
-    index: Option<(vk::Buffer, u64, vk::IndexType)>,
+    index: Option<(vk::Buffer, u64, u64, vk::IndexType)>,
     topology: vk::PrimitiveTopology,
     stencil_ref: u32,
     blend_factor: [f32; 4],
@@ -1787,9 +1790,21 @@ impl List {
         }
     }
 
-    /// `IASetIndexBuffer`.
-    pub fn set_index_buffer(&mut self, view: Option<(&Buffer, u64, vk::IndexType)>) {
-        let index = view.map(|(b, offset, ty)| (b.raw, offset, ty));
+    /// `IASetIndexBuffer`: the buffer, the offset in it, the bytes of the view
+    /// (`vk::WHOLE_SIZE`: to the buffer's end) and the index type. Indices past the view
+    /// read 0, as D3D12's do.
+    pub fn set_index_buffer(&mut self, view: Option<(&Buffer, u64, u64, vk::IndexType)>) {
+        let index = view.map(|(b, offset, size, ty)| {
+            let unit = if ty == vk::IndexType::UINT16 { 2 } else { 4 };
+            // (a whole number of indices, and at least one: a view of no bytes reads
+            // one index of the buffer, not 0)
+            let size = if size == vk::WHOLE_SIZE {
+                size
+            } else {
+                (size / unit * unit).max(unit)
+            };
+            (b.raw, offset, size, ty)
+        });
         if self.draw.index != index {
             self.draw.index = index;
             self.draw.dirty |= DIRTY_INPUT;
@@ -1931,8 +1946,10 @@ impl List {
                         Some(&strides[..k]),
                     );
                 }
-                if let Some((buffer, offset, ty)) = s.index {
-                    d.cmd_bind_index_buffer(cb, buffer, offset, ty);
+                if let Some((buffer, offset, size, ty)) = s.index {
+                    self.device
+                        .maintenance5
+                        .cmd_bind_index_buffer2(cb, buffer, offset, size, ty);
                 }
             }
         }

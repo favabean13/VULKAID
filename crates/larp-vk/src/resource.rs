@@ -348,7 +348,10 @@ impl Resource {
 impl Drop for Resource {
     fn drop(&mut self) {
         if self.address != 0 {
-            self.device.resources.remove(self.address, self.serial);
+            let bytes = self.buffer().map_or(0, |b| b.size);
+            self.device
+                .resources
+                .remove(self.address, self.serial, bytes);
         }
     }
 }
@@ -357,13 +360,39 @@ impl Drop for Resource {
 /// last ran.
 #[derive(Default)]
 pub(crate) struct Registry {
-    /// By (address, serial): the end of the range and the resource; and the largest buffer's
-    /// size (how far below an address a buffer holding it may start).
-    map: RwLock<(BTreeMap<(u64, u64), (u64, Weak<Resource>)>, u64)>,
+    map: RwLock<Ranges>,
     serial: AtomicU64,
     new_textures: Mutex<Vec<Weak<Resource>>>,
     /// Buffer views retired, to be destroyed once what was sent has run.
     pub(crate) unheld: Mutex<Vec<Arc<crate::BufferView>>>,
+}
+
+/// Buffers by size class (class `c`: at most `2^c` bytes), each by (address, serial): the end
+/// of the range and the resource. A buffer holding an address starts at most its class's
+/// bound below it, and in that window lie only a few buffers of the class (each more than
+/// half the bound, unless aliased), so a lookup asks each class in use for a short range: not
+/// every buffer below the address within the largest buffer's size, as one map would.
+struct Ranges {
+    by: [BTreeMap<(u64, u64), (u64, Weak<Resource>)>; 64],
+    /// The classes with buffers.
+    used: u64,
+}
+
+impl Default for Ranges {
+    fn default() -> Self {
+        Self {
+            by: std::array::from_fn(|_| BTreeMap::new()),
+            used: 0,
+        }
+    }
+}
+
+fn class(bytes: u64) -> usize {
+    if bytes <= 1 {
+        0
+    } else {
+        (64 - (bytes - 1).leading_zeros() as usize).min(63)
+    }
 }
 
 impl Registry {
@@ -373,17 +402,22 @@ impl Registry {
 
     fn insert(&self, resource: &Arc<Resource>) {
         let bytes = resource.buffer().map_or(0, |b| b.size);
+        let c = class(bytes);
         let mut m = self.map.write().unwrap_or_else(|e| e.into_inner());
-        m.0.insert(
+        m.by[c].insert(
             (resource.address, resource.serial),
             (resource.address + bytes, Arc::downgrade(resource)),
         );
-        m.1 = m.1.max(bytes);
+        m.used |= 1 << c;
     }
 
-    fn remove(&self, address: u64, serial: u64) {
+    fn remove(&self, address: u64, serial: u64, bytes: u64) {
+        let c = class(bytes);
         let mut m = self.map.write().unwrap_or_else(|e| e.into_inner());
-        m.0.remove(&(address, serial));
+        m.by[c].remove(&(address, serial));
+        if m.by[c].is_empty() {
+            m.used &= !(1 << c);
+        }
     }
 
     fn add_new(&self, r: &Arc<Resource>) {
@@ -399,11 +433,19 @@ impl Device {
     /// made of those that do (aliases in one heap may share addresses).
     pub fn buffer_at(&self, address: u64) -> Option<(Arc<Resource>, u64)> {
         let m = self.resources.map.read().unwrap_or_else(|e| e.into_inner());
-        let lowest = address.saturating_sub(m.1);
         let mut best: Option<(u64, &Weak<Resource>, u64)> = None;
-        for (&(start, serial), (end, weak)) in m.0.range((lowest, 0)..=(address, u64::MAX)).rev() {
-            if address < *end && best.is_none_or(|(s, _, _)| serial > s) {
-                best = Some((serial, weak, start));
+        let mut used = m.used;
+        while used != 0 {
+            let c = used.trailing_zeros() as usize;
+            used &= used - 1;
+            let bound = if c >= 63 { u64::MAX } else { 1u64 << c };
+            let lowest = address.saturating_sub(bound);
+            for (&(start, serial), (end, weak)) in
+                m.by[c].range((lowest, 0)..=(address, u64::MAX)).rev()
+            {
+                if address < *end && best.is_none_or(|(s, _, _)| serial > s) {
+                    best = Some((serial, weak, start));
+                }
             }
         }
         let (_, weak, start) = best?;

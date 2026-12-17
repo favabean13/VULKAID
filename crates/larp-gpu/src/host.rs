@@ -105,6 +105,9 @@ pub(crate) struct Host {
     tiles_fence: crate::sync::Fence,
     tiles_sent: std::sync::atomic::AtomicU64,
     tiles_waited: std::sync::atomic::AtomicU64,
+    /// Per host queue: the fence value the copy queue was last made to wait for
+    /// ([`Host::copies_behind_flights`]).
+    copy_behind: [std::sync::atomic::AtomicU64; 2],
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.
     event: HANDLE,
     /// The size of a render target descriptor, for the slots of the
@@ -1997,6 +2000,7 @@ fn create() -> windows::core::Result<Host> {
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
+            copy_behind: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             event,
             rtv_size,
             presenter: Mutex::new(None),
@@ -6564,6 +6568,7 @@ impl Host {
         }
         // bandaid: the parts are timed (`crate::parwaits::part`, LARP_PAR_WAITS=1).
         let part = crate::parwaits::part_begin();
+        self.copies_behind_flights();
         let places: Vec<(usize, u64, u64)> = copies.iter().map(|c| (std::sync::Arc::as_ptr(&c.to) as usize, c.at, c.len)).collect();
         let runs = copy_runs(&places);
         crate::parwaits::part(crate::parwaits::P_COPY_RUNS, part, copies.len() as u64);
@@ -6683,6 +6688,7 @@ impl Host {
             kept.push((lease, list));
         }
         let part = crate::parwaits::part_begin();
+        self.copies_behind_flights();
         // SAFETY: closed lists of the copy queue's, in the runs' order.
         crate::submitzones::host(|| crate::cmd::execute(&self.copy_queue, lists.iter().flatten()));
         crate::parwaits::part(crate::parwaits::P_COPY_EXEC, part, lists.len() as u64);
@@ -6766,6 +6772,7 @@ impl Host {
         }
         // (closed lists of the copy queue's, in the order their copies were queued)
         let lists = batches.iter().flat_map(|batch| &batch.kept).map(|(_, list)| list);
+        self.copies_behind_flights();
         crate::submitzones::host(|| crate::cmd::execute(&self.copy_queue, lists));
         crate::parwaits::part(crate::parwaits::P_COPY_EXEC, part, count as u64);
         COPIES_UNSIGNALLED.store(true, Ordering::SeqCst);
@@ -8632,6 +8639,29 @@ impl Host {
     /// graphics queue before this wait is on the copy queue, and a host
     /// queue's wait for the copy queue ([`Host::behind_copies`]) is for a
     /// signal the copy queue got before or gets behind this.
+    /// The copy queue runs nothing sent to it from here on before every flight sent to the
+    /// host queues so far has run: the layer's copies overwrite the card buffers of title
+    /// memory (pieces, buffer objects, the fed heap) at the places earlier lists read, and
+    /// a list still running on the graphics or compute queue would read the new bytes
+    /// mid-draw (vertex streams changing under a draw: stretched triangles). One wait per
+    /// host queue, only when it has signalled more than the copy queue waited for and the
+    /// fence has not reached it. Under the submission lock, as the sends are; the values
+    /// are signals already on their queues, so no queue waits for what comes after it.
+    fn copies_behind_flights(&self) {
+        for q in [crate::queues::GRAPHICS, crate::queues::COMPUTE] {
+            let value = self.signalled[q].load(Ordering::Acquire);
+            if value <= self.copy_behind[q].load(Ordering::Relaxed) {
+                continue;
+            }
+            self.copy_behind[q].store(value, Ordering::Relaxed);
+            if self.fences[q].value() >= value {
+                continue;
+            }
+            // (our queue and a host queue's fence, at a value whose signal is on that queue)
+            crate::sync::wait(&self.copy_queue, &self.fences[q], value);
+        }
+    }
+
     fn copies_behind_tiles(&self) {
         let value = self.tiles_sent.load(Ordering::Relaxed);
         if value <= self.tiles_waited.load(Ordering::Relaxed) {
@@ -9819,26 +9849,29 @@ impl HostList {
         self.closed_side(LEASE_LIST);
     }
 
+    /// A title barrier call's deactivations `released` (sync and access
+    /// before, `crate::barriers`): kept with the list's earlier ones (until
+    /// the list is cleared) and `None`, or, where the call `activates`, all
+    /// of the list's so far (`None` if there are none). Every activation
+    /// waits for every earlier deactivation, not only those since the last
+    /// activation: memory deactivated before one activation may be
+    /// activated by a later one.
+    pub(crate) fn releases(&self, released: [u32; 2], activates: bool) -> Option<[u32; 2]> {
+        let word = u64::from(released[0]) | (u64::from(released[1]) << 32);
+        let all = if word != 0 {
+            self.released.fetch_or(word, Ordering::Relaxed) | word
+        } else if activates {
+            self.released.load(Ordering::Relaxed)
+        } else {
+            return None;
+        };
+        (activates && all != 0).then(|| [all as u32, (all >> 32) as u32])
+    }
+
     /// Opens the list for recording on one of this thread's allocators,
     /// with nothing of its last recording kept. Only after the list's last
     /// submission finished (a host list is submitted again only after
     /// that), and with the list closed.
-    /// A title barrier call's deactivations `released` (sync and access
-    /// before, `crate::barriers`): kept with the list's earlier ones and
-    /// `None`, or, where the call `activates`, all of them taken (`None` if
-    /// there are none).
-    pub(crate) fn releases(&self, released: [u32; 2], activates: bool) -> Option<[u32; 2]> {
-        let word = u64::from(released[0]) | (u64::from(released[1]) << 32);
-        if !activates {
-            if word != 0 {
-                self.released.fetch_or(word, Ordering::Relaxed);
-            }
-            return None;
-        }
-        let all = self.released.swap(0, Ordering::Relaxed) | word;
-        (all != 0).then(|| [all as u32, (all >> 32) as u32])
-    }
-
     pub(crate) fn reset(&self) {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();

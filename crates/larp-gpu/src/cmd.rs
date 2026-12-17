@@ -509,6 +509,19 @@ impl List {
         }))
     }
 
+    /// The open Vulkan list for a setter of fixed-function state (viewports, scissors,
+    /// topology, blend factor, stencil reference, depth bounds, targets, vertex and index
+    /// buffers): these keep the bound pipeline and root arguments, which a Vulkan list keeps
+    /// across rendering passes, so nothing is bound again for them. Work that binds anything
+    /// of its own goes through [`List::with_vk`].
+    pub(crate) fn with_state<R>(&self, f: impl FnOnce(&mut larp_vk::List) -> R) -> Option<R> {
+        let mut rec = self.rec();
+        if !rec.open {
+            return None;
+        }
+        Some(f(rec.vk.as_mut()?))
+    }
+
     /// The open Vulkan list for work of a caller's own (an upscaler's): the list's bindings are
     /// set again at its next draw or dispatch.
     pub(crate) fn with_vk<R>(&self, f: impl FnOnce(&mut larp_vk::List) -> R) -> Option<R> {

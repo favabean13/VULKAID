@@ -234,6 +234,9 @@ pub struct Device {
     pub(crate) push: ash::khr::push_descriptor::Device,
     /// `vkCmdDrawMeshTasksEXT` and its kin, where the device has mesh programs.
     pub(crate) mesh: Option<ash::ext::mesh_shader::Device>,
+    /// `vkCmdBindIndexBuffer2KHR` (an index buffer bound with its size: indices past it
+    /// read 0, as D3D12's do).
+    pub(crate) maintenance5: ash::khr::maintenance5::Device,
     /// Acceleration structures' commands, where the device has ray queries.
     pub(crate) accel: Option<ash::khr::acceleration_structure::Device>,
     /// `vkCmdWriteBufferMarker2AMD` (loaded with `VK_KHR_synchronization2`'s functions), with
@@ -958,6 +961,7 @@ impl Device {
                     .contains(vk::QueueFlags::SPARSE_BINDING);
                 caps.sparse_strict &= caps.sparse_buffers;
                 let push = ash::khr::push_descriptor::Device::new(&instance, &raw);
+                let maintenance5 = ash::khr::maintenance5::Device::new(&instance, &raw);
                 let heap = caps
                     .descriptor_heap
                     .then(|| crate::heapapi::HeapMode::load(&instance, physical, raw.handle()))
@@ -1050,6 +1054,7 @@ impl Device {
                     physical,
                     raw,
                     push,
+                    maintenance5,
                     mesh,
                     accel,
                     marker,
