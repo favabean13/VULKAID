@@ -134,6 +134,10 @@ pub(crate) struct HostHeap {
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
     changed: Mutex<crate::host::FastSet<u32>>,
+    /// A buffer view written since the last pass was left for the pass (its slot reads
+    /// null until it is made): the next list that uses the heap has a pass over the written
+    /// slots made first ([`HostHeap::take_written_waiting`]).
+    written_waiting: std::sync::atomic::AtomicBool,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
@@ -718,6 +722,7 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             changed: Mutex::default(),
+            written_waiting: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { slots_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
@@ -1460,6 +1465,12 @@ impl HostHeap {
 
     /// The title slots whose buffer view was written, or went, since the
     /// last call.
+    /// Whether a buffer view was written and left for the pass since the last call.
+    pub(crate) fn take_written_waiting(&self) -> bool {
+        self.written_waiting.load(std::sync::atomic::Ordering::Relaxed)
+            && self.written_waiting.swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
         let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *changed).into_iter().collect()
@@ -2051,6 +2062,13 @@ impl HostHeap {
         if (again || made[index as usize] != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
             return view;
         }
+        // A slot the title freed that waits to go back to its pool (`crate::slotfree`) keeps
+        // what its host slot shows, whatever it is (a buffer view included): lists that pick
+        // it by an index from before the free may still run, or be recorded, until then.
+        // The making just before it goes back finds no wait and makes it null.
+        if view.is_none() && made[index as usize] != 0 && crate::slotfree::waits(handle) {
+            return None;
+        }
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
@@ -2230,6 +2248,9 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            if later && view.is_buffer() {
+                self.written_waiting.store(true, std::sync::atomic::Ordering::Release);
+            }
             // `LARP_BUFFER_AHEAD`: a buffer view written and left for the
             // draw: its range noted (`1`: its copy made by the worker).
             if later

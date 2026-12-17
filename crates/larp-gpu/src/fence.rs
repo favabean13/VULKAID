@@ -90,30 +90,77 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         return S_OK;
     }
     if event.is_null() {
-        // With submissions sent to the card and not waited for
-        // (`crate::host::late`) the signal may be behind them: they are
-        // settled, which sets it.
-        if crate::host::late() {
-            drop(waiters);
-            // bandaid (`crate::behind`): the signal may still be in the line.
-            crate::behind::drain();
-            crate::host::settle_for_fence();
-            if fence.value.load(Ordering::Acquire) >= value {
-                return S_OK;
-            }
-            tracing::warn!(value, "fence: a blocking wait (no event) is not implemented; refused");
-            return E_NOTIMPL;
-        }
-        // shortcut: a null event means "block until reached"; nothing can
-        // reach it while no GPU work runs, so fail instead of hanging.
-        tracing::warn!(value, "fence: a blocking wait (no event) is not implemented; refused");
-        return E_NOTIMPL;
+        drop(waiters);
+        return block_until(this, value);
     }
     waiters.push((value, event as usize));
     #[cfg(feature = "diagnostics")]
     crate::copystat::fence_asked(event as usize);
     S_OK
 }
+/// `SetEventOnCompletion` with no event: the calling thread blocks until the fence reaches
+/// `value`, as D3D12's does. First what the layer can move itself (what was sent to the card
+/// and not waited for, the queues' held work), then an event of its own among the fence's
+/// waiters, waited for in short turns: each turn moves the held queues again (a signal behind
+/// a wait the title meets on another thread). A lost device ends it with
+/// `DXGI_ERROR_DEVICE_REMOVED`. A wait that lasts is said once, and goes on.
+fn block_until(this: This, value: u64) -> HRESULT {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    let fence = fence(this);
+    let reached = || fence.value.load(Ordering::Acquire) >= value;
+    let lost = || crate::host::host().is_some_and(|h| h.device.alive().is_err());
+    if crate::host::late() {
+        // bandaid (`crate::behind`): the signal may still be in the line.
+        crate::behind::drain();
+        crate::host::settle_for_fence();
+    }
+    crate::queue::release_held(false, crate::queue::Releaser::Fence);
+    if reached() {
+        return S_OK;
+    }
+    // SAFETY: an unnamed auto-reset event, closed below.
+    let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+    if event.is_null() {
+        tracing::warn!(value, "fence: a blocking wait (no event) could not make its event; refused");
+        return E_NOTIMPL;
+    }
+    {
+        let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        if !reached() {
+            waiters.push((value, event as usize));
+        }
+    }
+    let began = std::time::Instant::now();
+    let mut said = false;
+    let mut result = S_OK;
+    while !reached() {
+        // SAFETY: our event, open until the end.
+        unsafe { WaitForSingleObject(event, 16) };
+        if reached() {
+            break;
+        }
+        if lost() {
+            result = crate::d3d12::DXGI_ERROR_DEVICE_REMOVED.0;
+            break;
+        }
+        if crate::host::late() {
+            crate::host::settle_for_fence();
+        }
+        crate::queue::release_held(false, crate::queue::Releaser::Fence);
+        if !said && began.elapsed() > std::time::Duration::from_secs(5) {
+            said = true;
+            tracing::warn!(value, now = fence.value.load(Ordering::Acquire), "fence: a blocking wait (no event) has lasted 5 s");
+        }
+    }
+    // (out of the waiters under their lock, which `set` holds while it sets an event, so
+    // the event is closed with no one setting it)
+    fence.waiters.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(_, e)| e != event as usize);
+    // SAFETY: our event.
+    unsafe { CloseHandle(event) };
+    result
+}
+
 /// Moves the fence to `value` and sets the events that waited for it.
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);

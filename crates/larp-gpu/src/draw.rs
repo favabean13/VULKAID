@@ -4217,10 +4217,16 @@ impl State {
         if crate::heapahead::made_in_order(heap, host, frame) {
             return Some(gpu);
         }
-        if FRAME.swap(frame, Ordering::Relaxed) == frame {
+        // Once a frame the whole pass; between, a pass over the slots written since only if a
+        // buffer view written was left null for it: the list would read null through every
+        // slot the title wrote since the frame's pass (shaders that pick views by index do
+        // not ask for them at a draw).
+        let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
+        let written = host.take_written_waiting();
+        if !first && !written {
             return Some(gpu);
         }
-        Self::heap_pass(heap, host, list);
+        Self::heap_pass_of(heap, host, list, !first);
         Some(gpu)
     }
 
@@ -4229,6 +4235,13 @@ impl State {
     /// Inside the first list of a frame that asks, or ahead of the frame in a list of its own
     /// (`crate::heapahead`).
     pub(crate) fn heap_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, list: &HostList) {
+        Self::heap_pass_of(heap, host, list, false);
+    }
+
+    /// [`Self::heap_pass`]; `written_only`: over the slots the title wrote or freed since
+    /// the last pass alone, between the frame's passes. The copies' changes and the
+    /// releases since are left to the next whole pass, which still finds them all.
+    fn heap_pass_of(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, list: &HostList, written_only: bool) {
         let frame = crate::frame::current();
         let started = std::time::Instant::now();
         // bandaid: this thread is in the heap pass, for the count of the `made` lock (`larp_tracy::locks`).
@@ -4257,7 +4270,12 @@ impl State {
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         let mut slots = host.buffer_changes();
         let mut why = [0u64; 5];
+        let between = written_only && picks.passes > 0;
         let all = match (picks.passes, changes, entries) {
+            _ if between => {
+                why[0] = slots.len() as u64;
+                false
+            }
             (1.., Some(changes), Some(entries)) => {
                 let written = slots.len();
                 for entry in entries {
@@ -4288,9 +4306,11 @@ impl State {
         if all {
             why[3] = slots.len() as u64;
         }
-        picks.seq = seq;
-        picks.ended = ended;
-        picks.passes += 1;
+        if !between {
+            picks.seq = seq;
+            picks.ended = ended;
+            picks.passes += 1;
+        }
         // In a diagnostics build, the sweep: a share of the heap's buffer
         // slots at every pass, named or not, so that each is looked at once
         // in `SWEEP_PASSES` passes. It checks the events above: a slot it

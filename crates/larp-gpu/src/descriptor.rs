@@ -224,15 +224,13 @@ pub fn view_slot_freeing(handle: u64) {
 /// (`crate::slotfree`, which holds the slot back from the pool and lets the
 /// title's function store the free list's link there later). The record
 /// names no view from there on ([`view`]), and this is the only word of
-/// it: what keeps, from pass to pass, what a slot
-/// holding a buffer view reads (`crate::draw`'s pass over the buffer views
-/// shaders pick by index) is told the slot changed.
+/// it. Its host slot keeps what it showed while the slot waits to go back
+/// (`crate::slotfree`): lists in flight, and lists recorded since that
+/// carry its index, still pick it, and on the console the slot's bytes
+/// stay what they were until a view is written there. The pass over the
+/// buffer views shaders pick by index is told at [`view_slot_returning`].
 pub fn view_slot_freed(handle: u64) {
-    if let Some((heap, index)) = shader_slot(handle)
-        && let Some(Some(host)) = heap.host.get()
-    {
-        host.buffer_slot_freed(index);
-    }
+    let _ = handle;
 }
 
 /// `crate::slotfree` is about to give the view slot at `handle` back to
@@ -250,9 +248,14 @@ pub fn view_slot_freed(handle: u64) {
 pub(crate) fn view_slot_returning(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
-        && host.keeps(index)
     {
-        mirror_now(handle);
+        // (what keeps, from pass to pass, what a slot holding a buffer view
+        // reads, `crate::draw`'s pass over the buffer views shaders pick by
+        // index, is told the slot changed: it finds no view there now)
+        host.buffer_slot_freed(index);
+        if host.keeps(index) {
+            mirror_now(handle);
+        }
     }
 }
 
