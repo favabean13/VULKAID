@@ -4374,6 +4374,19 @@ const WHY_SYNC: usize = 2;
 const WHY_VALUE: usize = 4;
 const WHY_STALE: usize = 5;
 const WHY_READ: usize = 6;
+
+/// `LARP_REFRESH_WAIT=1`: host copies are brought up to date only with no flight in the air
+/// (a diagnosis of the card reading bytes a later refresh overwrote; slow).
+fn refresh_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_REFRESH_WAIT").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("LARP_REFRESH_WAIT=1: host copies are refreshed only with no flight in the air");
+        }
+        on
+    })
+}
 const WHY_RUN: usize = 7;
 const WHY_MOST: usize = 8;
 const WHY_FENCE: usize = 10;
@@ -9253,6 +9266,20 @@ impl Host {
                     FILL_LATE[2].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
                     settled += waited;
                 }
+            }
+            // Diagnosis (`LARP_REFRESH_WAIT=1`, slow): a list's updates of host copies from title
+            // memory wait until no earlier flight is in the air, so none overwrites bytes the
+            // card may still read.
+            if refresh_wait()
+                && crate::host::late()
+                && list
+                    .deferred()
+                    .copies
+                    .iter()
+                    .any(|s| matches!(s, Step::Refresh(..) | Step::Exact(..) | Step::Fill(..)))
+            {
+                let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+                relay_wait(WHY_READ, |line| line.line.is_empty());
             }
             list.run_deferred(&mut batch);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
