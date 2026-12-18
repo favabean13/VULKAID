@@ -15,7 +15,7 @@
 # both in this folder, at each launch. The log is logs\play.log here (written anew at each launch).
 # The shader cache and the game's saves and settings go where options.ini says: by default larp's
 # own folders (%LOCALAPPDATA%\larp\cache and \data), so a cache larp made is used as it is.
-param([switch]$Intro, [switch]$SeriesS, [switch]$Diagnostics, [switch]$Crumbs, [switch]$Validation, [switch]$Sync, [switch]$TextMenu, [switch]$Profile, [switch]$Capture, [switch]$Exposure, [string]$Shaders, [string]$DrawBytes)
+param([switch]$Intro, [switch]$SeriesS, [switch]$Diagnostics, [switch]$Crumbs, [switch]$Validation, [switch]$Sync, [switch]$TextMenu, [switch]$Profile, [switch]$Capture, [switch]$Exposure, [switch]$Triangles, [string]$Shaders, [string]$DrawBytes)
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $PSScriptRoot
 # A release keeps bandaid.exe beside this script (bin\); a source tree builds it into target\release.
@@ -183,6 +183,15 @@ if ($Sync) {
     $env:VK_KHRONOS_VALIDATION_CHECK_IMAGE_LAYOUT = 'false'
     $env:VK_KHRONOS_VALIDATION_DUPLICATE_MESSAGE_LIMIT = '3'
     Write-Host 'validation: synchronization checks only'
+}
+# -Triangles (series-s-triangles.cmd): three switches against the stretched triangles at once:
+# ray tracing's positions' pool given all its memory up front (no tile mappings), title memory
+# copied to the card only with no submission in flight (slower), strip cuts on list draws.
+if ($Triangles) {
+    $env:LARP_RT_WHOLE = '1'
+    $env:LARP_REFRESH_WAIT = '1'
+    $env:LARP_LIST_RESTART = '1'
+    Write-Host 'triangles test: on (LARP_RT_WHOLE, LARP_REFRESH_WAIT, LARP_LIST_RESTART)'
 }
 # -Capture: pictures of the frames in logs\capture (each 8th in the world, every 16th before it), and
 # on F5 every target the next frame draws to, with its operations.
